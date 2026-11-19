@@ -7,6 +7,7 @@ import type { AssignContext } from "./context.ts";
 import { currentOwner } from "./auth.ts";
 import { field, fields, parseForm, parseId } from "./http.ts";
 import { recordEvent } from "./events.ts";
+import { prototypeBoard, prototypeVariant } from "./prototype-board.ts"; // PROTOTYPE: remove with prototype-board.ts
 import type { AssignmentDoc, ListDoc, OwnerDoc, PersonDoc, TaskDoc, TaskStatus } from "./store.ts";
 
 type Params = { id: string; code: string };
@@ -156,6 +157,7 @@ export function registerWorkflow(app: FastifyInstance, ctx: AssignContext) {
   const send = (reply: FastifyReply, title: string, body: string, options: PageOptions = {}) => sendPage(reply, title, body, { ...options, noLogin: ctx.config.noLogin });
   app.get("/assign/tasks", async (request, reply) => {
     const owner = await ownerOf(ctx, request, reply); if (!owner) return;
+    const protoVariant = prototypeVariant(request.query); if (protoVariant) return send(reply, "Tasks", prototypeBoard(protoVariant), { current: "/assign/tasks" }); // PROTOTYPE
     const tag = String((request.query as { tag?: string }).tag || "").toLowerCase();
     const [tasks, allTasks, lists] = await Promise.all([ctx.store.tasks.find({ ownerId: owner._id, ...(tag ? { tags: tag } : {}) }).sort({ createdAt: -1 }).toArray(), ctx.store.tasks.find({ ownerId: owner._id }).toArray(), ctx.store.lists.find({ ownerId: owner._id }).toArray()]);
     const listName = (id: ObjectId) => lists.find(l => l._id.equals(id))?.name || "a List";
