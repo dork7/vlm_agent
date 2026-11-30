@@ -35,3 +35,10 @@ The repo has 110 local issue files, including the 12 brought in from Agent Bots.
 ## Release gates
 
 Use the configured hosted LiveKit SIP trunk and deployment described in the README for actual dispatch, STT, model tool selection, TTS and audio. Use a configured Telegram bot for real notification and location delivery. The local verification uses a temporary MongoDB, synthetic data, mocked LiveKit and Telegram transports, and no live calls.
+
+## Verification
+
+- `npm ci`, `npm run typecheck`, and `npm test -- --maxWorkers=4` passed. The suite ran 418 tests across 44 files. The real-audio slow suite was excluded. This TypeScript app runs through `tsx` and has no build script.
+- `npm audit --omit=dev` reported zero vulnerabilities after pinning the two audited transitive versions. The hosted dependency and native-runtime smoke test remains open.
+- Orca browser rendered the populated Properties dashboard and a 390 px appointment calendar against isolated MongoDB. The mobile calendar fit the viewport and showed all three synthetic requests with channel, status and the Dubai-local time. The duplicate-list editor retained focus through page load. Typing a name and pressing Enter saved it on the first attempt.
+- [PR #43](https://github.com/dork7/vlm_agent/pull/43) was mergeable when checked. GitHub reported no configured checks, reviews, or review requests. The independent E2E cycle and hosted acceptance checks remain open.
