@@ -6,13 +6,13 @@ import { hashPassword, randomToken, sha256, signJwt, verifyJwt, verifyPassword }
 import { clearCookie, field, parseCookies, parseForm, render, setCookie } from "./http.ts";
 
 export async function currentOwner(ctx: AssignContext, request: FastifyRequest, reply?: FastifyReply) {
-  if (ctx.config.noLogin && request.url.startsWith("/assign")) return ctx.store.owners.findOneAndUpdate({ email: "local@task-assignment.test" }, { $setOnInsert: { email: "local@task-assignment.test", createdAt: ctx.now(), lastSeenEventId: 0 } }, { upsert: true, returnDocument: "after" });
+  if (ctx.config.noLogin && request.routeOptions.url?.startsWith("/assign")) return ctx.store.owners.findOneAndUpdate({ email: "local@task-assignment.test" }, { $setOnInsert: { email: "local@task-assignment.test", createdAt: ctx.now(), lastSeenEventId: 0 } }, { upsert: true, returnDocument: "after" });
   const cookies = parseCookies(request.headers.cookie);
   const token = cookies.ta_access;
   const refresh = cookies.ta_refresh;
   const refreshDoc = refresh ? await ctx.store.refreshTokens.findOne({ tokenHash: sha256(refresh) }) : null;
   if (refreshDoc?.rotatedAt && ctx.now().getTime() - refreshDoc.rotatedAt.getTime() > 30_000) {
-    await ctx.store.refreshTokens.updateMany({ ownerId: refreshDoc.ownerId }, { $set: { revokedAt: ctx.now() } });
+    if (reply) await ctx.store.refreshTokens.updateMany({ ownerId: refreshDoc.ownerId }, { $set: { revokedAt: ctx.now() } });
     return null;
   }
   const payload = token && verifyJwt(token, ctx.config.jwtSecret, ctx.now());

@@ -2,6 +2,7 @@ import { access } from "node:fs/promises";
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { basename, extname, join, resolve, sep } from "node:path";
 import { ObjectId } from "mongodb";
+import { createHash } from "node:crypto";
 import { parseCsv } from "./csv.ts";
 import { normalizeUnitType } from "./unit-type.ts";
 import {
@@ -114,6 +115,10 @@ export type ImportInput = {
   now?: () => Date;
 };
 
+export function sourceRowKey(data: Record<string, string>): string {
+  return createHash("sha256").update(JSON.stringify(Object.entries(data).sort(([a], [b]) => a.localeCompare(b)))).digest("hex");
+}
+
 /**
  * Imports (or re-imports) a Dataset file. Rows are only stored once a valid mapping exists; without one the Dataset keeps
  * its field list so the operator can map it. Re-import replaces every row, so later searches see the new data at once.
@@ -130,13 +135,26 @@ export async function importDataset(input: ImportInput): Promise<DatasetDoc & { 
   if (input.datasetId && !existing) throw new DatasetError("That Dataset does not exist.");
   const requested = input.mapping ?? existing?.mapping ?? guessMapping(fields);
   const checked = validateMapping(fields, requested);
+  if (existing?.mapping && !checked.ok) throw new DatasetError(checked.problems.join(" "));
 
   const _id = existing?._id ?? new ObjectId();
   const missingImages: MissingImage[] = [];
   const rows: DatasetRowDoc[] = [];
+  const overrides = new Map<string, number>();
+  if (existing) {
+    const managed = await store.rows.find({ datasetId: _id, workspaceManaged: true, sourceKey: { $exists: true } })
+      .project<{ sourceKey: string }>({ sourceKey: 1 }).toArray();
+    for (const { sourceKey } of managed) overrides.set(sourceKey, (overrides.get(sourceKey) ?? 0) + 1);
+  }
   if (checked.ok) {
     const m = checked.mapping;
     for (const [i, data] of records.entries()) {
+      const sourceKey = sourceRowKey(data);
+      const overridden = overrides.get(sourceKey) ?? 0;
+      if (overridden > 0) {
+        overrides.set(sourceKey, overridden - 1);
+        continue;
+      }
       const images = splitImages(data[m.images] ?? "");
       for (const image of images) {
         const imagePath = insideFolder(datasetDir, image.startsWith("images/") ? image : join("images", image));
@@ -144,7 +162,7 @@ export async function importDataset(input: ImportInput): Promise<DatasetDoc & { 
         if (!found) missingImages.push({ row: i + 1, path: image });
       }
       rows.push({
-        datasetId: _id, index: i + 1, data,
+        datasetId: _id, index: i + 1, data, sourceKey,
         location: data[m.location] ?? "", unitType: normalizeUnitType(data[m.unit_type] ?? ""),
         price: parsePrice(data[m.price] ?? ""), images,
       });
@@ -156,7 +174,7 @@ export async function importDataset(input: ImportInput): Promise<DatasetDoc & { 
     rowCount: rows.length, missingImages, importedAt: now(),
   };
   await store.datasets.replaceOne({ _id }, doc, { upsert: true });
-  await store.rows.deleteMany({ datasetId: _id });
+  await store.rows.deleteMany({ datasetId: _id, workspaceManaged: { $ne: true } });
   if (rows.length) await store.rows.insertMany(rows);
   return { ...doc, _id };
 }
@@ -183,7 +201,7 @@ const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** Rows of one Dataset matching the filters. Location matches when every word of it appears in the row's location. */
 export async function searchListings(store: AgentsStore, datasetId: ObjectId, filters: SearchFilters, mapping?: FieldMapping | null): Promise<Listing[]> {
-  const query: Record<string, unknown> = { datasetId };
+  const query: Record<string, unknown> = { datasetId, archived: { $ne: true } };
   const and: Record<string, unknown>[] = [];
   for (const word of (filters.location ?? "").split(/[\s,]+/).filter((w) => w.length > 0)) {
     and.push({ location: { $regex: escapeRegExp(word), $options: "i" } });
@@ -214,7 +232,7 @@ export function toListing(row: DatasetRowDoc & { _id: ObjectId }, mapping: Field
 
 export async function getListing(store: AgentsStore, datasetId: ObjectId, id: string): Promise<Listing | null> {
   if (!ObjectId.isValid(id) || id.length !== 24) return null;
-  const row = await store.rows.findOne({ _id: new ObjectId(id), datasetId });
+  const row = await store.rows.findOne({ _id: new ObjectId(id), datasetId, archived: { $ne: true } });
   if (!row) return null;
   return toListing(row, (await store.datasets.findOne({ _id: datasetId }))?.mapping ?? null);
 }

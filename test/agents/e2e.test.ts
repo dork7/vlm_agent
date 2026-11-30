@@ -71,24 +71,25 @@ describe('end to end with the sample bot', () => {
     const manager: { current?: ReturnType<typeof createBotManager> } = {};
     const engine = createEngine({ store, llm, defaultTimezone: 'Asia/Dubai', hooks: { appointmentRequested: (a, b) => manager.current!.notifyAppointment(a, b) } });
     manager.current = createBotManager({ store, engine, datasetDir, defaultTimezone: 'Asia/Dubai', createBot: () => tg.bot, launch: async () => undefined });
+    const headers = { authorization: `Basic ${Buffer.from("admin:pw").toString("base64")}` };
     await database().users.insertOne({ username: 'admin', password: hashPassword('pw'), isAdmin: true, channelIdentities: [], createdAt: new Date() });
     const server = buildServer({ logger: false, inventory: { items: [], apiKey: 'x' }, agents: { database: database(), store, engine, manager: manager.current, datasetDir, defaultTimezone: 'Asia/Dubai' } });
     await server.ready();
     try {
-      const page = await server.inject({ method: 'GET', url: '/agents' });
+      const page = await server.inject({ headers, method: 'GET', url: '/agents' });
       expect(page.statusCode).toBe(200);
       expect(page.body).toContain('Sample Real Estate Bot');
-      expect((await server.inject({ method: 'POST', url: `/agents/bots/${bot._id}/start` })).statusCode).toBe(303);
+      expect((await server.inject({ headers, method: 'POST', url: `/agents/bots/${bot._id}/start` })).statusCode).toBe(303);
       expect(manager.current.status(bot._id).state).toBe('running');
 
       // Booking before a Property Agent is linked is refused by the tool.
-      const early = await server.inject({ method: 'POST', url: `/agents/bots/${bot._id}/test-chat`, payload: { text: 'marina 2 bed' } });
+      const early = await server.inject({ headers, method: 'POST', url: `/agents/bots/${bot._id}/test-chat`, payload: { text: 'marina 2 bed' } });
       expect(early.json().listings.length).toBeGreaterThan(0);
 
       // Link the Property Agent with a console code.
-      await server.inject({ method: 'POST', url: `/agents/bots/${bot._id}/link-code` });
+      await server.inject({ headers, method: 'POST', url: `/agents/bots/${bot._id}/link-code` });
       const code = (await store.bots.findOne({ _id: bot._id }))!.propertyAgent.linkCode!;
-      expect((await server.inject({ method: 'GET', url: `/agents/bots/${bot._id}` })).body).toContain(code);
+      expect((await server.inject({ headers, method: 'GET', url: `/agents/bots/${bot._id}` })).body).toContain(code);
       await tg.text(77, `/link ${code}`);
       expect((await store.bots.findOne({ _id: bot._id }))!.propertyAgent.telegramId).toBe(77);
 
@@ -109,7 +110,7 @@ describe('end to end with the sample bot', () => {
       const appt = (await store.appointments.findOne({}))!;
       expect(appt.state).toBe('requested');
       expect(appt.agentNotifiedAt).not.toBeNull();
-      const requestedView = await server.inject({ method: 'GET', url: `/agents/bots/${bot._id}/appointments?state=requested` });
+      const requestedView = await server.inject({ headers, method: 'GET', url: `/agents/bots/${bot._id}/appointments?state=requested` });
       expect(requestedView.body).toContain(appt.listingSummary);
 
       // A stranger cannot confirm; the Property Agent can.
@@ -128,11 +129,11 @@ describe('end to end with the sample bot', () => {
       expect(pin[0]!.payload.latitude).toBe(25.08);
 
       // Console filters and logs.
-      const shared = await server.inject({ method: 'GET', url: `/agents/bots/${bot._id}/appointments?state=location-shared` });
+      const shared = await server.inject({ headers, method: 'GET', url: `/agents/bots/${bot._id}/appointments?state=location-shared` });
       expect(shared.body).toContain(appt.listingSummary);
-      const none = await server.inject({ method: 'GET', url: `/agents/bots/${bot._id}/appointments?state=requested` });
+      const none = await server.inject({ headers, method: 'GET', url: `/agents/bots/${bot._id}/appointments?state=requested` });
       expect(none.body).not.toContain(appt.listingSummary);
-      const logs = await server.inject({ method: 'GET', url: `/agents/bots/${bot._id}/logs?chat=5001` });
+      const logs = await server.inject({ headers, method: 'GET', url: `/agents/bots/${bot._id}/logs?chat=5001` });
       expect(logs.body).toContain('2 bed near marina');
       expect(logs.body).toContain('AED 9,800');
       expect(new ObjectId(String(appt.botId)).equals(bot._id)).toBe(true);

@@ -155,7 +155,7 @@ An Agent Bot's tone, language, model, temperature and maximum results per reply.
 _Avoid_: Settings, character
 
 **Customer**:
-The person chatting with an Agent Bot.
+The person asking about a Listing or requesting a viewing, over chat or by phone.
 _Avoid_: User (a User has a dashboard account), lead
 
 **Property Agent**:
@@ -163,5 +163,5 @@ The person who hosts viewings for an Agent Bot, links to it with a one-time code
 _Avoid_: Agent alone, broker, host
 
 **Appointment**:
-A Customer's requested viewing of one Listing at a date and time, in a state: requested, confirmed, declined or location-shared. Only the Property Agent moves it past requested.
+A Customer's requested viewing of one Listing at a date and time. Telegram Appointments are decided by the linked Property Agent, who can share the viewing location after confirmation. Phone Appointments are decided by a workspace operator.
 _Avoid_: Booking, viewing, meeting

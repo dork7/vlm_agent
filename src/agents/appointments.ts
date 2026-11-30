@@ -1,5 +1,5 @@
 import { ObjectId } from "mongodb";
-import { wallClockToInstant } from "../time.ts";
+import { instantToWallClock, wallClockToInstant } from "../time.ts";
 import type { AgentsStore, AppointmentDoc, AppointmentState } from "./types.ts";
 
 /** The only moves an Appointment can make; nothing else, and nobody but the Property Agent, advances it past "requested". */
@@ -44,6 +44,8 @@ export function parseViewingTime(date: string, time: string, timezone: string, n
   }
   const at = wallClockToInstant(date, time, timezone);
   if (Number.isNaN(at.getTime())) return { error: "That is not a real date or time." };
+  const displayed = instantToWallClock(at, timezone);
+  if (displayed.date !== date || displayed.time !== time) return { error: "The clocks skip that time. Ask for a different time." };
   if (at.getTime() <= now.getTime()) return { error: "That time is in the past. Ask the customer for a future date and time." };
   return at;
 }

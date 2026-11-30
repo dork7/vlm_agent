@@ -1,5 +1,5 @@
 import type { ObjectId } from "mongodb";
-import type { Database, TaskDue, UserDoc } from "../db.ts";
+import type { Database, TaskDue } from "../db.ts";
 import type { InventoryClient } from "../inventory/client.ts";
 import type { Llm } from "../llm/openrouter.ts";
 import type { AudioSource, Transcriber } from "../transcriber/transcriber.ts";
@@ -49,12 +49,14 @@ export function createRealtimeAgent(deps: {
       }
       await emit({ type: "transcript", text: transcript });
 
+      const user = await database.users.findOne({ _id: ownerId });
+      const timezone = user?.timezone ?? defaultTimezone;
       /** 2. Classify the transcript as a note, task, query, etc. */
       let classification: Classification;
       try {
         ({ value: classification } = await classify(llm, transcript, {
-          today: todayIn(now(), defaultTimezone),
-          timezone: defaultTimezone,
+          today: todayIn(now(), timezone),
+          timezone,
         }));
       } catch (error) {
         await emit({
@@ -72,7 +74,7 @@ export function createRealtimeAgent(deps: {
           inventory,
           llm,
           ownerId,
-          defaultTimezone,
+          timezone,
           now,
         });
       } catch (error) {
@@ -104,13 +106,11 @@ async function respondTo(
     inventory: InventoryClient;
     llm: Llm;
     ownerId: ObjectId;
-    defaultTimezone: string;
+    timezone: string;
     now: () => Date;
   },
 ): Promise<{ text: string }> {
-  const { database, ownerId, defaultTimezone, now } = deps;
-  const user = await database.users.findOne({ _id: ownerId });
-  const timezone = (user as UserDoc | null)?.timezone ?? defaultTimezone;
+  const { database, ownerId, timezone, now } = deps;
 
   switch (classification.kind) {
     case "note": {

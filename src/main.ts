@@ -10,18 +10,21 @@ import { buildServer } from "./server.ts";
 import { createWhisperTranscriber } from "./transcriber/transcriber.ts";
 import { startReminderScheduler } from "./reminder-scheduler.ts";
 import { createTelegramBot, sendTelegramReminder, telegramWebhookHandler } from "./telegram/adapter.ts";
-import { ensureFirstAdmin } from "./users.ts";
+import { ensureFirstAdmin, verifyPassword } from "./users.ts";
 import { createTts } from "./realtime/tts.ts";
 import { loadLiveKitConfig } from "./voice/config.ts";
 import { loadAssignConfig } from "./assign/config.ts";
 import { consoleMailer, resendMailer } from "./assign/mailer.ts";
 import { createAgents } from "./agents/index.ts";
+import { dashboardCredentialsRequired } from "./dashboard/auth.ts";
+import { loadPropertyVoiceApi } from "./properties/voice-config.ts";
 
 async function main() {
-  let config, livekit;
+  let config, livekit, propertyVoice;
   try {
     config = loadConfig(process.env);
     livekit = loadLiveKitConfig(process.env);
+    propertyVoice = loadPropertyVoiceApi(process.env);
   } catch (error) {
     if (!(error instanceof ConfigError)) throw error;
     console.error(error.message);
@@ -37,10 +40,20 @@ async function main() {
 
   const database = await connectDatabase(config.mongo.uri, config.mongo.dbName);
   const assignConfig = loadAssignConfig(process.env);
-  if (config.firstAdmin.password === DEFAULT_ADMIN.password) {
+  if (assignConfig?.noLogin) console.warn("Task assignment is running in local no-login preview mode.");
+  const requireCredentials = config.dashboardRequireLogin || dashboardCredentialsRequired(config.host);
+  if (requireCredentials) {
+    const admins = await database.users.find({ isAdmin: true }).toArray();
+    if ((!admins.length && config.firstAdmin.password === DEFAULT_ADMIN.password) ||
+        admins.some((admin) => verifyPassword(admin, DEFAULT_ADMIN.password))) {
+      console.error("Set a strong ADMIN_PASSWORD for a new database, or change the existing default admin password in local preview before exposing the dashboard.");
+      await database.close();
+      process.exit(1);
+    }
+  } else if (config.firstAdmin.password === DEFAULT_ADMIN.password) {
     console.warn(
       `ADMIN_PASSWORD is not set, so a new first admin gets the default password "${DEFAULT_ADMIN.password}". ` +
-        "Set ADMIN_PASSWORD, or change the password from the dashboard after logging in.",
+        "Set ADMIN_PASSWORD, or change the password on the local Users page.",
     );
   }
   await ensureFirstAdmin(database, { ...config.firstAdmin, timezone: config.defaultTimezone });
@@ -83,10 +96,12 @@ async function main() {
   }
   const { mode } = config.telegram;
   const server = buildServer({
+    ...(propertyVoice ? { propertyVoice: { config: propertyVoice, store: agents.store, defaultTimezone: config.defaultTimezone } } : {}),
     inventory: { items: loadSeedItems(), apiKey: config.inventory.apiKey },
     dashboard: {
       database,
       defaultTimezone: config.defaultTimezone,
+      requireCredentials,
       markdownDir: config.markdownDir,
       ...(livekit ? { voice: livekit } : {}),
     },

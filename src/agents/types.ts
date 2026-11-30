@@ -31,6 +31,11 @@ export type DatasetRowDoc = {
   unitType: string;
   price: number | null;
   images: string[];
+  archived?: boolean;
+  /** Workspace-authored rows survive subsequent imports of the same Dataset. */
+  workspaceManaged?: boolean;
+  /** Fingerprint of the original import row, before a workspace edit or archive. */
+  sourceKey?: string;
 };
 
 export type Persona = {
@@ -119,6 +124,11 @@ export async function ensureAgentsIndexes(store: AgentsStore): Promise<void> {
   await store.messages.createIndex({ botId: 1, chatId: 1, createdAt: -1 });
   await store.messages.createIndex({ botId: 1, createdAt: -1 });
   await store.appointments.createIndex({ botId: 1, state: 1, createdAt: -1 });
+  await store.appointments.createIndex({ scheduledFor: 1 });
+  await store.appointments.createIndex(
+    { botId: 1, listingId: 1, "customer.channel": 1, "customer.chatId": 1, scheduledFor: 1 },
+    { unique: true, partialFilterExpression: { "customer.channel": "sip" } },
+  );
 }
 
 /** A Listing as shown to customers: everything comes straight from the Dataset row. */

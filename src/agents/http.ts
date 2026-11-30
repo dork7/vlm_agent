@@ -5,7 +5,7 @@ import { randomInt } from "node:crypto";
 import ejs from "ejs";
 import type { FastifyPluginAsync, FastifyReply } from "fastify";
 import { ObjectId } from "mongodb";
-import { authenticate } from "../dashboard/auth.ts";
+import { authenticate, challenge, crossOrigin } from "../dashboard/auth.ts";
 import { badRequest, field, notFound, parseId, type Form } from "../dashboard/http.ts";
 import type { Database, UserDoc } from "../db.ts";
 import { formatInstant } from "../time.ts";
@@ -50,15 +50,13 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
     done(null, Object.fromEntries(new URLSearchParams(body as string)));
   });
 
-  // Same login as the dashboard: explicit credentials pick the User; none opens as the first admin.
+  // The console manages a single shared agency's listings, credentials and customer records.
   app.addHook("onRequest", async (request, reply) => {
-    const header = request.headers.authorization;
-    const user = header === undefined
-      ? await database.users.findOne({}, { sort: { isAdmin: -1, createdAt: 1, _id: 1 } })
-      : await authenticate(database, header);
-    if (!user) {
-      return reply.code(header === undefined ? 503 : 401).type("text/plain").send(header === undefined ? "No dashboard User is configured yet." : "Invalid user credentials.");
-    }
+    reply.header("cache-control", "private, no-store");
+    if (request.method === "POST" && crossOrigin(request)) return reply.code(403).send("Open the console to submit this request.");
+    const user = await authenticate(database, request.headers.authorization);
+    if (!user) return challenge(reply);
+    if (!user.isAdmin) return reply.code(403).send("Only property workspace operators can access this page.");
     request.user = user;
   });
 

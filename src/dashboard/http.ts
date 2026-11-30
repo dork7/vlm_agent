@@ -46,7 +46,7 @@ export function badRequest(reply: FastifyReply, message: string) {
 }
 
 /**
- * Renders a view as the page; every view also gets the logged-in `viewer`, and `voicePage` for the nav. Not in EJS's async mode,
+ * Renders a view as the page; every view also gets the current `viewer`, and `voicePage` for the nav. Not in EJS's async mode,
  * in which the views' un-awaited `include` calls would print "[object Promise]".
  */
 export async function render(reply: FastifyReply, view: string, data: Record<string, unknown>) {

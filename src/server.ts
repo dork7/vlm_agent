@@ -4,6 +4,9 @@ import { inventoryRoutes, type InventoryApiOptions } from "./inventory/api.ts";
 import { realtimePlugin, type RealtimeOptions } from "./realtime/websocket.ts";
 import { assignRoutes, type AssignOptions } from "./assign/index.ts";
 import { agentsRoutes, type AgentsOptions } from "./agents/http.ts";
+import { propertyVoiceRoutes } from "./properties/voice-api.ts";
+import type { AgentsStore } from "./agents/types.ts";
+import type { PropertyVoiceApiConfig } from "./properties/voice-config.ts";
 
 export function buildServer(options: {
   logger?: boolean;
@@ -17,6 +20,7 @@ export function buildServer(options: {
   assign?: AssignOptions;
   /** The Agent Bots console, under /agents. */
   agents?: AgentsOptions;
+  propertyVoice?: { config: PropertyVoiceApiConfig; store: AgentsStore; defaultTimezone: string; now?: () => Date };
 }): FastifyInstance {
   const server = Fastify({ trustProxy: options.assign?.config.trustProxy ?? false, logger: options.logger === false ? false : {
     serializers: { req: (request) => ({ method: request.method, url: request.url?.replace(/\/l\/[A-Za-z0-9]{10}/g, "/l/[redacted]").replace(/([?&]token=)[^&]+/g, "$1[redacted]") }) },
@@ -29,5 +33,6 @@ export function buildServer(options: {
   if (options.realtime) server.register(realtimePlugin, options.realtime);
   if (options.assign) server.register(assignRoutes, options.assign);
   if (options.agents) server.register(agentsRoutes, { prefix: "/agents", ...options.agents });
+  if (options.propertyVoice) server.register(propertyVoiceRoutes, options.propertyVoice);
   return server;
 }

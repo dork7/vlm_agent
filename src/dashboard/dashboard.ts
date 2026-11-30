@@ -3,12 +3,14 @@ import { writeMarkdownCopies } from "../core/markdown.ts";
 import { changeTaskDue, dueFromForm, ownTasksInOrder, sameDue, setTaskStatus, shownDue } from "../core/tasks.ts";
 import type { Database, TaskDue, UserDoc } from "../db.ts";
 import { formatDay, formatInstant } from "../time.ts";
-import { authenticate } from "./auth.ts";
+import { authenticate, challenge, crossOrigin } from "./auth.ts";
 import { badRequest, field, findOwn, notFound, parseId, render, type Form } from "./http.ts";
 import { runRoutes } from "./runs.ts";
 import { usersPortalRoutes } from "./users-portal.ts";
 import { voiceRoutes } from "./voice.ts";
 import type { LiveKitConfig } from "../voice/config.ts";
+import { createAgentsStore } from "../agents/types.ts";
+import { propertyRoutes } from "./properties.ts";
 
 export type DashboardOptions = {
   database: Database;
@@ -18,11 +20,12 @@ export type DashboardOptions = {
   now?: () => Date;
   /** The LiveKit server behind the Voice page; there is no Voice page when absent. */
   voice?: LiveKitConfig;
+  requireCredentials?: boolean;
 };
 
 declare module "fastify" {
   interface FastifyRequest {
-    /** The logged-in dashboard User. */
+    /** The current dashboard User. */
     user: UserDoc;
   }
   interface FastifyInstance {
@@ -31,7 +34,7 @@ declare module "fastify" {
   }
 }
 
-/** The server-rendered dashboard opens as the first admin; explicit credentials can select another User. */
+/** The dashboard uses authenticated Users, with a first-admin shortcut on local preview pages. */
 export const dashboardRoutes: FastifyPluginAsync<DashboardOptions> = async (app, options) => {
   const { database, defaultTimezone, markdownDir, now = () => new Date() } = options;
   const timezoneOf = (user: UserDoc) => user.timezone ?? defaultTimezone;
@@ -58,15 +61,24 @@ export const dashboardRoutes: FastifyPluginAsync<DashboardOptions> = async (app,
   });
 
   app.addHook("onRequest", async (request, reply) => {
+    if (request.method === "POST" && crossOrigin(request)) {
+      return reply.code(403).type("text/plain").send("Open the dashboard to submit this request.");
+    }
     const header = request.headers.authorization;
-    const user = header === undefined
+    const route = request.routeOptions.url ?? "";
+    const workspaceRoute = /^\/(?:properties|appointments)(?:\/|$)/.test(route);
+    const protectedRoute = options.requireCredentials || workspaceRoute || route === "/realtime";
+    if (protectedRoute) reply.header("cache-control", "private, no-store");
+    const user = header === undefined && !protectedRoute
       ? await database.users.findOne({}, { sort: { isAdmin: -1, createdAt: 1, _id: 1 } })
       : await authenticate(database, header);
     if (!user) {
-      return reply
-        .code(header === undefined ? 503 : 401)
-        .type("text/plain")
-        .send(header === undefined ? "No dashboard User is configured yet." : "Invalid user credentials.");
+      if (protectedRoute) return challenge(reply);
+      if (header !== undefined) return reply.code(401).type("text/plain").send("Invalid user credentials.");
+      return reply.code(503).type("text/plain").send("No dashboard User is configured yet.");
+    }
+    if (workspaceRoute && !user.isAdmin) {
+      return reply.code(403).type("text/plain").send("Only property workspace operators can access this page.");
     }
     request.user = user;
   });
@@ -196,6 +208,7 @@ export const dashboardRoutes: FastifyPluginAsync<DashboardOptions> = async (app,
   // Child plugins share the current User; Users and Runs add their own admin-only check.
   await app.register(usersPortalRoutes, { database, defaultTimezone });
   await app.register(runRoutes, { database, timezoneOf });
+  await app.register(propertyRoutes, { store: createAgentsStore(database.db), timezoneOf, now });
   if (options.voice) await app.register(voiceRoutes, { livekit: options.voice });
 };
 

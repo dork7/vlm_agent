@@ -12,7 +12,6 @@ const FAILURE = "Sorry, I couldn't process that. Please try again.";
 const APPOINTMENT_BUTTON = /^appt:([0-9a-f]{24}):(yes|no)$/;
 const LINK_COMMAND = /^\/link(?:@\w+)?\s+(\S+)/i;
 export const TELEGRAM_CHANNEL = "telegram";
-type Appt = AppointmentDoc & { _id: ObjectId };
 
 export type HandlerContext = {
   store: AgentsStore;
@@ -77,7 +76,10 @@ export function installHandlers(bot: Bot, ctx: HandlerContext): void {
   const chains = new Map<string, Promise<unknown>>();
   const serial = <T>(key: string, job: () => Promise<T>): Promise<T> => {
     const run = (chains.get(key) ?? Promise.resolve()).then(job, job);
-    chains.set(key, run.catch(() => undefined));
+    const tail = run.catch(() => undefined).then(() => {
+      if (chains.get(key) === tail) chains.delete(key);
+    });
+    chains.set(key, tail);
     return run;
   };
   const freshBot = () => store.bots.findOne({ _id: botId });
@@ -127,7 +129,7 @@ export function installHandlers(bot: Bot, ctx: HandlerContext): void {
     }
     const id = new ObjectId(match[1]!);
     const confirm = match[2] === "yes";
-    if (!(await store.appointments.findOne({ _id: id, botId }))) {
+    if (!(await store.appointments.findOne({ _id: id, botId, "customer.channel": TELEGRAM_CHANNEL }))) {
       await c.answerCallbackQuery({ text: "That request no longer exists." }).catch(() => undefined);
       return;
     }
@@ -155,24 +157,29 @@ export function installHandlers(bot: Bot, ctx: HandlerContext): void {
       await c.reply("Thanks, but I can only use locations from the Property Agent.");
       return;
     }
-    const repliedTo = c.message.reply_to_message?.message_id;
-    let target: Appt | null = null;
-    if (repliedTo !== undefined) target = (await store.appointments.findOne({ botId, locationPromptMessageId: repliedTo, state: "confirmed" })) ?? null;
-    if (!target) {
-      const open = await store.appointments.find({ botId, state: "confirmed" }).sort({ createdAt: 1 }).toArray();
+    await serial("location-delivery", async () => {
+      const repliedTo = c.message.reply_to_message?.message_id;
+      const open = await store.appointments.find({
+        botId, "customer.channel": TELEGRAM_CHANNEL, state: "confirmed",
+        ...(repliedTo === undefined ? {} : { locationPromptMessageId: repliedTo }),
+      }).sort({ createdAt: 1 }).limit(10).toArray();
       if (open.length === 0) { await c.reply("No confirmed viewing is waiting for a location."); return; }
       if (open.length > 1) {
         await c.reply(`Several viewings are waiting for a location:\n${open.map((a) => `• ${when(a, timezone)}`).join("\n")}\nReply to the prompt of the one you mean with the pin.`);
         return;
       }
-      target = open[0]!;
-    }
-    const moved = await transitionAppointment(store, target!._id, "location-shared", {}, now);
-    if (!moved.ok) { await c.reply("That viewing's location was already shared."); return; }
-    const a = moved.appointment;
-    await tellCustomer(c.api, a, `Here is the location for your viewing of ${when(a, timezone)}:`);
-    if (a.customer.channel === TELEGRAM_CHANNEL) await c.api.sendLocation(Number(a.customer.chatId), c.message.location.latitude, c.message.location.longitude).catch(() => undefined);
-    await c.reply(`Location sent to the customer for ${when(a, timezone)}.`);
+      const appointment = open[0]!;
+      try {
+        await c.api.sendLocation(Number(appointment.customer.chatId), c.message.location.latitude, c.message.location.longitude);
+      } catch {
+        await c.reply("Telegram could not deliver the location. Reply to the original prompt with the pin to retry.");
+        return;
+      }
+      const moved = await transitionAppointment(store, appointment._id, "location-shared", {}, now);
+      if (!moved.ok) return;
+      await tellCustomer(c.api, appointment, `That location is for your viewing of ${when(appointment, timezone)}.`);
+      await c.reply(`Location sent to the customer for ${when(appointment, timezone)}.`);
+    });
   });
 
   bot.catch(() => undefined);
@@ -263,7 +270,7 @@ export function createBotManager(options: ManagerOptions) {
     /** Tells the Property Agent of a request through the running bot; when the bot is stopped it is sent when it starts. */
     async notifyAppointment(appointment: AppointmentDoc & { _id: ObjectId }, doc: AgentBotDoc & { _id: ObjectId }): Promise<void> {
       const bot = running.get(String(doc._id));
-      if (!bot) return;
+      if (!bot || appointment.customer.channel !== TELEGRAM_CHANNEL) return;
       await notifyPropertyAgent(store, bot.api, doc, appointment, defaultTimezone, now);
     },
 
@@ -272,7 +279,7 @@ export function createBotManager(options: ManagerOptions) {
       const bot = running.get(String(id));
       const doc = await store.bots.findOne({ _id: id });
       if (!bot || !doc) return;
-      for (const a of await store.appointments.find({ botId: id, state: "requested", agentNotifiedAt: null }).toArray()) {
+      for (const a of await store.appointments.find({ botId: id, "customer.channel": TELEGRAM_CHANNEL, state: "requested", agentNotifiedAt: null }).toArray()) {
         await notifyPropertyAgent(store, bot.api, doc, a as AppointmentDoc & { _id: ObjectId }, defaultTimezone, now).catch(() => undefined);
       }
     },

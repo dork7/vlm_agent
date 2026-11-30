@@ -16,16 +16,17 @@
     "test:slow": "SLOW_TESTS=1 vitest run slow.test"
   },
   "dependencies": {
-    "@fastify/websocket": "^11.3.7",
-    "@livekit/agents": "^1.9.5",
-    "@livekit/agents-plugin-openai": "^1.9.5",
-    "@livekit/agents-plugin-silero": "^1.9.5",
-    "@livekit/rtc-node": "^1.2.2",
+    "@fastify/websocket": "11.3.7",
+    "@livekit/agents": "1.9.5",
+    "@livekit/agents-plugin-openai": "1.9.5",
+    "@livekit/agents-plugin-silero": "1.9.5",
+    "@livekit/rtc-node": "1.2.2",
     "ejs": "^3.1.10",
     "fastify": "^5.12.7",
+    "fastify-plugin": "6.0.1",
     "grammy": "^1.46.0",
-    "livekit-client": "^2.24.0",
-    "livekit-server-sdk": "^2.19.3",
+    "livekit-client": "2.24.0",
+    "livekit-server-sdk": "2.19.3",
     "mongodb": "^7.7.0"
   },
   "devDependencies": {
@@ -36,5 +37,13 @@
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vitest": "^4.1.12"
+  },
+  "overrides": {
+    "onnxruntime-node": {
+      "adm-zip": "0.6.1"
+    },
+    "glob": {
+      "minimatch": "11.0.10"
+    }
   }
 }

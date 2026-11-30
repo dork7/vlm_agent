@@ -1,9 +1,10 @@
 import type { FastifyInstance } from "fastify";
 import { writeFile } from "node:fs/promises";
-import { ObjectId } from "mongodb";
 import fp from "fastify-plugin";
 import websocket, { type WebSocket } from "@fastify/websocket";
 import { createRealtimeAgent } from "./agent.ts";
+import { authenticate, challenge, crossOrigin } from "../dashboard/auth.ts";
+import type { ObjectId } from "mongodb";
 
 /** One client's live voice session. */
 type ClientSession = {
@@ -17,8 +18,7 @@ type ClientSession = {
 /** How long of silence (no chunks) before we treat the person as done speaking. */
 const IDLE_MS = 1_200;
 
-/** Synthetic owner for the web agent: every web user shares one "web" user. */
-const WEB_OWNER_ID = new ObjectId("000000000000000000000000");
+const MAX_AUDIO_BYTES = 8 * 1024 * 1024;
 
 export type RealtimeOptions = {
   database: Parameters<typeof createRealtimeAgent>[0]["database"];
@@ -59,7 +59,7 @@ export const realtimePlugin = fp<RealtimeOptions>(async (app, options) => {
     }
   };
 
-  const processSession = async (session: ClientSession) => {
+  const processSession = async (session: ClientSession, ownerId: ObjectId) => {
     clearIdle(session);
     const audio = Buffer.concat(session.chunks);
     session.chunks = [];
@@ -76,12 +76,12 @@ export const realtimePlugin = fp<RealtimeOptions>(async (app, options) => {
         },
       },
       async (event) => {
+        if (session.socket.readyState !== 1) return;
         switch (event.type) {
           case "transcript":
           case "response":
           case "error": {
-            const text = (event as { message?: string; text?: string }).text ?? (event as { message?: string }).message;
-            if (text === undefined) return;
+            const text = event.type === "error" ? event.message : event.text;
             session.socket.send(JSON.stringify({ type: event.type, text }));
             break;
           }
@@ -91,28 +91,59 @@ export const realtimePlugin = fp<RealtimeOptions>(async (app, options) => {
           }
         }
       },
-      WEB_OWNER_ID,
+      ownerId,
     );
   };
 
-  app.get(path, { websocket: true }, (socket, _request) => {
+  app.get(path, {
+    websocket: true,
+    preValidation: async (request, reply) => {
+      if (crossOrigin(request)) return reply.code(403).send();
+      const user = await authenticate(options.database, request.headers.authorization);
+      if (!user?._id) return challenge(reply);
+      request.user = user;
+    },
+  }, (socket, request) => {
+    const ownerId = request.user._id!;
+    let bytes = 0;
+    let busy = false;
+    const runTurn = async (session: ClientSession) => {
+      if (busy || bytes === 0) return;
+      busy = true;
+      bytes = 0;
+      try {
+        await processSession(session, ownerId);
+      } catch (error) {
+        app.log.error(error, "Realtime voice turn failed");
+        if (socket.readyState === 1) socket.send(JSON.stringify({ type: "error", text: "This turn could not finish. Try again." }));
+      } finally {
+        busy = false;
+        if (socket.readyState === 1) socket.send(JSON.stringify({ type: "turn_complete" }));
+      }
+    };
     socket.on("message", (data, isBinary) => {
       const session = sessionOf(socket);
-      clearIdle(session);
       const message = Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data as ArrayBuffer);
 
+      if (busy) return;
       if (!isBinary) {
         if (message.toString("utf8").trim() === "end") {
           // The person finished speaking; process what we have.
-          void processSession(session).catch((error) => app.log.error(error, "Realtime voice turn failed"));
+          void runTurn(session);
         }
         return;
       }
 
       // Binary frame: more recorded audio.
+      clearIdle(session);
+      bytes += message.length;
+      if (bytes > MAX_AUDIO_BYTES) {
+        socket.close(1009, "Recording too large");
+        return;
+      }
       session.chunks.push(message);
       session.idleTimer = setTimeout(
-        () => void processSession(session).catch((error) => app.log.error(error, "Realtime voice turn failed")),
+        () => void runTurn(session),
         IDLE_MS,
       );
     });

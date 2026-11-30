@@ -1,0 +1,191 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { FastifyInstance } from "fastify";
+import { ObjectId } from "mongodb";
+import { fixtureBot, fixtureDataset, fixtureDir } from "./agents/helpers.ts";
+import { importDataset, searchListings } from "../src/agents/dataset.ts";
+import { createAgentsStore, ensureAgentsIndexes } from "../src/agents/types.ts";
+import { buildServer } from "../src/server.ts";
+import { hashPassword } from "../src/users.ts";
+import { useMemoryMongo } from "./fakes/memory-mongo.ts";
+import { loadPropertyVoiceApi, loadPropertyVoiceWorker, PROPERTY_VOICE_PATH } from "../src/properties/voice-config.ts";
+
+const runtime = vi.hoisted(() => ({
+  say: vi.fn(), start: vi.fn(), on: vi.fn(), session: vi.fn(), agent: vi.fn(),
+}));
+vi.mock("@livekit/agents", () => ({
+  defineAgent: (definition: unknown) => definition,
+  llm: { tool: (definition: unknown) => definition },
+  voice: {
+    Agent: class { constructor(options: unknown) { runtime.agent(options); } },
+    AgentSession: class {
+      constructor(options: unknown) { runtime.session(options); }
+      say = runtime.say;
+      start = runtime.start;
+      on = runtime.on;
+    },
+    AgentSessionEventTypes: { Error: "error", Close: "close" },
+  },
+}));
+vi.mock("@livekit/agents-plugin-openai", () => ({ LLM: class {} }));
+vi.mock("@livekit/agents-plugin-silero", () => ({ VAD: { load: async () => "mock VAD" } }));
+vi.mock("@livekit/rtc-node", () => ({ ParticipantKind: { SIP: 3 } }));
+vi.mock("../src/voice/local-tts.ts", () => ({ LocalTts: class {} }));
+vi.mock("../src/voice/whisper-stt.ts", () => ({ WhisperStt: class {} }));
+import voiceAgent from "../src/voice/agent.ts";
+
+const secret = "synthetic_shared_secret_for_test_cases";
+const botId = new ObjectId();
+const now = () => new Date("2026-12-31T12:00:00Z");
+const room = "property-viewing-synthetic-call";
+const auth = (user: string) => ({ authorization: `Basic ${Buffer.from(`${user}:fixture-pass`).toString("base64")}` });
+const operator = auth("operator");
+const worker = { authorization: `Bearer ${secret}` };
+
+describe("property workspace and voice handoff", () => {
+  const db = useMemoryMongo();
+  let store: ReturnType<typeof createAgentsStore>;
+  let app: FastifyInstance;
+  let fixtures: Awaited<ReturnType<typeof fixtureDir>>;
+  const post = (url: string, fields: Record<string, string>, headers = operator) => app.inject({
+    method: "POST", url, headers: { ...headers, "content-type": "application/x-www-form-urlencoded" },
+    payload: new URLSearchParams(fields).toString(),
+  });
+
+  beforeAll(async () => {
+    store = createAgentsStore(db().db);
+    await ensureAgentsIndexes(store);
+    fixtures = await fixtureDir();
+    app = buildServer({
+      logger: false, inventory: { items: [], apiKey: "test" },
+      dashboard: { database: db(), defaultTimezone: "UTC", now },
+      propertyVoice: { config: { botId: botId.toHexString(), secret }, store, defaultTimezone: "Asia/Dubai", now },
+    });
+    await app.ready();
+  });
+  beforeEach(async () => {
+    for (const username of ["operator", "other"]) {
+      await db().users.insertOne({
+        username, password: hashPassword("fixture-pass"), isAdmin: username === "operator",
+        timezone: "Asia/Dubai", channelIdentities: [], createdAt: now(),
+      });
+    }
+  });
+  afterAll(async () => {
+    await app?.close();
+    await fixtures?.cleanup();
+  });
+
+  it("requires operator login, blocks cross-origin changes and shows empty and invalid states", async () => {
+    expect((await app.inject("/properties")).statusCode).toBe(401);
+    expect((await app.inject({ url: "/appointments", headers: auth("other") })).statusCode).toBe(403);
+    expect((await app.inject({ url: "/properties", headers: operator })).body).toContain("No mapped datasets");
+    expect((await app.inject({ url: "/appointments", headers: operator })).body).toContain("No appointment requests");
+    expect((await app.inject({ url: "/appointments?month=2026-14", headers: operator })).statusCode).toBe(400);
+    expect((await post("/properties/new", {}, { ...operator, ...{ "sec-fetch-site": "cross-site" } })).statusCode).toBe(403);
+  });
+
+  it("creates, edits, archives and restores shared Dataset Listings", async () => {
+    const dataset = await fixtureDataset(store, fixtures.dir);
+    const row = (await store.rows.findOne({ datasetId: dataset._id, index: 1 }))!;
+    const fields = { dataset: String(dataset._id), revision: dataset.importedAt.toISOString(),
+      field0: "New Marina", field1: "2 bed", field2: "AED 4800", field3: "", field4: "monthly" };
+    expect((await app.inject({ url: `/properties/${row._id}`, headers: operator })).body).toContain("AED 5,500");
+    const invalid = await post("/properties/new", { ...fields, field3: "../private.jpg" });
+    expect(invalid.statusCode).toBe(400);
+    expect(invalid.body).toContain("New Marina");
+    expect((await post(`/properties/${row._id}`, fields)).statusCode).toBe(303);
+    expect((await post("/properties/new", { ...fields, field0: "New synthetic listing" })).statusCode).toBe(303);
+    expect((await post(`/properties/${row._id}/visibility`, { action: "archive" })).statusCode).toBe(303);
+    expect(await searchListings(store, dataset._id, { location: "Marina" })).toEqual([]);
+    expect((await app.inject({ url: "/properties?archived=1", headers: operator })).body).toContain("New Marina");
+    await importDataset({ store, datasetDir: fixtures.dir, sourceFile: dataset.sourceFile, datasetId: dataset._id });
+    expect(await store.rows.countDocuments({ datasetId: dataset._id })).toBe(3);
+    expect(await searchListings(store, dataset._id, { location: "Marina" })).toEqual([]);
+    expect((await post(`/properties/${row._id}/visibility`, { action: "restore" })).statusCode).toBe(303);
+    expect(await searchListings(store, dataset._id, { location: "Marina" }))
+      .toMatchObject([{ id: String(row._id), location: "New Marina", price: 4800 }]);
+  });
+
+  it("routes the mock SIP participant to registered tools and displays its requests with existing Telegram records", async () => {
+    const dataset = await fixtureDataset(store, fixtures.dir);
+    const bot = await fixtureBot(store, dataset._id);
+    const { _id, ...botData } = bot;
+    await store.bots.insertOne({ _id: botId, ...botData });
+    const outside = await fixtureDataset(store, fixtures.dir, "other.csv");
+    const foreignRow = (await store.rows.findOne({ datasetId: outside._id }))!;
+    const listing = (await store.rows.findOne({ datasetId: dataset._id, index: 1 }))!;
+    const request = { room, action: "request_viewing", propertyId: listing._id.toHexString(), customer: "Synthetic Caller",
+      startsAt: "2027-01-01T02:30:00+04:00" };
+    const invoke = (payload: object, headers = worker) => app.inject({ method: "POST", url: PROPERTY_VOICE_PATH, headers, payload });
+    expect((await invoke(request, { authorization: "Bearer wrong" })).statusCode).toBe(401);
+    expect((await invoke({ ...request, room: "voice-browser-room" })).statusCode).toBe(400);
+    expect((await invoke({ ...request, startsAt: "2027-02-30T10:00:00+04:00" })).statusCode).toBe(400);
+    expect((await invoke({ ...request, propertyId: String(foreignRow._id) })).statusCode).toBe(422);
+
+    const env = {
+      LIVEKIT_URL: "wss://example.test", LIVEKIT_API_KEY: "synthetic", LIVEKIT_API_SECRET: "synthetic",
+      VOICE_LLM_MODEL: "test-llm", VOICE_TTS_MODEL: "test-tts", VOICE_AGENT_MODE: "property",
+      PROPERTY_VOICE_API_URL: "https://example.test", PROPERTY_VOICE_SIP_TRUNK: "ST_fixture",
+      PROPERTY_VOICE_SECRET: secret, PROPERTY_VOICE_BOT_ID: botId.toHexString(),
+    };
+    expect(loadPropertyVoiceApi(env)?.botId).toBe(botId.toHexString());
+    expect(loadPropertyVoiceWorker(env)?.trunkId).toBe("ST_fixture");
+    expect(() => loadPropertyVoiceWorker({ ...env, PROPERTY_VOICE_API_URL: "http://example.test" })).toThrow("HTTPS");
+    for (const [key, value] of Object.entries(env)) vi.stubEnv(key, value);
+    const fetchMock = vi.fn(async (url: URL, options: RequestInit) => {
+      const response = await app.inject({
+        method: "POST", url: url.pathname, headers: Object.fromEntries(new Headers(options.headers)),
+        payload: String(options.body),
+      });
+      return new Response(response.body, { status: response.statusCode });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const ctx = (trunk: string, kind = 3, name = room) => ({
+      room: { name }, proc: { userData: { vad: "fake VAD" } },
+      connect: vi.fn(), shutdown: vi.fn(),
+      waitForParticipant: async () => ({ kind, identity: "participant", attributes: { "sip.trunkID": trunk } }),
+    });
+    const entry = (context: ReturnType<typeof ctx>) => voiceAgent.entry(context as never);
+    try {
+      const wrong = ctx("ST_other");
+      await entry(wrong);
+      expect(wrong.shutdown).toHaveBeenCalledOnce();
+      const browser = ctx("ST_fixture", 0);
+      await entry(browser);
+      expect(browser.shutdown).toHaveBeenCalledOnce();
+      expect(fetchMock).not.toHaveBeenCalled();
+      await entry(ctx("ST_fixture"));
+      expect(runtime.start).toHaveBeenCalledWith(expect.objectContaining({ inputOptions: { participantIdentity: "participant" } }));
+      expect(runtime.on.mock.calls.map(([event]) => event)).toEqual(["error", "close"]);
+      const { instructions, tools } = runtime.agent.mock.calls.at(-1)![0];
+      expect(instructions).toContain("Asia/Dubai");
+      expect(Object.keys(tools)).toEqual(["find_properties", "request_viewing"]);
+      expect(await tools.find_properties.execute({ search: "Marina" })).toMatchObject({ properties: [{ id: String(listing._id), priceText: "AED 5,500" }] });
+      const data = { propertyId: request.propertyId, customer: request.customer, startsAt: request.startsAt };
+      const [a, b] = await Promise.all([tools.request_viewing.execute(data), tools.request_viewing.execute(data)]);
+      expect(a).toEqual({ id: expect.any(String), status: "requested", startsAt: "2026-12-31T22:30:00.000Z" });
+      expect(b).toEqual(a);
+      expect(await store.appointments.countDocuments()).toBe(1);
+      fetchMock.mockRejectedValueOnce(new Error("synthetic network outage"));
+      expect(await tools.request_viewing.execute(data)).toEqual({ error: "unavailable" });
+
+      const { insertedId: telegram } = await store.appointments.insertOne({
+        botId, listingId: listing._id, listingSummary: "Existing appointment", customer: { channel: "telegram", chatId: "fixture", name: "Synthetic Telegram" },
+        scheduledFor: new Date("2027-01-01T09:00:00Z"), state: "location-shared", agentNotifiedAt: now(),
+        locationPromptMessageId: 1, createdAt: now(), decidedAt: now(), locationSharedAt: now(),
+      });
+      const calendar = await app.inject({ url: "/appointments?month=2027-01", headers: operator });
+      expect(calendar.statusCode).toBe(200);
+      for (const text of [ "Asia/Dubai", "02:30", "13:00", "Synthetic Caller", "Existing appointment", "Location shared", "Requested" ]) {
+        expect(calendar.body).toContain(text);
+      }
+      expect((await post(`/appointments/${telegram}/status`, { status: "declined" })).statusCode).toBe(404);
+      expect((await post(`/appointments/${a.id}/status`, { status: "confirmed" })).statusCode).toBe(303);
+      expect((await post(`/appointments/${a.id}/status`, { status: "declined" })).statusCode).toBe(409);
+      expect((await app.inject({ url: "/appointments?month=2026-12", headers: operator })).body).not.toContain("Synthetic Caller");
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
+  });
+});

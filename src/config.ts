@@ -4,6 +4,7 @@ export type Config = {
   port: number;
   /** Interface the server listens on; 127.0.0.1 unless something outside must reach it, such as Telegram's webhook. */
   host: string;
+  dashboardRequireLogin: boolean;
   defaultTimezone: string;
   markdownDir: string;
   telegram: { botToken: string; mode: TelegramMode };
@@ -68,10 +69,13 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
       `DEFAULT_TIMEZONE must be an IANA timezone such as "Asia/Dubai", got "${defaultTimezone}"`,
     );
   }
+  const login = value("DASHBOARD_REQUIRE_LOGIN") ?? "false";
+  if (login !== "true" && login !== "false") throw new ConfigError("DASHBOARD_REQUIRE_LOGIN must be true or false.");
 
   return {
     port,
     host: value("HOST") ?? "127.0.0.1",
+    dashboardRequireLogin: login === "true",
     defaultTimezone,
     markdownDir: value("MARKDOWN_DIR") ?? "./markdown",
     telegram: { botToken: required("TELEGRAM_BOT_TOKEN"), mode: telegramMode(value) },

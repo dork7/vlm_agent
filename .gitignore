@@ -3,3 +3,7 @@ node_modules/
 /markdown/
 /models/
 .DS_Store
+/.run-local.mts
+/encrypted(3).fhc
+/yarn.lock
+/comms/*.log

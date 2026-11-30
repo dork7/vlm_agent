@@ -1,0 +1,18 @@
+<p id="workspace-pending" class="visually-hidden" role="status"></p>
+<script>
+  (() => {
+    const pending = document.getElementById("workspace-pending");
+    pending.closest(".workspace").addEventListener("submit", (event) => {
+      if (pending.textContent) {
+        event.preventDefault();
+        return;
+      }
+      pending.textContent = event.target.method === "get" ? "Loading properties…" : "Saving changes…";
+      pending.classList.remove("visually-hidden");
+    });
+    window.addEventListener("pageshow", () => {
+      pending.textContent = "";
+      pending.classList.add("visually-hidden");
+    });
+  })();
+</script>

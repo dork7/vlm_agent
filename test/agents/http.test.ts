@@ -24,14 +24,16 @@ describe('Agents console HTTP', () => {
     await server.ready();
   });
   afterAll(async () => { await server?.close(); if (dir) await rm(dir, { recursive: true, force: true }); });
-  const user = async () => (await database().users.insertOne({ username: 'alice', password: hashPassword('correct'), isAdmin: false, channelIdentities: [], createdAt: new Date() })).insertedId;
-  const get = (url: string, headers?: Record<string, string>) => server.inject({ method: 'GET', url, ...(headers ? { headers } : {}) });
-  const post = (url: string, body: Record<string, string>) => server.inject({ method: 'POST', url, ...form(body) });
+  const user = async () => (await database().users.insertOne({ username: 'alice', password: hashPassword('correct'), isAdmin: true, channelIdentities: [], createdAt: new Date() })).insertedId;
+  const credentials = auth('alice', 'correct');
+  const get = (url: string, headers: Record<string, string> = credentials) => server.inject({ method: 'GET', url, ...(headers ? { headers } : {}) });
+  const post = (url: string, body: Record<string, string>) => server.inject({ method: 'POST', url, ...form(body), headers: { ...form(body).headers, ...credentials } });
 
-  it('returns 503 without a User and 401 for invalid credentials', async () => {
-    expect((await get('/agents')).statusCode).toBe(503);
+  it('requires explicit operator credentials', async () => {
+    expect((await get('/agents', {})).statusCode).toBe(401);
     await user();
     expect((await get('/agents', auth('alice', 'wrong'))).statusCode).toBe(401);
+    expect((await get('/agents', {})).statusCode).toBe(401);
     expect((await get('/agents')).statusCode).toBe(200);
   });
   it('preserves bot form input on validation errors and masks saved tokens', async () => {
@@ -55,7 +57,7 @@ describe('Agents console HTTP', () => {
     const owner = await user();
     const a = await fixtureBot(store(), null);
     const b = await fixtureBot(store(), null);
-    const chat = await server.inject({ method: 'POST', url: `/agents/bots/${a._id}/test-chat`, payload: { text: 'Hi' } });
+    const chat = await server.inject({ method: 'POST', url: `/agents/bots/${a._id}/test-chat`, headers: credentials, payload: { text: 'Hi' } });
     expect(chat.statusCode).toBe(200);
     expect(chat.json().text).toBe('Hello from test chat');
     for (let i = 0; i < 23; i++) await store().messages.insertOne({ botId: a._id, channel: 'telegram', chatId: '123', role: 'customer', text: `entry ${i}`, listingIds: [], createdAt: new Date(Date.now() + i) });
@@ -64,7 +66,7 @@ describe('Agents console HTTP', () => {
     expect(logs.statusCode).toBe(200);
     expect(logs.body).toContain('entry 0');
     expect(logs.body).not.toContain('OTHER BOT SECRET');
-    await server.inject({ method: 'POST', url: `/agents/bots/${a._id}/test-chat/reset` });
+    await server.inject({ method: 'POST', url: `/agents/bots/${a._id}/test-chat/reset`, headers: credentials });
     expect(await store().messages.countDocuments({ botId: a._id, channel: 'console', chatId: String(owner) })).toBe(0);
     expect(await store().messages.countDocuments({ botId: a._id, channel: 'telegram' })).toBe(23);
     await store().appointments.insertOne({ botId: a._id, listingId: b._id, listingSummary: 'Requested place', customer: { channel: 'telegram', chatId: '1', name: null }, scheduledFor: new Date(), state: 'requested', agentNotifiedAt: null, locationPromptMessageId: null, createdAt: new Date(), decidedAt: null, locationSharedAt: null });

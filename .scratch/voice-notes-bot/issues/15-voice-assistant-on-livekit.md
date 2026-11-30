@@ -1,6 +1,6 @@
 # 15: Voice Assistant on LiveKit with local models
 
-**What to build:** A dashboard **Voice** page where a logged-in User talks out loud with a Voice Assistant through LiveKit, using only models on this machine: whisper.cpp to hear, a local OpenAI-compatible server (LocalAI) to answer and speak. A free conversation, not a Channel (ADR 0006).
+**What to build:** A dashboard **Voice** page where a logged-in User talks out loud with a Voice Assistant through LiveKit, using only models on this machine: whisper.cpp to hear, a local OpenAI-compatible server (LocalAI) to answer and speak. A free conversation, not a Channel (ADR 0009).
 
 **Blocked by:** 08
 
@@ -24,3 +24,5 @@
 - Turn handling is all local: `turnDetection: "vad"`, `interruption.mode: "vad"`, no preemptive generation, so nothing calls LiveKit's hosted models.
 - Known: on silence whisper.cpp can hear "you"; the VAD keeps silence from reaching it. The `vits-ljs-sherpa` voice says some words (e.g. "octopuses") so that whisper doesn't recognise them, which only matters for the scripted check.
 - Tests: `test/voice-config.test.ts`, `test/dashboard-voice.test.ts`, `test/voice-audio.test.ts` (WAV and `LocalTts` against a fake server), `test/whisper-stt.slow.test.ts` (`npm run test:slow` now runs every slow test).
+
+The browser Voice page uses the current dashboard User. Loopback preview keeps the first-admin shortcut, while hosted bindings require login (ADR 0010). The phone workspace dispatches a separate agent.

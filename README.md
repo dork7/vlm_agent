@@ -23,11 +23,11 @@ npm start            # start the app (Telegram long polling + Fastify)
 
 Startup fails with a message naming any missing required environment variable. With no Users in the database, it creates the first admin from `ADMIN_USERNAME`, `ADMIN_PASSWORD` and `ADMIN_TELEGRAM_ID` (your numeric Telegram user ID). The username and password default to `admin` / `changeme` when unset; startup prints a warning while the default password is in use, so set your own before the app is reachable by anyone else.
 
-The dashboard at http://127.0.0.1:3000/tasks opens without a login as the first admin (oldest User if there is no admin). Anyone who can reach the dashboard can use that User's pages and actions. Explicit HTTP Basic credentials still select another User; invalid credentials return an error without a browser login prompt.
+The dashboard at http://127.0.0.1:3000/tasks opens as the first admin in loopback preview. A non-loopback `HOST` requires HTTP Basic login. Set `DASHBOARD_REQUIRE_LOGIN=true` when exposing a loopback listener through a reverse proxy. Use HTTPS and change the default admin password before exposing it. Talk, Agents, Properties and Appointments require explicit credentials even on loopback.
 
 ## Voice page (optional)
 
-A User can talk with a voice assistant on the dashboard's **Voice** page. It runs on LiveKit and models on this machine: whisper.cpp hears, and an OpenAI-compatible server such as LocalAI thinks (`VOICE_LLM_MODEL`) and speaks (`VOICE_TTS_MODEL`). What is said there is not saved as Notes or Tasks (ADR 0006).
+A User can talk with a voice assistant on the dashboard's **Voice** page. It runs on LiveKit and models on this machine: whisper.cpp hears, and an OpenAI-compatible server such as LocalAI thinks (`VOICE_LLM_MODEL`) and speaks (`VOICE_TTS_MODEL`). What is said there is not saved as Notes or Tasks (ADR 0009).
 
 ```sh
 brew install livekit
@@ -49,3 +49,19 @@ Agent Bots answer customers on Telegram from a Dataset you import, following a M
 5. Your own data: **New Dataset**, upload a CSV or JSON file (or drop it in `dataset/`), map the location, unit type, price, images and payment fields, and check the missing-images report. Edit the bot's Conversation Guide in the console; changes apply to the next message.
 
 Set `DATASET_DIR` to use another folder. Chat logs and Appointments are on each bot's page.
+
+
+## Property workspace
+
+Sign in as a dashboard administrator. Open **Properties** to choose a mapped Dataset and add, edit, archive or restore its Listings. Archived Listings are excluded from customer search and booking. Workspace edits and archives survive re-import of the same source row. The source Dataset remains the place to manage bulk imports and field mapping.
+
+Open **Appointments** for the monthly schedule in your dashboard timezone. It includes existing Telegram requests and new phone requests, with channel and status on each entry. Confirm or decline phone requests in the calendar. Telegram requests continue through the linked Property Agent's buttons and location relay.
+
+### Inbound phone setup
+
+1. In the web service environment, set `PROPERTY_VOICE_BOT_ID` to an existing Agent Bot ID with a mapped Dataset and set a random `PROPERTY_VOICE_SECRET` (for example, generate one with `openssl rand -hex 32`). Use the normal isolated Mongo database and `npm ci`. Startup adds the calendar and SIP deduplication indexes to the existing Appointment collection.
+2. Provision an inbound LiveKit SIP trunk and an **individual** dispatch rule restricted to that trunk. Set the room prefix to `property-viewing-` and the named agent in the rule's room config to `property-viewings`. The browser **Voice** page continues to dispatch `voice-assistant` in separate rooms.
+3. On the hosted voice worker set `VOICE_AGENT_MODE=property`, `PROPERTY_VOICE_SIP_TRUNK` to the trunk ID, `PROPERTY_VOICE_API_URL` to the HTTPS app origin, and the same `PROPERTY_VOICE_SECRET`. Set the LiveKit credentials and the normal Whisper, LLM and TTS options. The worker needs a Whisper executable and model and network access to the OpenAI-compatible LLM/TTS service. Start it with `npm run voice-agent` on the configured host. Retain a separate browser-mode worker if the browser Voice page is enabled.
+4. For the hosted acceptance check, verify registration of both names where enabled, SIP dispatch from the intended trunk, a full audio turn with the chosen model's tool calling, one persisted viewing request, and the resulting calendar entry. Verify a tool API outage yields an honest failure and that the caller understands the request is pending. The workspace records phone decisions for manual follow-up. Automatic customer callbacks are outside this deployment.
+
+[LiveKit dispatch configuration](https://docs.livekit.io/agents/server/agent-dispatch/) · [Inbound SIP setup](https://docs.livekit.io/telephony/accepting-calls/workflow-setup/)

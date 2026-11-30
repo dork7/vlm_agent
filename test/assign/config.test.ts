@@ -12,17 +12,19 @@ describe("Task assignment configuration and mail delivery", () => {
     await server.close();
   });
   it("validates the secret, sign-up mode, sender and origin", () => {
-    const env = { PUBLIC_URL: "https://tasks.example/", ASSIGN_JWT_SECRET: "x".repeat(32) };
+    const env = { PUBLIC_URL: "https://tasks.example/", ASSIGN_JWT_SECRET: "x".repeat(32), RESEND_API_KEY: "re_test", MAIL_FROM: "login@example.com" };
     expect(loadAssignConfig(env)?.secureCookies).toBe(true);
     expect(() => loadAssignConfig({ ...env, ASSIGN_JWT_SECRET: "short" })).toThrow(AssignConfigError);
     expect(() => loadAssignConfig({ ...env, SIGNUP_MODE: "closed" })).toThrow(AssignConfigError);
-    expect(() => loadAssignConfig({ ...env, RESEND_API_KEY: "re_test" })).toThrow(/MAIL_FROM/);
+    expect(() => loadAssignConfig({ ...env, MAIL_FROM: "" })).toThrow(/MAIL_FROM/);
+    expect(() => loadAssignConfig({ ...env, RESEND_API_KEY: "" })).toThrow(/non-loopback/);
     expect(() => loadAssignConfig({ ...env, PUBLIC_URL: "javascript:bad" })).toThrow(AssignConfigError);
   });
   it("limits the no-login mode to loopback", () => {
     expect(loadAssignConfig({ ASSIGN_NO_LOGIN: "true", PORT: "4000" })?.publicUrl).toBe("http://127.0.0.1:4000");
     expect(() => loadAssignConfig({ ASSIGN_NO_LOGIN: "true", PUBLIC_URL: "https://tasks.example" })).toThrow(/local-only/);
     expect(() => loadAssignConfig({ ASSIGN_NO_LOGIN: "true", HOST: "0.0.0.0" })).toThrow(/local-only/);
+    expect(() => loadAssignConfig({ ASSIGN_NO_LOGIN: "true", NODE_ENV: "production" })).toThrow(/local-only/);
   });
   it("passes the link to Resend and prints it in console mode", async () => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: 200 }));

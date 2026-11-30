@@ -91,9 +91,12 @@
         } else if (message.type === "response") {
           responseEl.textContent = message.text;
           responseEl.hidden = false;
-          setStatus(READY, "ok");
+          setStatus("Speaking…");
         } else if (message.type === "error") {
           setStatus(message.text, "err");
+        } else if (message.type === "turn_complete") {
+          mic.disabled = false;
+          if (!statusEl.classList.contains("err")) setStatus(READY, "ok");
         }
       };
     }
@@ -129,6 +132,7 @@
         stream.getTracks().forEach((track) => track.stop());
         if (chunks.length === 0) { setStatus(READY, "ok"); return; }
         if (!ws || ws.readyState !== WebSocket.OPEN) { setStatus("Not connected, so that wasn't sent. Try again.", "err"); return; }
+        mic.disabled = true;
         ws.send(new Blob(chunks, { type: recorder.mimeType || mimeType }));
         ws.send("end");
         setStatus("Sending…");

@@ -12,7 +12,7 @@ describe("Task assignment login", () => {
   let app: ReturnType<typeof Fastify>;
   let now: Date;
   const mail: Mail[] = [];
-  const config = loadAssignConfig({ PUBLIC_URL: "http://assign.test", ASSIGN_JWT_SECRET: "x".repeat(32) })!;
+  const config = loadAssignConfig({ PUBLIC_URL: "http://assign.test", RESEND_API_KEY: "re_fixture", MAIL_FROM: "test@assign.test", ASSIGN_JWT_SECRET: "x".repeat(32) })!;
   beforeAll(async () => { mongo = await MongoMemoryServer.create(); client = await MongoClient.connect(mongo.getUri()); });
   beforeEach(async () => {
     now = new Date("2026-11-12T09:00:00Z"); mail.length = 0;
@@ -127,16 +127,18 @@ describe("Task assignment login", () => {
     await local.register(assignRoutes, { db: client.db(`local_${crypto.randomUUID()}`), config: localConfig, mailer: { send: async () => {} } });
     await local.ready();
     try {
-      const board = await local.inject("/assign");
+      const host = { host: "127.0.0.1:4000" };
+      expect((await local.inject({ url: "/assign", headers: { host: "elsewhere.example" } })).statusCode).toBe(403);
+      const board = await local.inject({ url: "/assign", headers: host });
       expect(board.statusCode).toBe(200);
       expect(board.body).toContain("Board");
       expect(board.body).not.toContain('href="/assign/settings"');
-      expect((await local.inject("/assign/login")).headers.location).toBe("/assign");
+      expect((await local.inject({ url: "/assign/login", headers: host })).headers.location).toBe("/assign");
       const cookie = (board.headers["set-cookie"] as string[]).find(x => x.startsWith("ta_csrf="))!.split(";")[0]!;
       const csrf = cookie.slice("ta_csrf=".length);
-      const created = await local.inject({ method: "POST", url: "/assign/tasks", headers: { cookie, "content-type": "application/x-www-form-urlencoded" }, payload: new URLSearchParams({ title: "No login needed", csrf }).toString() });
+      const created = await local.inject({ method: "POST", url: "/assign/tasks", headers: { ...host, cookie, "content-type": "application/x-www-form-urlencoded" }, payload: new URLSearchParams({ title: "No login needed", csrf }).toString() });
       expect(created.statusCode).toBe(303);
-      expect((await local.inject("/assign/tasks")).body).toContain("No login needed");
+      expect((await local.inject({ url: "/assign/tasks", headers: host })).body).toContain("No login needed");
     } finally { await local.close(); }
   });
 

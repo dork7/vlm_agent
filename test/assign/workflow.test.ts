@@ -16,7 +16,7 @@ describe("Task assignment workflow", () => {
   beforeAll(async () => { mongo = await MongoMemoryServer.create(); client = await MongoClient.connect(mongo.getUri()); });
   beforeEach(async () => {
     mail.length = 0; serverAddress = undefined; db = client.db(`workflow_${crypto.randomUUID()}`); app = Fastify({ logger: false });
-    await app.register(assignRoutes, { db, config: loadAssignConfig({ PUBLIC_URL: "http://assign.test", ASSIGN_JWT_SECRET: "x".repeat(32) })!, mailer: { send: async (m: Mail) => { mail.push(m.text); } } });
+    await app.register(assignRoutes, { db, config: loadAssignConfig({ PUBLIC_URL: "http://assign.test", RESEND_API_KEY: "re_fixture", MAIL_FROM: "test@assign.test", ASSIGN_JWT_SECRET: "x".repeat(32) })!, mailer: { send: async (m: Mail) => { mail.push(m.text); } } });
     await app.ready();
   });
   afterEach(async () => { await app.close(); });
@@ -118,7 +118,7 @@ describe("Task assignment workflow", () => {
     let output = "";
     const stream = new Writable({ write(chunk, _encoding, done) { output += String(chunk); done(); } });
     const logged = Fastify({ logger: { level: "info", stream } });
-    await logged.register(assignRoutes, { db: client.db(`log_${crypto.randomUUID()}`), config: loadAssignConfig({ PUBLIC_URL: "http://assign.test", ASSIGN_JWT_SECRET: "x".repeat(32) })!, mailer: { send: async () => {} } });
+    await logged.register(assignRoutes, { db: client.db(`log_${crypto.randomUUID()}`), config: loadAssignConfig({ PUBLIC_URL: "http://assign.test", RESEND_API_KEY: "re_fixture", MAIL_FROM: "test@assign.test", ASSIGN_JWT_SECRET: "x".repeat(32) })!, mailer: { send: async () => {} } });
     await logged.ready();
     await logged.inject({ method: "GET", url: "/l/AbCd123456" });
     await logged.close();
@@ -223,7 +223,7 @@ describe("Task assignment workflow", () => {
     await store.views.insertMany([view(91), view(89)]);
     await store.loginTokens.insertMany([{ email: "a@x.com", tokenHash: "old", expiresAt: new Date(now.getTime() - 1000) }, { email: "b@x.com", tokenHash: "new", expiresAt: new Date(now.getTime() + 1000) }]);
     await store.refreshTokens.insertMany([{ ownerId, tokenHash: "old", family: "1", expiresAt: new Date(now.getTime() - 1000) }, { ownerId, tokenHash: "new", family: "2", expiresAt: new Date(now.getTime() + 1000) }]);
-    const ctx = { store, config: loadAssignConfig({ PUBLIC_URL: "http://assign.test", ASSIGN_JWT_SECRET: "x".repeat(32) })!, mailer: { send: async () => {} }, now: () => now, limiter: createRateLimiter(() => now) };
+    const ctx = { store, config: loadAssignConfig({ PUBLIC_URL: "http://assign.test", RESEND_API_KEY: "re_fixture", MAIL_FROM: "test@assign.test", ASSIGN_JWT_SECRET: "x".repeat(32) })!, mailer: { send: async () => {} }, now: () => now, limiter: createRateLimiter(() => now) };
     await purgeOld(ctx); await purgeOld(ctx);
     expect(await store.views.countDocuments()).toBe(1);
     expect(await store.loginTokens.countDocuments()).toBe(1);
@@ -1015,7 +1015,7 @@ describe("Task assignment workflow", () => {
       const done = (await store.tasks.findOne({ _id: t._id }))!;
       expect(done.doneAt).toBeInstanceOf(Date);
       const later = new Date(Date.now() + 400 * 86_400_000);
-      await purgeOld({ store, config: loadAssignConfig({ PUBLIC_URL: "http://assign.test", ASSIGN_JWT_SECRET: "x".repeat(32) })!, mailer: { send: async () => {} }, now: () => later, limiter: createRateLimiter(() => later) });
+      await purgeOld({ store, config: loadAssignConfig({ PUBLIC_URL: "http://assign.test", RESEND_API_KEY: "re_fixture", MAIL_FROM: "test@assign.test", ASSIGN_JWT_SECRET: "x".repeat(32) })!, mailer: { send: async () => {} }, now: () => later, limiter: createRateLimiter(() => later) });
       expect(await store.tasks.countDocuments({ _id: t._id, status: "done", doneAt: { $exists: true } })).toBe(1);
       await postForm(`/l/${code}/tasks/${t._id}/status`, "status=open");
       expect((await store.tasks.findOne({ _id: t._id }))!.doneAt).toBeUndefined();
