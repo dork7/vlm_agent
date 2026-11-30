@@ -4,9 +4,9 @@
 
 **Blocked by:** none
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `src/main.ts` default-password warning: "change the password from the dashboard after logging in" no longer matches, since the password now only matters for HTTP Basic credentials.
-- [ ] ADR for the Voice Assistant (see issue 18): "joinable by the logged-in User alone" becomes the current dashboard User.
-- [ ] Issue 15: "a logged-in User" and the criterion "not logged in is 401". Requests without credentials now get a token as the first admin (`test/dashboard-voice.test.ts`, "opens the page, client and a voice session without credentials"). Add a comment saying this changed, rather than rewriting the history.
-- [ ] Comments in `src/dashboard/` that still say "logged-in" (e.g. `render` in `http.ts`) are updated.
+- [x] `src/main.ts` default-password warning: "change the password from the dashboard after logging in" no longer matches, since the password now only matters for HTTP Basic credentials.
+- [x] ADR for the Voice Assistant (see issue 18): "joinable by the logged-in User alone" becomes the current dashboard User.
+- [x] Issue 15: "a logged-in User" and the criterion "not logged in is 401". Requests without credentials now get a token as the first admin (`test/dashboard-voice.test.ts`, "opens the page, client and a voice session without credentials"). Add a comment saying this changed, rather than rewriting the history.
+- [x] Comments in `src/dashboard/` that still say "logged-in" (e.g. `render` in `http.ts`) are updated.

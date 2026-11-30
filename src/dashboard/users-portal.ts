@@ -14,7 +14,7 @@ import { adminOnly, badRequest, field, notFound, parseId, render, type Form } fr
 
 export type UsersPortalOptions = { database: Database; defaultTimezone: string };
 
-/** The admin-only Users portal, mounted inside the dashboard so the request already carries its logged-in User. */
+/** The admin-only Users portal, mounted inside the dashboard so the request already carries its current User. */
 export const usersPortalRoutes: FastifyPluginAsync<UsersPortalOptions> = async (app, { database, defaultTimezone }) => {
   app.addHook("onRequest", adminOnly("manage Users"));
 

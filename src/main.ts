@@ -40,7 +40,8 @@ async function main() {
   if (config.firstAdmin.password === DEFAULT_ADMIN.password) {
     console.warn(
       `ADMIN_PASSWORD is not set, so a new first admin gets the default password "${DEFAULT_ADMIN.password}". ` +
-        "Set ADMIN_PASSWORD, or change the password from the dashboard after logging in.",
+        "Set ADMIN_PASSWORD before creating the first admin, or change that User's password in the Users portal. " +
+        "The password is used for explicit HTTP Basic credentials.",
     );
   }
   await ensureFirstAdmin(database, { ...config.firstAdmin, timezone: config.defaultTimezone });
