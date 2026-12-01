@@ -250,7 +250,7 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
     const existing = field(request.body, "existing");
     const filename = field(request.body, "filename");
     const content = request.body?.content ?? "";
-    const fail = async (message: string) => page(reply, "dataset-new", { files: await datasetFiles(), values: { name }, errors: [message] }, 400);
+    const fail = async (message: string, status = 400) => page(reply, "dataset-new", { files: await datasetFiles(), values: { name }, errors: [message] }, status);
     try {
       let sourceFile = existing;
       if (!sourceFile) {
@@ -260,8 +260,9 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
       const dataset = await importDataset({ store, datasetDir, sourceFile, ...(name ? { name } : {}), now });
       return reply.redirect(`/agents/datasets/${dataset._id}`, 303);
     } catch (error) {
-      if (error instanceof DatasetError) return fail(error.message);
-      throw error;
+      if (error instanceof DatasetError) return fail(error.message, error.status);
+      request.log.error({ err: error }, "Dataset publication failed");
+      return fail("The import could not be completed. Check the current Dataset before retrying.", 503);
     }
   });
 
@@ -298,8 +299,9 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
     try {
       await importDataset({ store, datasetDir, sourceFile: dataset.sourceFile, mapping: selected, ...(referenceField !== undefined ? { referenceField } : {}), datasetId: _id, now });
     } catch (error) {
-      if (error instanceof DatasetError) return datasetPage(reply, request.params.id, { errors: [error.message], selected, referenceField, code: 400 });
-      throw error;
+      if (error instanceof DatasetError) return datasetPage(reply, request.params.id, { errors: [error.message], selected, referenceField, code: error.status });
+      request.log.error({ err: error }, "Dataset publication failed");
+      return datasetPage(reply, request.params.id, { errors: ["The import could not be completed. Check the current Dataset before retrying."], selected, referenceField, code: 503 });
     }
     return reply.redirect(`/agents/datasets/${_id}?imported=1`, 303);
   });
@@ -311,8 +313,9 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
     try {
       await importDataset({ store, datasetDir, sourceFile: dataset.sourceFile, datasetId: _id, now });
     } catch (error) {
-      if (error instanceof DatasetError) return datasetPage(reply, request.params.id, { errors: [error.message], code: 400 });
-      throw error;
+      if (error instanceof DatasetError) return datasetPage(reply, request.params.id, { errors: [error.message], code: error.status });
+      request.log.error({ err: error }, "Dataset publication failed");
+      return datasetPage(reply, request.params.id, { errors: ["The import could not be completed. Check the current Dataset before retrying."], code: 503 });
     }
     return reply.redirect(`/agents/datasets/${_id}?imported=1`, 303);
   });

@@ -10,7 +10,7 @@ const now = () => new Date('2026-11-28T10:00:00Z');
 const call = (name: string, args: object) => ({ id: 'call-1', name, arguments: JSON.stringify(args) });
 
 describe('Agent engine', () => {
-  const database = useMemoryMongo();
+  const database = useMemoryMongo({ replicaSet: true });
   it('loops through search tool; only tool rows become cards and no-results returns alternatives', async () => {
     const f = await fixtureDir();
     try {

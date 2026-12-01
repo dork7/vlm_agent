@@ -25,7 +25,7 @@
       </div>
     <% } %>
     <input type="hidden" name="dataset" value="<%= dataset._id %>">
-    <input type="hidden" name="revision" value="<%= dataset.importedAt.toISOString() %>">
+    <input type="hidden" name="revision" value="<%= revision %>">
     <h2>Listing details</h2>
     <% if (retired) { %><p>This Listing was withdrawn from the source file. Re-import it before editing.</p><% } %>
     <fieldset <%= retired ? "disabled" : "" %> class="editor-fieldset">

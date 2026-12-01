@@ -35,7 +35,7 @@ function transport() {
 }
 
 describe('end to end with the sample bot', () => {
-  const database = useMemoryMongo();
+  const database = useMemoryMongo({ replicaSet: true });
   it('search, booking, Property Agent link and confirm, location relay, console views', async () => {
     const store = createAgentsStore(database().db);
     await seedSampleData(store, datasetDir, {});
