@@ -73,6 +73,48 @@ describe("Task assignment login", () => {
     expect((await app.inject({ method: "GET", url: "/assign", headers: { cookie: replacement } })).statusCode).toBe(302);
     expect((await app.inject({ method: "GET", url: "/assign", headers: { cookie: secondCookies } })).statusCode).toBe(200);
   });
+  it("expires a continuously refreshed session at the absolute age limit", async () => {
+    const startedAt = now.getTime();
+    await post("/assign/login", { email: "absolute@example.com" });
+    const token = new URL(mail.at(-1)!.text.match(/http:\/\/\S+/)![0]!).searchParams.get("token")!;
+    const login = await post("/assign/auth", { token });
+    const refresh = (response: typeof login) => [response.headers["set-cookie"] ?? []].flat()
+      .find((cookie) => cookie.startsWith("ta_refresh="))?.split(";")[0];
+    let cookie = refresh(login);
+    for (const day of [25, 50, 75, 89]) {
+      now = new Date(startedAt + day * 86_400_000);
+      const page = await app.inject({ url: "/assign", headers: { cookie } });
+      expect(page.statusCode).toBe(200);
+      cookie = refresh(page);
+      expect(cookie).toBeDefined();
+    }
+    now = new Date(startedAt + 90 * 86_400_000);
+    expect((await app.inject({ url: "/assign", headers: { cookie } })).statusCode).toBe(302);
+  });
+
+  it("rejects a matching but unsigned CSRF cookie and submitted token", async () => {
+    const forged = "a".repeat(32) + "." + "b".repeat(43);
+    const result = await app.inject({
+      method: "POST", url: "/assign/login",
+      headers: { "content-type": "application/x-www-form-urlencoded", cookie: `ta_csrf=${forged}` },
+      payload: new URLSearchParams({ email: "csrf@example.com", csrf: forged }).toString(),
+    });
+    expect(result.statusCode).toBe(403);
+    expect(mail).toHaveLength(0);
+  });
+
+  it("requires fresh email verification before setting a first password", async () => {
+    await post("/assign/login", { email: "stale-magic@example.com" });
+    const token = new URL(mail.at(-1)!.text.match(/http:\/\/\S+/)![0]!).searchParams.get("token")!;
+    const login = await post("/assign/auth", { token });
+    const cookies = [login.headers["set-cookie"] ?? []].flat().map((header) => header.split(";")[0]!)
+      .filter((cookie) => cookie.startsWith("ta_access=") || cookie.startsWith("ta_refresh=")).join("; ");
+    now = new Date(now.getTime() + 11 * 60_000);
+    const result = await post("/assign/password-offer", { password: "long-password" }, cookies);
+    expect(result.statusCode).toBe(403);
+    expect(mail).toHaveLength(1);
+  });
+
   it("accepts only the newest unused email link", async () => {
     const latest = async () => {
       await post("/assign/login", { email: "newest@example.com" });

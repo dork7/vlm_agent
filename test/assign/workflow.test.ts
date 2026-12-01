@@ -13,10 +13,12 @@ import { createRateLimiter } from "../../src/assign/rate-limit.ts";
 describe("Task assignment workflow", () => {
   let mongo: MongoMemoryServer, client: MongoClient, db: Db, app: ReturnType<typeof Fastify>, serverAddress: string | undefined;
   const mail: string[] = [];
+  let clock: Date;
   beforeAll(async () => { mongo = await MongoMemoryServer.create(); client = await MongoClient.connect(mongo.getUri()); });
   beforeEach(async () => {
+    clock = new Date();
     mail.length = 0; serverAddress = undefined; db = client.db(`workflow_${crypto.randomUUID()}`); app = Fastify({ logger: false });
-    await app.register(assignRoutes, { db, config: loadAssignConfig({ PUBLIC_URL: "http://assign.test", RESEND_API_KEY: "re_fixture", MAIL_FROM: "test@assign.test", ASSIGN_JWT_SECRET: "x".repeat(32) })!, mailer: { send: async (m: Mail) => { mail.push(m.text); } } });
+    await app.register(assignRoutes, { db, config: loadAssignConfig({ PUBLIC_URL: "http://assign.test", RESEND_API_KEY: "re_fixture", MAIL_FROM: "test@assign.test", ASSIGN_JWT_SECRET: "x".repeat(32) })!, mailer: { send: async (m: Mail) => { mail.push(m.text); } }, now: () => clock });
     await app.ready();
   });
   afterEach(async () => { await app.close(); });
@@ -136,6 +138,7 @@ describe("Task assignment workflow", () => {
     await Promise.all([app.inject({ method: "POST", url: `${url}/view`, headers: { "user-agent": "Mozilla/5.0 Chrome" } }), app.inject({ method: "POST", url: `${url}/view`, headers: { "user-agent": "Mozilla/5.0 Chrome" } })]);
     expect((await store.assignments.findOne({ _id: assignment._id }))!.viewCount).toBe(2);
     expect(await store.events.countDocuments({ kind: "assignment.opened" })).toBe(1);
+    expect((await store.views.find({ assignmentId: assignment._id }).toArray()).map((row) => row.occurrences)).toEqual([2]);
     await owner.post(`/assign/lists/${list._id}/remove`, { taskId: task._id.toHexString() });
     const stale = await postForm(`${url}/tasks/${task._id}/status`, "status=done");
     expect(stale.statusCode).toBe(404);
@@ -248,6 +251,9 @@ describe("Task assignment workflow", () => {
     await owner.post(`/assign/tasks/${tasks[0]!._id}/status`, { status: "done" });
     expect(await store.events.countDocuments({ listId: list._id, kind: "list.complete" })).toBe(2);
     expect((await owner.get("/assign")).body).toMatch(/Activity \([1-9]/);
+    const crossSite = await app.inject({ url: "/assign/feed", headers: { cookie: owner.cookie(), "sec-fetch-site": "cross-site" } });
+    expect(crossSite.statusCode).toBe(200);
+    expect((await owner.get("/assign")).body).toMatch(/Activity \([1-9]/);
     await owner.post("/assign/feed/read", { event: String((await store.events.findOne({}, { sort: { seq: -1 } }))!.seq) });
     expect((await owner.get("/assign")).body).toContain("Activity (0 unread)");
   });
@@ -356,12 +362,22 @@ describe("Task assignment workflow", () => {
     const now = new Date();
     const legacy = db.collection("ta_tasks");
     await legacy.insertMany(["both", "reason", "note", "neither"].map((title, index) => ({ ownerId: account._id, title, tags: [], instruction: "", note: index === 0 || index === 2 ? "old note" : "", ...(index < 2 ? { blockedReason: "old reason" } : {}), status: index < 2 ? "blocked" : "open", createdAt: now, updatedAt: now })));
+    const basic = { ownerId: account._id, tags: [], instruction: "", createdAt: now, updatedAt: now };
+    await legacy.insertMany([
+      { ...basic, title: "non-blocked", status: "open", note: "preserve", blockedReason: "obsolete" },
+      { ...basic, title: "length", status: "blocked", note: "N".repeat(1999), blockedReason: "long reason" },
+      { ...basic, title: "nullable", status: "blocked", note: null, blockedReason: "only reason" },
+    ]);
     await db.collection("ta_migrations").deleteMany({});
     await openAssignStore(db); await openAssignStore(db);
     expect((await store.tasks.findOne({ title: "both" }))!.note).toBe("old reason\n\nold note");
     expect((await store.tasks.findOne({ title: "reason" }))!.note).toBe("old reason");
     expect((await store.tasks.findOne({ title: "note" }))!.note).toBe("old note");
     expect((await store.tasks.findOne({ title: "neither" }))!.note).toBe("");
+    expect((await store.tasks.findOne({ title: "non-blocked" }))!.note).toBe("preserve");
+    expect((await store.tasks.findOne({ title: "length" }))!.note).toHaveLength(2000);
+    expect((await store.tasks.findOne({ title: "nullable" }))!.note).toBe("only reason");
+    expect(await legacy.countDocuments({ blockedReason: { $exists: true } })).toBe(0);
     const task = (await store.tasks.findOne({ title: "neither" }))!;
     await store.tasks.updateOne({ _id: task._id }, { $set: { kind: "copy" } });
     expect((await owner.post(`/assign/tasks/${task._id}/status`, { status: "blocked" })).statusCode).toBe(303);
@@ -629,6 +645,16 @@ describe("Task assignment workflow", () => {
       for (const body of [(await app.inject({ method: "GET", url: link })).body, await ownerRow()]) expect(body).toContain("Overdue");
       await owner.post(`/assign/tasks/${task._id}/status`, { status: "done" });
       for (const body of [(await app.inject({ method: "GET", url: link })).body, await ownerRow()]) expect(body).not.toContain("Overdue");
+    });
+    it("marks an unfinished Task overdue when the clock crosses its deadline", async () => {
+      clock = new Date("2099-03-04T09:29:59Z");
+      const { task, link } = await dueTask({ deadlineDate: "2099-03-04", deadlineTime: "09:30", timezoneOffset: "0" });
+      const before = await app.inject(link);
+      expect(before.body).not.toContain("badge overdue");
+      clock = new Date("2099-03-04T09:30:01Z");
+      const after = await app.inject(link);
+      const row = after.body.match(new RegExp(`<article id="task-${task._id}"[\\s\\S]*?</article>`))?.[0];
+      expect(row).toContain("badge overdue");
     });
     it("marks an Overdue Task in the collapsed summary and the board row, never a Done one", async () => {
       const { owner, task, link, ownerRow } = await dueTask();

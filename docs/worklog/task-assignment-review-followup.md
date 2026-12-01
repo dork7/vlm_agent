@@ -17,15 +17,15 @@ This branch starts at frozen PR #43, SHA 8edd57cfe6b333975c2f0f495e5f43e0bfc3e37
 | 11 | Fixed. Status writes check previous status and Blocked Note. Feed records the actual transition. |
 | 12 | Fixed. A long legacy Note does not prevent Done or Reopen. Changed Notes use the length limit. |
 | 13 | Fixed the cleanup race. Assignment uses a scoped Person upsert and no longer deletes a Person during failed link compensation. |
-| 14 | Implemented current-password or recent verified-link checks and a change email. Age-expiry path coverage remains. |
+| 14 | Implemented current-password or recent verified-link checks and a change email. An HTTP test verifies rejection after the proof expires. |
 | 15 | Implemented email validation, newest outstanding token behavior and a uniform provider-failure response. |
-| 16 | Implemented a 90-day absolute cap, scoped access cookies and signed double-submit CSRF. Owner visits still do not count as Assignee views. Focused age-cap and forged-cookie cases remain. |
+| 16 | Implemented a 90-day absolute cap, scoped access cookies and signed double-submit CSRF. Owner visits still do not count as Assignee views. HTTP tests verify the age cap after continued refresh and rejection of an unsigned token. |
 | 17 | Partial. Housekeeping expires events and view rows, and views coalesce by Assignment, day and visitor category. Quota values, pagination and owner-local sequence IDs remain. |
 | 18 | Already met at the base. Config disallows production no-login, checks Host and warns at local startup. |
-| 19 | Implemented local back-link fallback and explicit Feed read action. GET uses Fetch Metadata or a same-origin Referer. Form parsing retains its null-prototype parser. Additional hostile-input cases remain. |
+| 19 | Implemented local back-link fallback and explicit Feed read action. Only same-origin Fetch Metadata permits automatic marking on GET. A cross-origin regression exercises that path. Form parsing retains its null-prototype parser. Additional hostile-input cases remain. |
 | 20 | Implemented scoped replay bounds and link-specific revocation. A replacement-link replay regression exercises the prior-link case. |
 | 21 | Implemented validation before attaching Tasks, List event ordering, deadline summaries and repeated tag query handling. |
-| 22 | Partial. Added concurrency, status, SSE, link lifecycle and field feedback regressions. Clock-crossing Overdue, rendered view toggle and complete migration-edge coverage remain. |
+| 22 | Partial. Added concurrency, status, SSE, link lifecycle and field feedback regressions. Added clock-crossing Overdue and migration cases for nonblocked rows, long combined Notes and null values. Rendered view toggle and remaining row assertions are open. |
 | 23 | Partial. Kept the existing lockfile and documented trusted proxy, rate budgets and housekeeping. A CI audit check and ADR and glossary cleanup remain. |
 | 24 | Partial. Removed the unused Board template and closed the event-kind type. Shared constants for all limits, cookies and descriptions remain. |
 | 25 | Partial. Create and edit share field validation and List changes share mutation helpers. Some handler guards, revoke paths and error rendering remain separate. |
