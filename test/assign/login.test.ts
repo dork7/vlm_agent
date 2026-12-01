@@ -61,13 +61,28 @@ describe("Task assignment login", () => {
     const secondLogin = await post("/assign/auth", { token: secondToken });
     const secondCookies = (secondLogin.headers["set-cookie"] as string[]).map(x => x.split(";")[0]!).filter(x => x.startsWith("ta_access=") || x.startsWith("ta_refresh=")).join("; ");
     now = new Date(now.getTime() + 901_000);
+    const stream = await app.inject({ method: "GET", url: "/assign/events", headers: { cookie: cookies } });
+    expect(stream.body).toContain("event: reauthenticate");
+    expect([stream.headers["set-cookie"] || []].flat().some((cookie) => cookie.startsWith("ta_refresh="))).toBe(false);
     const [one, two] = await Promise.all([app.inject({ method: "GET", url: "/assign", headers: { cookie: cookies } }), app.inject({ method: "GET", url: "/assign", headers: { cookie: cookies } })]);
     expect(one.statusCode).toBe(200); expect(two.statusCode).toBe(200);
     const replacement = (one.headers["set-cookie"] as string[]).find(x => x.startsWith("ta_refresh="))!.split(";")[0]!;
+    expect((two.headers["set-cookie"] as string[]).find(x => x.startsWith("ta_refresh="))?.split(";")[0]).toBe(replacement);
     now = new Date(now.getTime() + 31_000);
     expect((await app.inject({ method: "GET", url: "/assign", headers: { cookie: cookies } })).statusCode).toBe(302);
     expect((await app.inject({ method: "GET", url: "/assign", headers: { cookie: replacement } })).statusCode).toBe(302);
-    expect((await app.inject({ method: "GET", url: "/assign", headers: { cookie: secondCookies } })).statusCode).toBe(302);
+    expect((await app.inject({ method: "GET", url: "/assign", headers: { cookie: secondCookies } })).statusCode).toBe(200);
+  });
+  it("accepts only the newest unused email link", async () => {
+    const latest = async () => {
+      await post("/assign/login", { email: "newest@example.com" });
+      const link = mail.at(-1)!.text.match(/http:\/\/\S+/)![0]!;
+      return new URL(link).searchParams.get("token")!;
+    };
+    const old = await latest();
+    const current = await latest();
+    expect((await post("/assign/auth", { token: old })).statusCode).toBe(400);
+    expect((await post("/assign/auth", { token: current })).statusCode).toBe(303);
   });
   it("offers a password, rate-limits guesses, and signs out everywhere", async () => {
     await post("/assign/login", { email: "owner@example.com" });
@@ -115,8 +130,8 @@ describe("Task assignment login", () => {
     const unavailable = await app.inject("/l/AbCd123456");
     for (const response of [login, unavailable]) {
       expect(response.body).toContain("prefers-color-scheme: light");
-      expect(response.body).toContain("Theme:");
-      expect(response.body).toContain("aria-live");
+      expect(response.body).toContain('/assign/assets/theme.js');
+      expect(response.headers["content-security-policy"]).toContain("script-src 'self'");
       expect(response.body).toContain("--surface-1");
     }
     expect(unavailable.headers["x-robots-tag"]).toBe("noindex");

@@ -17,7 +17,7 @@
     <main id="main" class="auth-card">
       <h1>Task assignment</h1>
       <% if (locals.error) { %><p class="error" role="alert"><%= error %></p><% } %>
-      <form method="post" action="/assign/login">
+      <form method="post" action="/assign/login"><%- csrf() %>
         <h2>Log in with email</h2>
         <p class="hint">We'll email you a one-time login link. No password needed.</p>
         <div class="field">
@@ -26,7 +26,7 @@
         </div>
         <button>Send login link</button>
       </form>
-      <form method="post" action="/assign/password-login">
+      <form method="post" action="/assign/password-login"><%- csrf() %>
         <h2>Or use a password</h2>
         <p class="hint">Only works if you set a password after logging in with a link.</p>
         <div class="field">

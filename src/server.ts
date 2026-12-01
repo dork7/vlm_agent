@@ -22,7 +22,9 @@ export function buildServer(options: {
   agents?: AgentsOptions;
   propertyVoice?: { config: PropertyVoiceApiConfig; store: AgentsStore; defaultTimezone: string; now?: () => Date };
 }): FastifyInstance {
-  const server = Fastify({ trustProxy: options.assign?.config.trustProxy ?? false, logger: options.logger === false ? false : {
+  const proxy = options.assign?.config.trustProxy ?? false;
+  const trustProxy = typeof proxy === "number" ? (_address: string, hop: number) => hop < proxy : proxy;
+  const server = Fastify({ trustProxy, logger: options.logger === false ? false : {
     serializers: { req: (request) => ({ method: request.method, url: request.url?.replace(/\/l\/[A-Za-z0-9]{10}/g, "/l/[redacted]").replace(/([?&]token=)[^&]+/g, "$1[redacted]") }) },
   } });
   server.decorate("agentsPage", options.agents !== undefined);
