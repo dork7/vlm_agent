@@ -17,4 +17,3 @@ export async function ownerWrite<T>(scope: object, ownerId: ObjectId | string, o
     if (queue.get(key) === tail) queue.delete(key);
   }
 }
-
