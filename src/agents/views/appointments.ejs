@@ -1,7 +1,8 @@
 <%- include("../../dashboard/views/header", { title: bot.name + " appointments" }) %>
 <h1><%= bot.name %>: appointments</h1>
 <p><a href="/agents/bots/<%= bot._id %>">← Bot</a></p>
-<% if (bot.propertyAgent.telegramId === null) { %><p class="warn">No Property Agent is linked, so customers cannot book viewings.</p><% } else { %><p>Property Agent: <%= bot.propertyAgent.name || 'linked' %> (Telegram ID <%= bot.propertyAgent.telegramId %>).</p><% } %>
+<% if (bot.propertyAgent.telegramId === null) { %><p class="warn">Telegram viewing requests require a linked Property Agent.</p><% } else { %><p>Telegram Property Agent: <%= bot.propertyAgent.name || 'linked' %> (Telegram ID <%= bot.propertyAgent.telegramId %>).</p><% } %>
+<% if (appointments.some((appointment) => appointment.customer.channel === "sip")) { %><p>Phone requests are managed in <a href="/appointments">Appointments</a>.</p><% } %>
 <p class="row-actions"><a href="/agents/bots/<%= bot._id %>/appointments"<%= state ? '' : ' aria-current=page' %>>All</a>
 <% for (const s of states) { %><a href="/agents/bots/<%= bot._id %>/appointments?state=<%= s %>"<%= state === s ? ' aria-current=page' : '' %>><%= s %></a><% } %></p>
 <% if (appointments.length === 0) { %><p>No appointments<%= state ? ' in this state' : ' yet' %>.</p><% } else { %>
@@ -9,7 +10,7 @@
   <thead><tr><th>Requested</th><th>Customer</th><th>Listing</th><th>Viewing time</th><th>State</th></tr></thead>
   <tbody>
   <% for (const a of appointments) { %>
-    <tr><td><%= shown(a.createdAt) %></td><td><%= a.customer.name || a.customer.chatId %> (<%= a.customer.channel %>)</td><td><%= a.listingSummary %></td><td><%= shown(a.scheduledFor) %></td><td><%= a.state %></td></tr>
+    <tr><td><%= shown(a.createdAt) %></td><td><%= a.customer.name || "Customer" %> (<%= a.customer.channel === "sip" ? "Phone" : a.customer.channel %>)</td><td><%= a.listingSummary %><% if (!availableListings.has(String(a.listingId))) { %> <small>Archived or unavailable</small><% } %></td><td><%= shown(a.scheduledFor) %></td><td><%= a.state %></td></tr>
   <% } %>
   </tbody>
 </table></div>

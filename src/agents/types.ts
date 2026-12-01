@@ -14,6 +14,8 @@ export type DatasetDoc = {
   sourceFile: string;
   fields: string[];
   mapping: FieldMapping | null;
+  /** Column containing the brokerage's durable Listing identifier. */
+  referenceField?: string;
   rowCount: number;
   missingImages: MissingImage[];
   importedAt: Date;
@@ -36,6 +38,8 @@ export type DatasetRowDoc = {
   workspaceManaged?: boolean;
   /** Fingerprint of the original import row, before a workspace edit or archive. */
   sourceKey?: string;
+  sourceReference?: string;
+  sourceRetired?: boolean;
 };
 
 export type Persona = {

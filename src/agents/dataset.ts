@@ -1,7 +1,7 @@
 import { access } from "node:fs/promises";
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { basename, extname, join, resolve, sep } from "node:path";
-import { ObjectId } from "mongodb";
+import { ObjectId, type AnyBulkWriteOperation, type WithId } from "mongodb";
 import { createHash } from "node:crypto";
 import { parseCsv } from "./csv.ts";
 import { normalizeUnitType } from "./unit-type.ts";
@@ -110,6 +110,8 @@ export type ImportInput = {
   sourceFile: string;
   name?: string;
   mapping?: Partial<FieldMapping>;
+  /** Empty clears the selected reference column. Omission retains the last mapping. */
+  referenceField?: string;
   /** Re-import into this existing Dataset, replacing its rows. */
   datasetId?: ObjectId;
   now?: () => Date;
@@ -119,11 +121,17 @@ export function sourceRowKey(data: Record<string, string>): string {
   return createHash("sha256").update(JSON.stringify(Object.entries(data).sort(([a], [b]) => a.localeCompare(b)))).digest("hex");
 }
 
-/**
- * Imports (or re-imports) a Dataset file. Rows are only stored once a valid mapping exists; without one the Dataset keeps
- * its field list so the operator can map it. Re-import replaces every row, so later searches see the new data at once.
- */
-export async function importDataset(input: ImportInput): Promise<DatasetDoc & { _id: ObjectId }> {
+/** Derive indexed customer-search values from the same raw data and mapping used to display a Listing. */
+export function mappedListingData(data: Record<string, string>, mapping: FieldMapping) {
+  return {
+    location: data[mapping.location]?.trim() ?? "",
+    unitType: normalizeUnitType(data[mapping.unit_type] ?? ""),
+    price: parsePrice(data[mapping.price] ?? ""),
+    images: splitImages(data[mapping.images] ?? ""),
+  };
+}
+
+export async function importDataset(input: ImportInput): Promise<WithId<DatasetDoc>> {
   const { store, datasetDir, sourceFile, now = () => new Date() } = input;
   const path = insideFolder(datasetDir, sourceFile);
   if (!path) throw new DatasetError("That file is outside the dataset folder.");
@@ -135,48 +143,99 @@ export async function importDataset(input: ImportInput): Promise<DatasetDoc & { 
   if (input.datasetId && !existing) throw new DatasetError("That Dataset does not exist.");
   const requested = input.mapping ?? existing?.mapping ?? guessMapping(fields);
   const checked = validateMapping(fields, requested);
-  if (existing?.mapping && !checked.ok) throw new DatasetError(checked.problems.join(" "));
+  if ((input.mapping || existing?.mapping) && !checked.ok) throw new DatasetError(checked.problems.join(" "));
+
+  const referenceField = input.referenceField ?? existing?.referenceField ?? "";
+  const references = new Set<string>();
+  if (referenceField) {
+    if (!fields.includes(referenceField)) throw new DatasetError("Choose a reference field that exists in the file.");
+    for (const [index, row] of records.entries()) {
+      const reference = row[referenceField]?.trim() ?? "";
+      if (!reference || references.has(reference)) {
+        throw new DatasetError(`Listing references must be non-empty and unique. Check row ${index + 1}.`);
+      }
+      references.add(reference);
+    }
+  }
 
   const _id = existing?._id ?? new ObjectId();
+  const retained = existing ? await store.rows.find({ datasetId: _id }).sort({ _id: 1 }).toArray() : [];
+  const reconciled = checked.ok
+    ? reconcileRows(_id, records, retained, checked.mapping, referenceField, existing?.referenceField)
+    : [];
   const missingImages: MissingImage[] = [];
-  const rows: DatasetRowDoc[] = [];
-  const overrides = new Map<string, number>();
-  if (existing) {
-    const managed = await store.rows.find({ datasetId: _id, workspaceManaged: true, sourceKey: { $exists: true } })
-      .project<{ sourceKey: string }>({ sourceKey: 1 }).toArray();
-    for (const { sourceKey } of managed) overrides.set(sourceKey, (overrides.get(sourceKey) ?? 0) + 1);
-  }
-  if (checked.ok) {
-    const m = checked.mapping;
-    for (const [i, data] of records.entries()) {
-      const sourceKey = sourceRowKey(data);
-      const overridden = overrides.get(sourceKey) ?? 0;
-      if (overridden > 0) {
-        overrides.set(sourceKey, overridden - 1);
-        continue;
+  for (const row of reconciled.filter((row) => !row.archived)) {
+    for (const image of row.images) {
+      const imagePath = insideFolder(datasetDir, image.startsWith("images/") ? image : join("images", image));
+      if (!imagePath || !await access(imagePath).then(() => true, () => false)) {
+        missingImages.push({ row: row.index, path: image });
       }
-      const images = splitImages(data[m.images] ?? "");
-      for (const image of images) {
-        const imagePath = insideFolder(datasetDir, image.startsWith("images/") ? image : join("images", image));
-        const found = imagePath ? await access(imagePath).then(() => true, () => false) : false;
-        if (!found) missingImages.push({ row: i + 1, path: image });
-      }
-      rows.push({
-        datasetId: _id, index: i + 1, data, sourceKey,
-        location: data[m.location] ?? "", unitType: normalizeUnitType(data[m.unit_type] ?? ""),
-        price: parsePrice(data[m.price] ?? ""), images,
-      });
     }
   }
   const doc: DatasetDoc = {
     name: input.name?.trim() || existing?.name || basename(sourceFile, extname(sourceFile)),
     sourceFile, fields, mapping: checked.ok ? checked.mapping : null,
-    rowCount: rows.length, missingImages, importedAt: now(),
+    ...(referenceField ? { referenceField } : {}),
+    rowCount: checked.ok ? records.length : 0, missingImages, importedAt: now(),
   };
+  if (reconciled.length) {
+    const operations: AnyBulkWriteOperation<DatasetRowDoc>[] = reconciled.map(({ _id: rowId, ...replacement }) => ({
+      replaceOne: { filter: { _id: rowId, datasetId: _id }, replacement, upsert: true },
+    }));
+    await store.rows.bulkWrite(operations);
+  }
   await store.datasets.replaceOne({ _id }, doc, { upsert: true });
-  await store.rows.deleteMany({ datasetId: _id, workspaceManaged: { $ne: true } });
-  if (rows.length) await store.rows.insertMany(rows);
   return { ...doc, _id };
+}
+
+function reconcileRows(
+  datasetId: ObjectId,
+  records: Record<string, string>[],
+  retained: WithId<DatasetRowDoc>[],
+  mapping: FieldMapping,
+  referenceField: string,
+  previousReferenceField?: string,
+): WithId<DatasetRowDoc>[] {
+  const byReference = new Map<string, WithId<DatasetRowDoc>[]>();
+  const byFingerprint = new Map<string, WithId<DatasetRowDoc>[]>();
+  function index(map: typeof byReference, key: string, row: WithId<DatasetRowDoc>) {
+    const occurrences = map.get(key);
+    if (occurrences) occurrences.push(row);
+    else map.set(key, [row]);
+  }
+
+  for (const row of retained) {
+    if (row.workspaceManaged && !row.sourceKey) continue;
+    index(byFingerprint, row.sourceKey ?? sourceRowKey(row.data), row);
+    const reference = referenceField && (previousReferenceField === referenceField && row.sourceReference
+      ? row.sourceReference : row.data[referenceField]?.trim());
+    if (reference) index(byReference, reference, row);
+  }
+  const matched = new Set<string>();
+  function choose(rows: WithId<DatasetRowDoc>[] | undefined) {
+    return rows?.find((row) => !matched.has(String(row._id)));
+  }
+  const rows: WithId<DatasetRowDoc>[] = records.map((source, index) => {
+    const sourceKey = sourceRowKey(source);
+    const sourceReference = referenceField ? source[referenceField]!.trim() : "";
+    const old = (sourceReference ? choose(byReference.get(sourceReference)) : undefined) ?? choose(byFingerprint.get(sourceKey));
+    if (old) matched.add(String(old._id));
+    const data = old?.workspaceManaged ? old.data : source;
+    return {
+      _id: old?._id ?? new ObjectId(), datasetId, index: index + 1, data,
+      ...mappedListingData(data, mapping), sourceKey,
+      ...(sourceReference ? { sourceReference } : {}),
+      ...(old?.workspaceManaged ? { workspaceManaged: true, ...(old.archived ? { archived: true } : {}) } : {}),
+    };
+  });
+  // Retain withdrawn source rows at their original URL for historical appointments.
+  for (const row of retained) {
+    if (matched.has(String(row._id))) continue;
+    rows.push({ ...row, ...mappedListingData(row.data, mapping),
+      ...(row.workspaceManaged ? {} : { archived: true, sourceRetired: true }),
+    });
+  }
+  return rows;
 }
 
 /** Saves uploaded text into the dataset folder (only .csv/.json, no paths) and returns the stored file name. */
@@ -218,14 +277,15 @@ export async function searchListings(store: AgentsStore, datasetId: ObjectId, fi
 }
 
 export function toListing(row: DatasetRowDoc & { _id: ObjectId }, mapping: FieldMapping | null): Listing {
+  const projected = mapping ? mappedListingData(row.data, mapping) : row;
   return {
     id: row._id.toHexString(),
-    location: row.location,
-    unitType: row.unitType,
-    price: row.price,
+    location: projected.location,
+    unitType: projected.unitType,
+    price: projected.price,
     priceText: mapping ? (row.data[mapping.price] ?? "") : "",
     payment: mapping ? (row.data[mapping.payment] ?? "") : "",
-    images: row.images.map((i) => (i.startsWith("images/") ? i : `images/${i}`)),
+    images: projected.images.map((i) => (i.startsWith("images/") ? i : `images/${i}`)),
     data: row.data,
   };
 }

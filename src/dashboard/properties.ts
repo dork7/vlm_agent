@@ -1,8 +1,7 @@
 import type { FastifyPluginAsync, FastifyReply } from "fastify";
 import type { UserDoc } from "../db.ts";
-import { parsePrice, sourceRowKey, splitImages, toListing } from "../agents/dataset.ts";
-import { normalizeUnitType } from "../agents/unit-type.ts";
-import { transitionAppointment } from "../agents/appointments.ts";
+import { mappedListingData, sourceRowKey, toListing } from "../agents/dataset.ts";
+import { activeListingIds, transitionAppointment } from "../agents/appointments.ts";
 import { APPOINTMENT_STATES, type AgentsStore, type DatasetDoc, type DatasetRowDoc } from "../agents/types.ts";
 import type { WithId } from "mongodb";
 import { formatDay, instantToWallClock, todayIn, wallClockToInstant } from "../time.ts";
@@ -15,8 +14,8 @@ export const propertyRoutes: FastifyPluginAsync<{
 }> = async (app, { store, timezoneOf, now }) => {
   const page = (reply: FastifyReply, view: string, data: Record<string, unknown>) =>
     render(reply, view, { workspace: true, activeSection: view === "property" ? "properties" : view, ...data });
-  const editor = (reply: FastifyReply, dataset: WithId<DatasetDoc>, values: Record<string, string>, id: string | null, errors: Record<string, string> = {}) =>
-    page(reply, "property", { dataset, values, id, errors, titleField: titleFieldOf(dataset) });
+  const editor = (reply: FastifyReply, dataset: WithId<DatasetDoc>, values: Record<string, string>, id: string | null, errors: Record<string, string> = {}, retired = false) =>
+    page(reply, "property", { dataset, values, id, errors, retired, titleField: titleFieldOf(dataset) });
   const problem = (reply: FastifyReply, error: string) => page(reply, "workspace-error", { error });
   const mappedDataset = async (value: string) => {
     const id = parseId(value);
@@ -54,7 +53,7 @@ export const propertyRoutes: FastifyPluginAsync<{
     ]) : [[], 0] as const;
     const properties = rows.map((row) => ({ ...toListing(row, dataset?.mapping ?? null),
       title: titleField ? row.data[titleField]?.trim() || row.location : row.location,
-      archived: row.archived, ref: row._id.toHexString().slice(-6),
+      archived: row.archived, retired: row.sourceRetired, ref: row.sourceReference ?? row._id.toHexString().slice(-6),
     }));
     const updated = request.query.updated;
     const notice = updated === "created" ? "Property added." : updated === "saved" ? "Property saved."
@@ -71,7 +70,7 @@ export const propertyRoutes: FastifyPluginAsync<{
     const id = parseId(request.params.id);
     const property = id && await store.rows.findOne({ _id: id });
     const dataset = property && await mappedDataset(String(property.datasetId));
-    return property && dataset ? editor(reply, dataset, property.data, String(id)) : notFound(reply);
+    return property && dataset ? editor(reply, dataset, property.data, String(id), {}, property.sourceRetired) : notFound(reply);
   });
 
   for (const url of ["/properties/new", "/properties/:id"]) {
@@ -79,6 +78,7 @@ export const propertyRoutes: FastifyPluginAsync<{
       const id = request.params.id ? parseId(request.params.id) : null;
       const property = id && await store.rows.findOne({ _id: id });
       if (request.params.id && !property) return notFound(reply);
+      if (property && property.sourceRetired) return problem(reply.code(409), "This Listing was withdrawn from the source file. Re-import it before editing.");
       const dataset = await mappedDataset(property ? String(property.datasetId) : field(request.body, "dataset"));
       if (!dataset?.mapping) return problem(reply.code(400), "Choose a mapped dataset.");
       if (field(request.body, "revision") !== dataset.importedAt.toISOString()) {
@@ -86,11 +86,8 @@ export const propertyRoutes: FastifyPluginAsync<{
       }
       const data = Object.fromEntries(dataset.fields.map((name, index) => [name, field(request.body, `field${index}`)]));
       const mapping = dataset.mapping;
-      const location = data[mapping.location] ?? "";
-      const unitType = normalizeUnitType(data[mapping.unit_type] ?? "");
+      const { location, unitType, price, images } = mappedListingData(data, mapping);
       const priceText = data[mapping.price] ?? "";
-      const price = parsePrice(priceText);
-      const images = splitImages(data[mapping.images] ?? "");
       const invalidImage = images.some((path) => !/^[\w./ -]+\.(?:png|jpe?g|webp|gif)$/i.test(path) ||
         path.startsWith("/") || path.split("/").some((part) => part === ".." || part === "."));
       const errors = Object.fromEntries(Object.entries(data).filter(([, value]) => value.length > 1200)
@@ -121,6 +118,7 @@ export const propertyRoutes: FastifyPluginAsync<{
     if (action !== "archive" && action !== "restore") return problem(reply.code(400), "Choose Archive or Restore.");
     const property = id && await store.rows.findOne({ _id: id });
     if (!property) return notFound(reply);
+    if (property.sourceRetired) return problem(reply.code(409), "This Listing was withdrawn from the source file. Re-import it before restoring.");
     const sourceKey = property.sourceKey ?? (!property.workspaceManaged ? sourceRowKey(property.data) : undefined);
     const saved = await store.rows.updateOne({ _id: property._id, datasetId: property.datasetId }, {
       $set: { archived: action === "archive", workspaceManaged: true, ...(sourceKey ? { sourceKey } : {}) },
@@ -162,6 +160,7 @@ export const propertyRoutes: FastifyPluginAsync<{
     });
     return page(reply, "appointments", {
       today, timezone, month, nextMonth, previousMonth, entries, days, notice, state, states: APPOINTMENT_STATES,
+      availableListings: await activeListingIds(store, entries),
       label: first.toLocaleDateString("en-GB", { timeZone: "UTC", month: "long", year: "numeric" }),
       firstColumn: (first.getUTCDay() + 6) % 7 + 1,
     });
