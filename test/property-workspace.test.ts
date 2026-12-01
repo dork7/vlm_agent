@@ -93,6 +93,8 @@ describe("property workspace and voice handoff", () => {
     const invalid = await post("/properties/new", { ...fields, field3: "../private.jpg" });
     expect(invalid.statusCode).toBe(400);
     expect(invalid.body).toContain("New Marina");
+    expect(invalid.body).toContain('href="#property-field-3"');
+    expect(invalid.body).toContain('aria-invalid="true"');
     expect((await post(`/properties/${row._id}`, fields)).statusCode).toBe(303);
     expect((await post("/properties/new", { ...fields, field0: "New synthetic listing" })).statusCode).toBe(303);
     expect((await post(`/properties/${row._id}/visibility`, { action: "archive" })).statusCode).toBe(303);
@@ -104,6 +106,22 @@ describe("property workspace and voice handoff", () => {
     expect((await post(`/properties/${row._id}/visibility`, { action: "restore" })).statusCode).toBe(303);
     expect(await searchListings(store, dataset._id, { location: "Marina" }))
       .toMatchObject([{ id: String(row._id), location: "New Marina", price: 4800 }]);
+  });
+
+  it("filters properties and gives confirmation after a visibility change", async () => {
+    const dataset = await fixtureDataset(store, fixtures.dir);
+    const mar = (await store.rows.findOne({ datasetId: dataset._id, index: 1 }))!;
+    const get = (url: string) => app.inject({ url, headers: operator });
+    const filtered = await get(`/properties?dataset=${dataset._id}&q=marina`);
+    expect(filtered.body).toContain("Marina");
+    expect(filtered.body).not.toContain("Downtown");
+    expect((await get(`/properties?dataset=${dataset._id}&q=%5Bunmatched`)).body).toContain("No matching properties");
+    const archived = await post(`/properties/${mar._id}/visibility`, { action: "archive" });
+    expect(archived.statusCode).toBe(303);
+    const archivedPage = await get(String(archived.headers.location).split("#")[0]!);
+    expect(archivedPage.body).toContain("Property archived. It is hidden from customers.");
+    expect(archivedPage.body).toContain("Restore Marina");
+    expect(archivedPage.body).not.toContain("Downtown");
   });
 
   it("routes the mock SIP participant to registered tools and displays its requests with existing Telegram records", async () => {
@@ -179,6 +197,10 @@ describe("property workspace and voice handoff", () => {
       for (const text of [ "Asia/Dubai", "02:30", "13:00", "Synthetic Caller", "Existing appointment", "Location shared", "Requested" ]) {
         expect(calendar.body).toContain(text);
       }
+      const pending = await app.inject({ url: "/appointments?month=2027-01&state=requested", headers: operator });
+      expect(pending.body).toContain("Synthetic Caller");
+      expect(pending.body).not.toContain("Synthetic Telegram");
+      expect(pending.body).toContain("2027-02&amp;state=requested");
       expect((await post(`/appointments/${telegram}/status`, { status: "declined" })).statusCode).toBe(404);
       expect((await post(`/appointments/${a.id}/status`, { status: "confirmed" })).statusCode).toBe(303);
       expect((await post(`/appointments/${a.id}/status`, { status: "declined" })).statusCode).toBe(409);

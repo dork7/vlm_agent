@@ -1,0 +1,7 @@
+<div class="editor-field">
+  <label for="property-field-<%= index %>"><%= label %><% if (required) { %> <small>(required)</small><% } %></label>
+  <% if (hint) { %><small class="field-help" id="field-help-<%= index %>"><%= hint %></small><% } %>
+  <input id="property-field-<%= index %>" name="field<%= index %>" value="<%= value ?? "" %>" maxlength="<%= maximum %>"
+    <% if (required) { %> required<% } %><% if (error) { %> aria-invalid="true"<% } %><% if (hint || error) { %> aria-describedby="<%= [hint && "field-help-" + index, error && "field-error-" + index].filter(Boolean).join(" ") %>"<% } %>>
+  <% if (error) { %><p class="field-error" id="field-error-<%= index %>"><%= error %></p><% } %>
+</div>

@@ -1,58 +1,82 @@
 <%- include("header", { title: "Appointments" }) %>
 <section class="workspace">
+  <% const statuses = { requested: "Requested", confirmed: "Confirmed", declined: "Declined", "location-shared": "Location shared" };
+    const monthHref = (month) => "/appointments?" + new URLSearchParams({ month, ...(state ? { state } : {}) });
+  %>
   <header class="workspace-hero">
     <div>
       <p class="eyebrow">Agent workspace</p>
       <h1>Appointments</h1>
-      <p>Review viewing requests and their status. Times are shown in <strong><%= timezone %></strong>.</p>
+      <p>Viewing requests and decisions · <strong><%= timezone %></strong></p>
     </div>
-    <a class="action" href="/appointments">This month</a>
+    <% if (month !== today.slice(0, 7)) { %><a class="action" href="<%= monthHref(today.slice(0, 7)) %>">This month</a><% } %>
   </header>
-  <section aria-labelledby="calendar-month" class="panel calendar-panel">
-    <div class="workspace-toolbar">
-      <h2 id="calendar-month"><%= label %></h2>
-      <div class="workspace-actions">
-        <% if (month > "1900-01") { %><a class="action" href="/appointments?month=<%= previousMonth %>" aria-label="Previous month">←</a><% } %>
-        <% if (month < "2100-12") { %><a class="action" href="/appointments?month=<%= nextMonth %>" aria-label="Next month">→</a><% } %>
-      </div>
+  <% if (notice) { %><p id="workspace-notice" class="workspace-notice" role="status" tabindex="-1" data-workspace-focus><%= notice %></p><% } %>
+  <div class="workspace-toolbar schedule-toolbar">
+    <h2 id="calendar-month"><%= label %></h2>
+    <nav class="workspace-actions" aria-label="Navigate months">
+      <% if (month > "1900-01") { %><a class="action icon-action" href="<%= monthHref(previousMonth) %>" aria-label="Previous month">←</a><% } %>
+      <% if (month < "2100-12") { %><a class="action icon-action" href="<%= monthHref(nextMonth) %>" aria-label="Next month">→</a><% } %>
+    </nav>
+  </div>
+  <form method="get" action="/appointments" class="schedule-filter" data-pending="Updating the schedule…">
+    <input type="hidden" name="month" value="<%= month %>">
+    <div><label for="appointment-state">Appointment status</label>
+      <select id="appointment-state" name="state">
+        <option value="">All statuses</option>
+        <% for (const item of states) { %><option value="<%= item %>" <%= state === item ? "selected" : "" %>><%= statuses[item] %></option><% } %>
+      </select>
     </div>
-    <div class="calendar-grid">
-      <% for (const day of ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]) { %>
-        <span class="weekday" aria-hidden="true"><%= day %></span>
-      <% } %>
-      <% for (const day of days) { %>
-        <div class="calendar-day"<% if (day.number === 1) { %> style="grid-column-start:<%= firstColumn %>"<% } %><% if (day.date === today) { %> aria-current="date"<% } %>>
-          <% if (day.hasEntries) { %>
-            <a href="#day-<%= day.date %>" aria-label="<%= day.label %>, view appointments"><%= day.number %><small aria-hidden="true">●</small></a>
-          <% } else { %>
-            <time datetime="<%= day.date %>" aria-label="<%= day.label %>"><%= day.number %></time>
-          <% } %>
-        </div>
-      <% } %>
-    </div>
-  </section>
-  <section class="agenda">
-    <h2>Monthly schedule · <%= entries.length %></h2>
-    <% if (!entries.length) { %><p class="panel empty">No appointment requests for <%= label %>.</p><% } %>
-    <% for (const day of days.filter((day) => day.hasEntries)) { %>
-      <h3 id="day-<%= day.date %>" tabindex="-1"><%= day.label %></h3>
-      <ul>
-        <% for (const entry of entries.filter((entry) => entry.date === day.date)) { %>
-          <li id="appointment-<%= entry._id %>" class="panel">
-            <strong><time datetime="<%= entry.scheduledFor.toISOString() %>"><%= entry.time %></time> · <%= entry.listingSummary %></strong>
-            <p><%= entry.customer.name || "Customer" %> <span class="pill"><%= ({ requested: "Requested", confirmed: "Confirmed", declined: "Declined", "location-shared": "Location shared" })[entry.state] %></span></p>
-            <small><%= ({ sip: "Phone", telegram: "Telegram", console: "Console" })[entry.customer.channel] || entry.customer.channel %></small>
-            <% if (entry.state === "requested" && entry.customer.channel === "sip") { %>
-              <form method="post" action="/appointments/<%= entry._id %>/status" aria-label="Update <%= entry.customer.name || "Customer" %>'s appointment">
-                <button class="primary" name="status" value="confirmed">Confirm</button>
-                <button name="status" value="declined">Decline</button>
-              </form>
-            <% } %>
-          </li>
+    <button>Apply filter</button>
+    <% if (state) { %><a class="action" href="/appointments?month=<%= month %>">Clear filter</a><% } %>
+  </form>
+  <div class="schedule-layout">
+    <details class="panel calendar-panel" data-calendar open>
+      <summary>Month calendar</summary>
+      <div class="calendar-grid" aria-labelledby="calendar-month">
+        <% for (const day of ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]) { %>
+          <span class="weekday" aria-hidden="true"><%= day %></span>
         <% } %>
-      </ul>
-    <% } %>
-  </section>
+        <% for (const day of days) { %>
+          <div class="calendar-day"<% if (day.number === 1) { %> style="grid-column-start:<%= firstColumn %>"<% } %>>
+            <% if (day.entries.length) { %>
+              <a href="#day-<%= day.date %>" aria-label="<%= day.label %>, <%= day.entries.length %> <%= day.entries.length === 1 ? "appointment" : "appointments" %>"<% if (day.date === today) { %> aria-current="date"<% } %>><%= day.number %><small aria-hidden="true"><%= day.entries.length %></small></a>
+            <% } else { %>
+              <time datetime="<%= day.date %>" aria-label="<%= day.label %>"<% if (day.date === today) { %> aria-current="date"<% } %>><%= day.number %></time>
+            <% } %>
+          </div>
+        <% } %>
+      </div>
+    </details>
+    <section class="agenda" aria-labelledby="schedule-title">
+      <h2 id="schedule-title">Monthly schedule <span class="pill"><%= entries.length %></span></h2>
+      <% if (!entries.length) { %>
+        <div class="panel empty"><p><%= state ? "No " + statuses[state].toLowerCase() + " appointments for " + label + "." : "No appointment requests for " + label + "." %></p>
+        <% if (state) { %><a class="action" href="/appointments?month=<%= month %>">View all statuses</a><% } %></div>
+      <% } %>
+      <% for (const day of days.filter((day) => day.entries.length)) { %>
+        <h3 id="day-<%= day.date %>" tabindex="-1"><%= day.label %></h3>
+        <ul>
+          <% for (const entry of day.entries) { const customer = entry.customer.name || "Customer"; %>
+            <li id="appointment-<%= entry._id %>" class="panel appointment">
+              <div class="appointment-time"><time datetime="<%= entry.scheduledFor.toISOString() %>"><%= entry.time %></time></div>
+              <div>
+                <strong><%= entry.listingSummary %></strong>
+                <p><%= customer %> · <%= ({ sip: "Phone", telegram: "Telegram", console: "Console" })[entry.customer.channel] || entry.customer.channel %></p>
+                <span class="pill" data-state="<%= entry.state %>"><%= statuses[entry.state] %></span>
+                <% if (entry.state === "requested" && entry.customer.channel === "sip") { %>
+                  <form method="post" action="/appointments/<%= entry._id %>/status" aria-label="Update <%= customer %>'s appointment" data-pending="Updating appointment…">
+                    <button class="primary" name="status" value="confirmed" aria-label="Confirm <%= customer %>, <%= day.label %> at <%= entry.time %>">Confirm</button>
+                    <button name="status" value="declined" aria-label="Decline <%= customer %>, <%= day.label %> at <%= entry.time %>">Decline</button>
+                  </form>
+                <% } %>
+              </div>
+            </li>
+          <% } %>
+        </ul>
+      <% } %>
+    </section>
+  </div>
   <%- include("workspace-pending") %>
 </section>
 <%- include("footer") %>
