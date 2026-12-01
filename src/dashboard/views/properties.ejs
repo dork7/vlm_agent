@@ -51,7 +51,7 @@
         <li class="panel listing">
           <div class="listing-meta">
             <span class="pill"><%= property.unitType %></span>
-            <% if (property.archived) { %><span class="pill">Archived</span><% } %>
+            <% if (property.archived) { %><span class="pill"><%= property.retired ? "Withdrawn" : "Archived" %></span><% } %>
           </div>
           <h3><%= property.title %></h3>
           <% if (property.location !== property.title) { %><p><%= property.location %></p><% } %>

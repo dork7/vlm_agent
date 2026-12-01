@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { ObjectId } from 'mongodb';
 import { useMemoryMongo } from '../fakes/memory-mongo.ts';
 import { createAgentsStore, fixtureDir, fixtureDataset, mapping, csv } from './helpers.ts';
-import { getListing, importDataset, parseDatasetText, searchListings } from '../../src/agents/dataset.ts';
+import { availableListing, getListing, importDataset, parseDatasetText, searchListings } from '../../src/agents/dataset.ts';
 
 describe('Dataset import and search', () => {
   const database = useMemoryMongo();
@@ -28,8 +28,8 @@ describe('Dataset import and search', () => {
       expect((await searchListings(store, dataset._id, { unitType: '2 bed' }))[0]?.location).toBe('JVC');
       await f.write('homes.json', JSON.stringify([{ area: 'Marina', type: '1BHK', rent: '7000', photos: '', terms: 'monthly' }]));
       await importDataset({ store, datasetDir: f.dir, sourceFile: 'homes.json', datasetId: dataset._id });
-      expect(await store.rows.countDocuments({ datasetId: dataset._id, archived: { $ne: true } })).toBe(1);
-      expect(await store.rows.countDocuments({ datasetId: dataset._id, archived: true })).toBe(1);
+      expect(await store.rows.countDocuments({ datasetId: dataset._id, ...availableListing })).toBe(1);
+      expect(await store.rows.countDocuments({ datasetId: dataset._id, sourceRetired: true })).toBe(1);
       expect(await searchListings(store, dataset._id, { location: 'JVC' })).toEqual([]);
       expect(await searchListings(store, new ObjectId(), {})).toEqual([]);
     } finally { await f.cleanup(); }
@@ -58,7 +58,7 @@ describe('Dataset import and search', () => {
       await file([downtown]);
       await refresh();
       expect(await getListing(store, dataset._id, original.id)).toBeNull();
-      expect(await store.rows.findOne({ _id: new ObjectId(original.id) })).toMatchObject({ sourceReference: 'HOME-01', archived: true, sourceRetired: true });
+      expect(await store.rows.findOne({ _id: new ObjectId(original.id) })).toMatchObject({ sourceReference: 'HOME-01', sourceRetired: true });
       await file([repriced, downtown]);
       await refresh();
       expect(await getListing(store, dataset._id, original.id)).toMatchObject({ id: original.id, price: 5500 });

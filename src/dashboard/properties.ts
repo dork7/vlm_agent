@@ -1,6 +1,6 @@
 import type { FastifyPluginAsync, FastifyReply } from "fastify";
 import type { UserDoc } from "../db.ts";
-import { mappedListingData, sourceRowKey, toListing } from "../agents/dataset.ts";
+import { availableListing, mappedListingData, sourceRowKey, toListing } from "../agents/dataset.ts";
 import { activeListingIds, transitionAppointment } from "../agents/appointments.ts";
 import { APPOINTMENT_STATES, type AgentsStore, type DatasetDoc, type DatasetRowDoc } from "../agents/types.ts";
 import type { WithId } from "mongodb";
@@ -42,9 +42,12 @@ export const propertyRoutes: FastifyPluginAsync<{
     const search = String(request.query.q ?? "").trim().slice(0, 120);
     const term = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
     const titleField = dataset && titleFieldOf(dataset);
+    const searchQuery = { $or: [{ location: term }, { unitType: term }, ...(titleField ? [{ [`data.${titleField}`]: term }] : [])] };
+    const archivedQuery = { $or: [{ archived: true }, { sourceRetired: true }] };
+    const filters = [...(visibility === "archived" ? [archivedQuery] : []), ...(search ? [searchQuery] : [])];
     const query = { datasetId: dataset?._id,
-      ...(visibility === "all" ? {} : { archived: visibility === "archived" ? true : { $ne: true } }),
-      ...(search ? { $or: [{ location: term }, { unitType: term }, ...(titleField ? [{ [`data.${titleField}`]: term }] : [])] } : {}),
+      ...(visibility === "active" ? availableListing : {}),
+      ...(filters.length ? { $and: filters } : {}),
     };
     const pageSize = 24;
     const [rows, total] = dataset ? await Promise.all([
@@ -53,7 +56,7 @@ export const propertyRoutes: FastifyPluginAsync<{
     ]) : [[], 0] as const;
     const properties = rows.map((row) => ({ ...toListing(row, dataset?.mapping ?? null),
       title: titleField ? row.data[titleField]?.trim() || row.location : row.location,
-      archived: row.archived, retired: row.sourceRetired, ref: row.sourceReference ?? row._id.toHexString().slice(-6),
+      archived: row.archived || row.sourceRetired, retired: row.sourceRetired, ref: row.sourceReference ?? row._id.toHexString().slice(-6),
     }));
     const updated = request.query.updated;
     const notice = updated === "created" ? "Property added." : updated === "saved" ? "Property saved."
@@ -101,10 +104,10 @@ export const propertyRoutes: FastifyPluginAsync<{
       const details = { data, location, unitType, price, images, workspaceManaged: true } satisfies Partial<DatasetRowDoc>;
       if (property && id) {
         const sourceKey = property.sourceKey ?? (!property.workspaceManaged ? sourceRowKey(property.data) : undefined);
-        const saved = await store.rows.updateOne({ _id: id, datasetId: dataset._id }, {
+        const saved = await store.rows.updateOne({ _id: id, datasetId: dataset._id, sourceRetired: { $ne: true } }, {
           $set: { ...details, ...(sourceKey ? { sourceKey } : {}) },
         });
-        if (!saved.matchedCount) return notFound(reply);
+        if (!saved.matchedCount) return problem(reply.code(409), "The listing changed. Refresh Properties and try again.");
       } else {
         await store.rows.insertOne({ ...details, datasetId: dataset._id, index: 0 });
       }
@@ -120,10 +123,10 @@ export const propertyRoutes: FastifyPluginAsync<{
     if (!property) return notFound(reply);
     if (property.sourceRetired) return problem(reply.code(409), "This Listing was withdrawn from the source file. Re-import it before restoring.");
     const sourceKey = property.sourceKey ?? (!property.workspaceManaged ? sourceRowKey(property.data) : undefined);
-    const saved = await store.rows.updateOne({ _id: property._id, datasetId: property.datasetId }, {
+    const saved = await store.rows.updateOne({ _id: property._id, datasetId: property.datasetId, sourceRetired: { $ne: true } }, {
       $set: { archived: action === "archive", workspaceManaged: true, ...(sourceKey ? { sourceKey } : {}) },
     });
-    if (!saved.matchedCount) return notFound(reply);
+    if (!saved.matchedCount) return problem(reply.code(409), "The listing changed. Refresh Properties and try again.");
     const visibility = action === "archive" ? "archived" : "active";
     return reply.redirect(`/properties?dataset=${property.datasetId}&visibility=${visibility}&updated=${action === "archive" ? "archived" : "restored"}#workspace-notice`, 303);
   });

@@ -2,7 +2,7 @@ import { ObjectId } from "mongodb";
 import type { Tool } from "../llm/openrouter.ts";
 import { instantToWallClock, todayIn, formatInstant } from "../time.ts";
 import { parseViewingTime } from "./appointments.ts";
-import { getListing, searchListings, toListing } from "./dataset.ts";
+import { availableListing, getListing, searchListings, toListing } from "./dataset.ts";
 import type { AgentChatMessage, AgentLlm } from "./llm.ts";
 import type { AgentBotDoc, AgentsStore, AppointmentDoc, DatasetDoc, Listing } from "./types.ts";
 
@@ -78,7 +78,7 @@ export function createEngine(options: EngineOptions) {
         : "## Dataset\nNo Dataset is connected, so you cannot show listings.",
       [
         "## Rules",
-        "- Never invent listings, prices, payment options or photos. Use search_listings and quote prices and payment options exactly as the tool returns them.",
+        "- Never invent listings, prices, payment options or photos. Use search_listings and quote prices and payment options exactly as the tool returns them. Earlier results in the conversation may have been withdrawn. Search again before offering a previously shown listing.",
         "- Listing photos and a price card are attached automatically for the listings your search returns, so do not paste image links; you may refer to them briefly.",
         "- If the location or unit type is missing, ask for it before searching.",
         "- If nothing matches, say so and suggest the alternatives the tool returns or the available locations and unit types. Do not make a listing up.",
@@ -92,13 +92,13 @@ export function createEngine(options: EngineOptions) {
   async function history(bot: AgentBotDoc & { _id: ObjectId }, channel: string, chatId: string, dataset: DatasetDoc | null): Promise<AgentChatMessage[]> {
     const recent = (await store.messages.find({ botId: bot._id, channel, chatId }).sort({ createdAt: -1, _id: -1 }).limit(MAX_HISTORY).toArray()).reverse();
     const ids = recent.flatMap((m) => m.listingIds);
-    const rows = ids.length ? await store.rows.find({ _id: { $in: ids } }).toArray() : [];
+    const rows = ids.length && dataset ? await store.rows.find({ _id: { $in: ids }, datasetId: dataset._id, ...availableListing }).toArray() : [];
     return recent.map((m): AgentChatMessage => {
       if (m.role === "customer") return { role: "user", content: m.text };
       const shown = m.listingIds.flatMap((id) => {
         const row = rows.find((r) => r._id.equals(id));
         if (!row) return [];
-        const l = toListing(row as never, dataset?.mapping ?? null);
+        const l = toListing(row, dataset?.mapping ?? null);
         return [`id ${l.id}: ${l.location}, ${l.unitType}, ${l.priceText}, ${l.payment}`];
       });
       return { role: "assistant", content: shown.length ? `${m.text}\n[Listings shown with this reply: ${shown.join(" | ")}]` : m.text };
@@ -161,7 +161,7 @@ export function createEngine(options: EngineOptions) {
       const dataset = bot.datasetId ? await store.datasets.findOne({ _id: bot.datasetId }) : null;
       const searchable = dataset?.mapping && bot.datasetId;
       const [locations, unitTypes] = searchable
-        ? await Promise.all([store.rows.distinct("location", { datasetId: bot.datasetId! }), store.rows.distinct("unitType", { datasetId: bot.datasetId! })])
+        ? await Promise.all([store.rows.distinct("location", { datasetId: bot.datasetId!, ...availableListing }), store.rows.distinct("unitType", { datasetId: bot.datasetId!, ...availableListing })])
         : [[], []];
 
       const messages: AgentChatMessage[] = [

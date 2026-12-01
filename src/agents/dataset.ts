@@ -16,6 +16,9 @@ import {
   type MissingImage,
 } from "./types.ts";
 
+/** Eligibility for customer search and new viewing requests. */
+export const availableListing = { archived: { $ne: true }, sourceRetired: { $ne: true } } as const;
+
 export class DatasetError extends Error {}
 
 /** Header names that usually hold each role, used to guess a mapping. */
@@ -164,7 +167,7 @@ export async function importDataset(input: ImportInput): Promise<WithId<DatasetD
     ? reconcileRows(_id, records, retained, checked.mapping, referenceField, existing?.referenceField)
     : [];
   const missingImages: MissingImage[] = [];
-  for (const row of reconciled.filter((row) => !row.archived)) {
+  for (const row of reconciled.filter((row) => !row.archived && !row.sourceRetired)) {
     for (const image of row.images) {
       const imagePath = insideFolder(datasetDir, image.startsWith("images/") ? image : join("images", image));
       if (!imagePath || !await access(imagePath).then(() => true, () => false)) {
@@ -188,6 +191,10 @@ export async function importDataset(input: ImportInput): Promise<WithId<DatasetD
   return { ...doc, _id };
 }
 
+function isWorkspaceCreated(row: DatasetRowDoc): boolean {
+  return row.workspaceManaged === true && !row.sourceKey && !row.sourceReference && !row.sourceRetired;
+}
+
 function reconcileRows(
   datasetId: ObjectId,
   records: Record<string, string>[],
@@ -205,7 +212,7 @@ function reconcileRows(
   }
 
   for (const row of retained) {
-    if (row.workspaceManaged && !row.sourceKey) continue;
+    if (isWorkspaceCreated(row)) continue;
     index(byFingerprint, row.sourceKey ?? sourceRowKey(row.data), row);
     const reference = referenceField && (previousReferenceField === referenceField && row.sourceReference
       ? row.sourceReference : row.data[referenceField]?.trim());
@@ -232,7 +239,7 @@ function reconcileRows(
   for (const row of retained) {
     if (matched.has(String(row._id))) continue;
     rows.push({ ...row, ...mappedListingData(row.data, mapping),
-      ...(row.workspaceManaged ? {} : { archived: true, sourceRetired: true }),
+      ...(isWorkspaceCreated(row) ? {} : { sourceRetired: true }),
     });
   }
   return rows;
@@ -260,7 +267,7 @@ const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** Rows of one Dataset matching the filters. Location matches when every word of it appears in the row's location. */
 export async function searchListings(store: AgentsStore, datasetId: ObjectId, filters: SearchFilters, mapping?: FieldMapping | null): Promise<Listing[]> {
-  const query: Record<string, unknown> = { datasetId, archived: { $ne: true } };
+  const query: Record<string, unknown> = { datasetId, ...availableListing };
   const and: Record<string, unknown>[] = [];
   for (const word of (filters.location ?? "").split(/[\s,]+/).filter((w) => w.length > 0)) {
     and.push({ location: { $regex: escapeRegExp(word), $options: "i" } });
@@ -292,7 +299,7 @@ export function toListing(row: DatasetRowDoc & { _id: ObjectId }, mapping: Field
 
 export async function getListing(store: AgentsStore, datasetId: ObjectId, id: string): Promise<Listing | null> {
   if (!ObjectId.isValid(id) || id.length !== 24) return null;
-  const row = await store.rows.findOne({ _id: new ObjectId(id), datasetId, archived: { $ne: true } });
+  const row = await store.rows.findOne({ _id: new ObjectId(id), datasetId, ...availableListing });
   if (!row) return null;
   return toListing(row, (await store.datasets.findOne({ _id: datasetId }))?.mapping ?? null);
 }
