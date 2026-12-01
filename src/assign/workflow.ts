@@ -6,8 +6,10 @@ import type { AssignContext } from "./context.ts";
 import { currentOwner } from "./auth.ts";
 import { field, fields, parseForm, parseId } from "./http.ts";
 import { csrfField, csrfMarker } from "./csrf.ts";
-import { recordEvent } from "./events.ts";
+import { eventCursor, recordEvent } from "./events.ts";
 import { ownerWrite } from "./writes.ts";
+import { readBoard } from "./board-data.ts";
+import { pageNav, pageNumber, queryValue, readPage } from "./pagination.ts";
 import { addTasks, assignList, copyOf, ensureLink, removedTask, statusChange } from "./mutations.ts";
 import { sha256 } from "./crypto.ts";
 import { live, type AssignmentDoc, type ListDoc, type OwnerDoc, type PersonDoc, type TaskDoc, type TaskStatus } from "./store.ts";
@@ -43,7 +45,6 @@ const statusLabel: Record<TaskStatus, string> = { open: "Open", blocked: "Blocke
 const badge = (status: TaskStatus) => `<span class="badge ${status}">${statusLabel[status]}</span>`;
 const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? "" : "s"}`;
 const timeTag = (at: Date) => `<time datetime="${at.toISOString()}">${at.toISOString().slice(0, 16).replace("T", " ")} UTC</time>`;
-const queryValue = (value: unknown) => typeof value === "string" ? value : Array.isArray(value) && typeof value[0] === "string" ? value[0] : "";
 const deadlineTag = (task: TaskDoc, now: Date) => task.deadline ? `<span class="deadline${task.status !== "done" && task.deadline < now ? " overdue" : ""}">Deadline <time data-absolute datetime="${task.deadline.toISOString()}">${task.deadline.toISOString().slice(0, 16).replace("T", " ")} UTC</time>${task.status !== "done" && task.deadline < now ? " · Overdue" : ""}</span>` : "";
 const overdueTag = (task: TaskDoc, now: Date) => task.deadline && task.status !== "done" && task.deadline < now ? ' <span class="badge overdue">Overdue</span>' : "";
 const additionalTag = (task: TaskDoc, list?: ListDoc | null) => list?.firstAssignedAt && task.addedToListAt && task.addedToListAt >= list.firstAssignedAt ? ' <span class="badge">Additional task</span>' : "";
@@ -59,8 +60,8 @@ const statusForm = (action: string, task: TaskDoc & { _id: ObjectId }, editor: {
     <textarea id="note-${task._id}" name="note" maxlength="2000" aria-describedby="note-${task._id}-hint">${esc(task.note)}</textarea></div>
     <button type="submit" formaction="${editor.noteAction}" name="status" value="" aria-label="Save note for ${title}">Save note</button></form>`;
 };
-const taskDisclosure = (task: TaskDoc & { _id: ObjectId }, action: string, now: Date, list: ListDoc, noteAction: string) =>
-  `<article id="task-${task._id}" class="task-row" aria-labelledby="title-${task._id}"><div class="task-heading">
+const taskDisclosure = (task: TaskDoc & { _id: ObjectId }, action: string, now: Date, list: ListDoc, noteAction: string, updated: boolean) =>
+  `<article id="task-${task._id}" class="task-row" aria-labelledby="title-${task._id}"${updated ? ' tabindex="-1"' : ""}>${updated ? statusMessage(task) : ""}<div class="task-heading">
   <details><summary><span id="title-${task._id}">${esc(task.title)}</span>${badge(task.status)}${additionalTag(task,list)}${overdueTag(task,now)}</summary>
   <div>${task.instruction ? `<p class="instruction">${esc(task.instruction)}</p>` : ""}${task.tags.length ? `<p>Tags: ${task.tags.map(esc).join(", ")}</p>` : ""}${deadlineTag(task,now)}</div></details>
   ${statusForm(action, task, { noteAction, hint: "Say what's blocking you here, if anything." })}</div></article>`;
@@ -69,8 +70,10 @@ function matchesStatusForm(task: TaskDoc, status: string, form: ReturnType<typeo
   const previousNote = field(form, "previousNote");
   return (!previousStatus || previousStatus === task.status) && (status !== "blocked" || !previousNote || previousNote === sha256(task.note ?? ""));
 }
+const statusMessage = (task: TaskDoc) =>
+  `<p role="status" class="notice" tabindex="-1" data-status-notice>Marked ${esc(task.title)} ${statusLabel[task.status]}.</p>`;
 const statusNotice = (task: (TaskDoc & { _id: ObjectId }) | undefined, action: string, board = false) =>
-  task ? `<p role="status" class="notice" tabindex="-1" data-status-notice>Marked ${esc(task.title)} ${statusLabel[task.status]}.</p>${task.status === "done" ? `<form method="post" action="${action}">${csrfMarker}${statusPrecondition(task)}${board ? '<input type="hidden" name="board" value="1">' : ""}<input type="hidden" name="returnTo" value="1"><button name="status" value="open" aria-label="Reopen ${esc(task.title)}">Reopen</button></form>` : ""}` : "";
+  task ? statusMessage(task) + (task.status === "done" ? `<form method="post" action="${action}">${csrfMarker}${statusPrecondition(task)}${board ? '<input type="hidden" name="board" value="1">' : ""}<input type="hidden" name="returnTo" value="1"><button name="status" value="open" aria-label="Reopen ${esc(task.title)}">Reopen</button></form>` : "") : "";
 const statusHref = (path: string, id: ObjectId, status: string) =>
   `${path}${path.includes("?") ? "&" : "?"}updated=${id}&status=${status}#task-${id}`;
 const deleteListMessage = (active: number, count: number) => `Revokes ${plural(active, "active link")} and removes the List\u2019s ${plural(count, "Task")}. Templates are untouched.`;
@@ -136,16 +139,41 @@ async function inactiveLink(ctx: AssignContext, code: string, reply: FastifyRepl
 export function registerWorkflow(app: FastifyInstance, ctx: AssignContext) {
   const send = (reply: FastifyReply, title: string, body: string, options: PageOptions = {}) => sendPage(reply, title, body, { ...options, noLogin: ctx.config.noLogin });
   async function renderTasks(request: FastifyRequest, reply: FastifyReply, owner: OwnerDoc & { _id: ObjectId }, form?: FormData, error?: TaskFieldError) {
-    const query = request.query as { tag?: string; list?: string; rename?: string; updated?: string; status?: string };
+    const query = request.query as Record<string, unknown>;
     const tag = queryValue(query.tag).toLowerCase();
-    const [templates, copies, lists, assignments, people] = await Promise.all([ctx.store.tasks.find({ ownerId: owner._id, kind: "template", ...live, ...(tag ? { tags: tag } : {}) }).sort({ createdAt: -1 }).toArray(), ctx.store.tasks.find({ ownerId: owner._id, kind: "copy", ...live }).toArray(), ctx.store.lists.find({ ownerId: owner._id, ...live }).sort({ createdAt: 1 }).toArray(), ctx.store.assignments.find({ ownerId: owner._id, active: true }).toArray(), ctx.store.people.find({ ownerId: owner._id, ...live }).toArray()]);
+    const ownerId = owner._id;
+    const owned = { ownerId, ...live };
+    const focusedId = parseId(queryValue(query.rename) || queryValue(query.list));
+    const [templatePage, listPage, focusedList] = await Promise.all([
+      readPage(ctx.store.tasks, { ...owned, kind: "template", ...(tag ? { tags: tag } : {}) }, { createdAt: -1, _id: -1 }, pageNumber(query.templatePage)),
+      readPage(ctx.store.lists, owned, { createdAt: 1, _id: 1 }, pageNumber(query.listPage)),
+      focusedId ? ctx.store.lists.findOne({ ...owned, _id: focusedId }) : null,
+    ]);
+    const templates = templatePage.rows;
+    const lists = focusedList && !listPage.rows.some((row) => row._id.equals(focusedList._id))
+      ? [focusedList, ...listPage.rows] : listPage.rows;
+    const listIds = lists.map(({ _id }) => _id);
+    const [copies, assignments, templateCounts] = await Promise.all([
+      ctx.store.tasks.find({ ...owned, kind: "copy", listId: { $in: listIds } }).toArray(),
+      ctx.store.assignments.find({ ownerId, active: true, listId: { $in: listIds } }).toArray(),
+      ctx.store.tasks.aggregate<{ _id: ObjectId; count: number }>([
+        { $match: { ...owned, kind: "copy", templateId: { $in: templates.map(({ _id }) => _id) }, listId: { $exists: true } } },
+        { $group: { _id: { template: "$templateId", list: "$listId" } } },
+        { $group: { _id: "$_id.template", count: { $sum: 1 } } },
+      ]).toArray(),
+    ]);
+    const people = await ctx.store.people.find({ ...owned, _id: { $in: assignments.flatMap(({ personId }) => personId ? [personId] : []) } }).toArray();
+    const counts = new Map(templateCounts.map(({ _id, count }) => [String(_id), count]));
+    const pageQuery = { ...(tag ? { tag } : {}), templatePage: String(templatePage.page), listPage: String(listPage.page) };
+    const templateNav = pageNav("Templates", "/assign/tasks", pageQuery, "templatePage", templatePage.page, templatePage.more);
+    const listNav = pageNav("Lists", "/assign/tasks", pageQuery, "listPage", listPage.page, listPage.more);
     const now = ctx.now();
-    const inLists = (t: TaskDoc & { _id: ObjectId }) => new Set(copies.filter(c => c.templateId?.equals(t._id) && c.listId).map(c => String(c.listId))).size;
+    const inLists = (t: TaskDoc & { _id: ObjectId }) => counts.get(String(t._id)) ?? 0;
     const quickAdd = `<form class="quick-add" method="post" action="/assign/tasks">${csrfMarker}${error ? formError(error.message) : ""}<label class="sr-only" for="quick-title">New Task title</label><input id="quick-title" name="title" maxlength="200" required placeholder="New Task, then press Enter" autocomplete="off" value="${esc(form && field(form, "title"))}"${errorAttrs(error, "title")}><button>Add Task</button><details class="more-fields"${error && error.field !== "title" ? " open" : ""}><summary>Tags, instructions, Deadline</summary><div class="field"><label for="task-tags">Tags</label><input id="task-tags" name="tags" placeholder="Up to 5 tags, 30 characters each" value="${esc(form && fields(form, "tags").join(", "))}"${errorAttrs(error, "tags")}></div><div class="field"><label for="task-instruction">Instructions</label><textarea id="task-instruction" name="instruction" maxlength="2000" placeholder="Up to 2000 characters"${errorAttrs(error, "instruction")}>${esc(form && field(form, "instruction"))}</textarea></div><div class="field"><label for="task-deadline">Deadline</label><input id="task-deadline" name="deadlineDate" type="date" value="${esc(form && field(form, "deadlineDate"))}"${errorAttrs(error, "deadlineDate")}><label for="task-deadline-time">Time (defaults to 23:59)</label><input id="task-deadline-time" name="deadlineTime" type="time" value="${esc(form && field(form, "deadlineTime"))}"></div></details><input type="hidden" name="timezoneOffset"></form>`;
     const filter = `<form class="filters" role="search" aria-label="Filter Templates"><div class="field"><label for="tag-filter">Filter by tag</label><input id="tag-filter" name="tag" value="${esc(tag)}"></div><div class="actions"><button>Filter</button>${tag ? '<a href="/assign/tasks">Show all Tasks</a>' : ""}</div></form>`;
     const templateRow = (t: TaskDoc & { _id: ObjectId }) => `<li class="tpl-row" draggable="true" data-drag-template="${t._id}"><label class="pick"><input aria-label="Select ${esc(t.title)}" type="checkbox" name="taskIds" value="${t._id}" form="select-tasks"><span class="sr-only">Select ${esc(t.title)}</span></label><span class="tpl-main"><a href="/assign/tasks/${t._id}">${esc(t.title)}</a>${t.tags.length ? ` <span class="hint">${t.tags.map(esc).join(", ")}</span>` : ""}${t.deadline ? ` <span class="hint">Deadline <time data-absolute datetime="${t.deadline.toISOString()}">${t.deadline.toISOString()}</time></span>` : ""}</span><span class="hint in-lists">in ${plural(inLists(t), "list")}</span></li>`;
-    const targets = `<form id="select-tasks" class="select-bar" method="post" action="/assign/lists/add-selected" aria-label="Selected Templates">${csrfMarker}<span class="sel-count" role="status" aria-live="polite"><span data-sel-count>0</span> selected</span><label class="sr-only" for="bar-list-name">List name (optional)</label><input id="bar-list-name" name="name" maxlength="80" placeholder="List name (optional)" autocomplete="off" form="select-tasks"><button type="button" data-create-share aria-describedby="selection-hint">Create list &amp; copy link</button>${lists.length ? `<label class="sr-only" for="add-target">Add to existing</label><select id="add-target" name="listId"><option value="" disabled selected>Add to existing…</option>${lists.map(l => `<option value="${l._id}">${esc(l.name)}</option>`).join("")}</select><button data-add-existing aria-describedby="selection-hint">Add</button>` : '<small class="hint">No Lists yet. Create one first.</small>'}<button type="button" class="ghost" data-clear-selection>Clear</button><small class="hint selection-hint" id="selection-hint">Tick one or more Templates to add them to a List.</small><small class="hint" data-share-status role="status"></small></form>`;
-    const templatesPanel = `<section class="templates-panel" data-drop-templates aria-labelledby="templates-title"><h2 id="templates-title">Templates <span class="muted">(${templates.length})</span></h2>${quickAdd}${filter}${templates.length ? `<ul class="tpl-list">${templates.map(templateRow).join("")}</ul>` : `<p class="empty">${tag ? `No Tasks tagged “${esc(tag)}”.` : "No Tasks yet. Type one above and press Enter."}</p>`}${targets}</section>`;
+    const targets = `<form id="select-tasks" data-selection-owner="${ownerId}" class="select-bar" method="post" action="/assign/lists/add-selected" aria-label="Selected Templates">${csrfMarker}<span class="sel-count" role="status" aria-live="polite"><span data-sel-count>0</span> selected</span><label class="sr-only" for="bar-list-name">List name (optional)</label><input id="bar-list-name" name="name" maxlength="80" placeholder="List name (optional)" autocomplete="off" form="select-tasks"><button type="button" data-create-share aria-describedby="selection-hint">Create list &amp; copy link</button>${lists.length ? `<label class="sr-only" for="add-target">Add to existing</label><select id="add-target" name="listId"><option value="" disabled selected>Add to existing…</option>${lists.map(l => `<option value="${l._id}">${esc(l.name)}</option>`).join("")}</select><button data-add-existing aria-describedby="selection-hint">Add</button>` : '<small class="hint">No Lists yet. Create one first.</small>'}<button type="button" class="ghost" data-clear-selection>Clear</button><small class="hint selection-hint" id="selection-hint">Tick Templates to add them to a List. Your selection stays active as you page through Templates and Lists.</small><small class="hint" data-share-status role="status"></small></form>`;
+    const templatesPanel = `<section class="templates-panel" data-drop-templates aria-labelledby="templates-title"><h2 id="templates-title">Templates <span class="muted">(${templatePage.count})</span></h2>${quickAdd}${filter}${templates.length ? `<ul class="tpl-list">${templates.map(templateRow).join("")}</ul>` : `<p class="empty">${tag ? `No Tasks tagged “${esc(tag)}”.` : "No Tasks yet. Type one above and press Enter."}</p>`}${templateNav}${targets}</section>`;
     const listRow = (l: ListDoc & { _id: ObjectId }) => {
       const mine = copies.filter(c => c.listId?.equals(l._id)), done = mine.filter(c => c.status === "done").length;
       const assignment = assignments.find(a => a.listId.equals(l._id)), assignee = assignment?.personId && people.find(p => p._id.equals(assignment.personId!));
@@ -155,7 +183,7 @@ export function registerWorkflow(app: FastifyInstance, ctx: AssignContext) {
       const renaming = query.rename === l._id.toHexString(), open = renaming || query.list === l._id.toHexString() ? " open" : "";
       return `<details class="list-row" id="list-${l._id}"${open}${renaming ? " data-rename" : ""} data-drop-list="${l._id}" data-add-url="/assign/lists/${l._id}/add"><summary><span class="summary-line"><span class="list-name" title="Double-click to rename">${esc(l.name)}</span><a class="rename-link" data-rename-link href="/assign/tasks?rename=${l._id}#list-${l._id}" aria-label="Rename ${esc(l.name)}" title="Rename">✎</a>${pill}<progress value="${done}" max="${mine.length}" aria-label="${done} of ${mine.length} done"></progress><span class="count">${plural(mine.length, "task")}</span></span></summary><div class="list-body"><h3>Tasks <span class="muted">(${done} of ${mine.length} done)</span></h3>${mine.length ? `<ul class="copy-list">${mine.map(copyRow).join("")}</ul>` : '<p class="empty">No Tasks in this List yet. Tick Templates and add them.</p>'}<h3>Sharing</h3>${share}<form method="post" action="/assign/lists/${l._id}/duplicate">${csrfMarker}<button class="secondary">Duplicate List</button></form><p><a href="/assign/lists/${l._id}/delete" data-dialog="delete-list-${l._id}" aria-haspopup="dialog">Delete this List…</a></p>${confirmDialog(`delete-list-${l._id}`, `Delete ${l.name}?`, deleteListMessage(assignment ? 1 : 0, mine.length), `/assign/lists/${l._id}/delete`, "Delete List")}</div></details>`;
     };
-    const listsPanel = `<aside class="lists-panel" aria-labelledby="lists-title"><h2 id="lists-title">Lists <span class="muted">(${lists.length})</span></h2>${newListForm()}${lists.map(listRow).join("") || '<p class="empty">No Lists yet. Name one above.</p>'}</aside>`;
+    const listsPanel = `<aside class="lists-panel" aria-labelledby="lists-title"><h2 id="lists-title">Lists <span class="muted">(${listPage.count})</span></h2>${newListForm()}${lists.map(listRow).join("") || '<p class="empty">No Lists yet. Name one above.</p>'}${listNav}</aside>`;
     const updated = copies.find((task) => String(task._id) === query.updated && task.status === query.status);
     return send(reply, error ? "Error: Tasks" : "Tasks", `${statusNotice(updated, `/assign/tasks/${updated?._id}/status`, true)}<p class="touch-hint">Tick tasks, then tap the Create list &amp; copy link button.</p><div class="board-layout">${templatesPanel}${listsPanel}</div>${boardScript}`, { live: "/assign/events", current: "/assign/tasks" });
   }
@@ -279,8 +307,10 @@ export function registerWorkflow(app: FastifyInstance, ctx: AssignContext) {
     const owner = await ownerOf(ctx, request, reply); if (!owner) return; const list = await ownList(ctx, owner, request); if (!list) return fail(reply, 404, "List not found.");
     const taskId = parseId(field(parseForm(request.body), "taskId")); if (!taskId) return fail(reply, 400, "Invalid Task.");
     await ownerWrite(ctx, owner._id, async () => {
-      const task = await ctx.store.tasks.findOneAndUpdate({ _id: taskId, ownerId: owner._id, listId: list._id, ...live },
-        { $set: { deletedAt: ctx.now(), deleteReason: "removed" }, $unset: { addedToListAt: "" } });
+      const scope = { _id: taskId, ownerId: owner._id, listId: list._id };
+      const task = await ctx.store.tasks.findOneAndUpdate({ ...scope, ...live },
+        { $set: { deletedAt: ctx.now(), deleteReason: "removed" }, $unset: { addedToListAt: "" } }, { returnDocument: "after" })
+        ?? await ctx.store.tasks.findOne({ ...scope, deleteReason: "removed" });
       if (task) await removedTask(ctx, task);
     });
     return redirect(reply, boardPath(list._id));
@@ -342,13 +372,15 @@ export function registerWorkflow(app: FastifyInstance, ctx: AssignContext) {
     const [list, person, tasks] = await Promise.all([ctx.store.lists.findOne({ _id: assignment.listId, ownerId: assignment.ownerId, ...live }), ctx.store.people.findOne({ _id: assignment.personId, ownerId: assignment.ownerId, ...live }), ctx.store.tasks.find({ ownerId: assignment.ownerId, listId: assignment.listId, ...live }).toArray()]);
     if (!list) return inactiveLink(ctx, code, reply);
     if (!person) return send(reply, list.name, `<form method="post" action="/l/${code}/name">${csrfMarker}<div class="field"><label for="person">Your name</label><small class="hint" id="person-hint">Type your name once so the person who sent this link knows who you are.</small><input id="person" name="person" maxlength="200" autocomplete="name" aria-describedby="person-hint" required></div><button>Continue</button></form>`, { assignee: true });
-    const showTask = (t: TaskDoc & { _id: ObjectId }) => taskDisclosure(t, `/l/${code}/tasks/${t._id}/status`, ctx.now(), list, `/l/${code}/tasks/${t._id}/note`);
+    const query = request.query as { updated?: string; status?: string };
+    const showTask = (t: TaskDoc & { _id: ObjectId }) => taskDisclosure(
+      t, `/l/${code}/tasks/${t._id}/status`, ctx.now(), list, `/l/${code}/tasks/${t._id}/note`,
+      String(t._id) === query.updated && t.status === query.status,
+    );
     const done = tasks.filter(t => t.status === "done"), pending = tasks.filter(t => t.status !== "done");
     const todo = pending.length ? pending.map(showTask).join("") : `<p class="empty">${tasks.length ? "Everything here is done. Nice work!" : "There are no Tasks in this List yet."}</p>`;
     const removed = (list.removedTasks || []).length ? `<section><h2>Removed</h2>${list.removedTasks!.map(r=>`<article class="muted"><strong>${esc(r.title)}</strong> <span class="badge">Removed</span> ${timeTag(r.removedAt)}<p>Removed by the sender. Nothing to do.</p></article>`).join("")}</section>` : "";
-    const query = request.query as { updated?: string; status?: string };
-    const updated = tasks.find((task) => String(task._id) === query.updated && task.status === query.status);
-    const body = `${statusNotice(updated, `/l/${code}/tasks/${updated?._id}/status`)}<p class="muted">Assigned to ${esc(person.name)} · ${done.length} of ${tasks.length} done</p>${todo}${done.length ? `<section><h2>Done (${done.length})</h2>${done.map(showTask).join("")}</section>` : ""}${removed}<span hidden data-assignment-view="/l/${code}/view"></span>`;
+    const body = `<p class="muted">Assigned to ${esc(person.name)} · ${done.length} of ${tasks.length} done</p>${todo}${done.length ? `<section><h2>Done (${done.length})</h2>${done.map(showTask).join("")}</section>` : ""}${removed}<span hidden data-assignment-view="/l/${code}/view"></span>`;
     return send(reply, list.name, body, { live: `/l/${code}/events` });
   });
   for (const action of ["status", "note"] as const) app.post(`/l/:code/tasks/:id/${action}`, async (request, reply) => {
@@ -409,35 +441,77 @@ export function registerWorkflow(app: FastifyInstance, ctx: AssignContext) {
     const owner = await ownerOf(ctx, request, reply); if (!owner) return;
     const raw = request.query as Record<string, unknown>;
     const query = { person: queryValue(raw.person), tag: queryValue(raw.tag).toLowerCase(), status: queryValue(raw.status) };
-    const [people, lists, tasks, assignments, unread] = await Promise.all([ctx.store.people.find({ ownerId: owner._id, ...live }).toArray(), ctx.store.lists.find({ ownerId: owner._id, ...live }).toArray(), ctx.store.tasks.find({ ownerId: owner._id, ...live }).toArray(), ctx.store.assignments.find({ ownerId: owner._id, active: true }).toArray(), ctx.store.events.countDocuments({ ownerId: owner._id, seq: { $gt: owner.lastSeenEventId } })]);
-    const shown = (t: TaskDoc) => (!query.tag || t.tags.includes(query.tag)) && (!query.status || t.status === query.status);
+    const pages = {
+      assigned: pageNumber(raw.assignedPage), awaiting: pageNumber(raw.awaitingPage),
+      drafts: pageNumber(raw.draftPage), unassigned: pageNumber(raw.unassignedPage),
+    };
+    const board = await readBoard(ctx.store, owner._id, query, pages, owner.lastSeenEventId);
     const filtered = Boolean(query.person || query.tag || query.status);
-    const sections = people.filter(p => !query.person || p._id.toHexString() === query.person).map(p => {
-      const mine = assignments.filter(a => a.personId?.equals(p._id) && ((!query.tag && !query.status) || tasks.some(t => t.listId?.equals(a.listId) && shown(t))));
-      const cards = mine.map(a => { const list = lists.find(l => l._id.equals(a.listId)); const all = tasks.filter(t => t.listId?.equals(a.listId)); const visible = all.filter(shown); return `<article><a href="${boardPath(a.listId)}">${esc(list?.name)}</a> · ${all.filter(t => t.status === "done").length} of ${all.length} done · ${a.lastViewedAt ? `Opened ${timeTag(a.lastViewedAt)}` : "Not opened yet"}${visible.length ? `<ul class="task-lines">${visible.map(t => `<li><span class="${t.status}">${esc(t.title)}</span> ${badge(t.status)}${t.note ? ` ${esc(t.note)}` : ""}</li>`).join("")}</ul>` : ""}</article>`; }).join("");
-      return `<section><h2>${esc(p.name)}</h2>${cards || `<p class="empty">${filtered ? "Nothing matches these filters." : "No active Lists."}</p>`}</section>`;
+    const shown = (task: TaskDoc) => (!query.tag || task.tags.includes(query.tag)) && (!query.status || task.status === query.status);
+    const pageQuery = Object.fromEntries(Object.entries({
+      ...query, assignedPage: String(pages.assigned), awaitingPage: String(pages.awaiting),
+      draftPage: String(pages.drafts), unassignedPage: String(pages.unassigned),
+    }).filter(([, value]) => value));
+    const nav = (label: string, param: string, window: { page: number; more: boolean }) =>
+      pageNav(label, "/assign", pageQuery, param, window.page, window.more);
+    const assignees = new Map(board.assignees.map((person) => [String(person._id), person]));
+    const cards = new Map<string, string[]>();
+    for (const assignment of board.assigned.rows) {
+      const key = String(assignment.personId);
+      const tasks = board.tasksByList.get(String(assignment.listId)) ?? [];
+      const visible = tasks.filter(shown);
+      const listTasks = visible.map((task) => `<li><span class="${task.status}">${esc(task.title)}</span> ${badge(task.status)}${task.note ? ` ${esc(task.note)}` : ""}</li>`).join("");
+      const card = `<article><a href="${boardPath(assignment.listId)}">${esc(assignment.list.name)}</a> · ${tasks.filter((task) => task.status === "done").length} of ${tasks.length} done · ${assignment.lastViewedAt ? `Opened ${timeTag(assignment.lastViewedAt)}` : "Not opened yet"}${listTasks ? `<ul class="task-lines">${listTasks}</ul>` : ""}</article>`;
+      const group = cards.get(key) ?? [];
+      group.push(card);
+      cards.set(key, group);
+    }
+    const personSections = [...cards].map(([id, group]) =>
+      `<section><h2>${esc(assignees.get(id)?.name || "Person")}</h2>${group.join("")}</section>`).join("");
+    const matching = filtered ? "Nothing matches these filters." : "No active Lists.";
+    const assigned = personSections || (query.person
+      ? `<section><h2>${esc(board.selected?.name || "Assigned Lists")}</h2><p class="empty">${matching}</p></section>`
+      : `<section><h2>Assigned Lists</h2><p class="empty">${matching}</p></section>`);
+    const awaiting = board.awaiting.rows.map((assignment) => {
+      const count = board.tasksByList.get(String(assignment.listId))?.length ?? 0;
+      return `<article><a href="${boardPath(assignment.listId)}">${esc(assignment.list.name)}</a> · <span class="badge">Awaiting name</span> · ${count} Tasks</article>`;
     }).join("");
-    const awaiting = query.person || filtered ? "" : assignments.filter(a => !a.personId).map(a => { const list = lists.find(l => l._id.equals(a.listId)); const all = tasks.filter(t => t.listId?.equals(a.listId)); return `<article><a href="${boardPath(a.listId)}">${esc(list?.name)}</a> · <span class="badge">Awaiting name</span> · ${all.length} Tasks</article>`; }).join("");
-    const used = new Set(tasks.filter(t => t.kind === "copy" && t.templateId).map(t => String(t.templateId)));
-    const unassigned = query.person ? [] : tasks.filter(t => t.kind === "template" && !used.has(String(t._id)) && shown(t));
-    const drafts = query.person ? [] : lists.filter(l => l.status === "draft" && ((!query.tag && !query.status) || tasks.some(t => t.listId?.equals(l._id) && shown(t))));
-    const option = (value: string, label: string, current?: string) => `<option value="${esc(value)}"${value === (current || "") ? " selected" : ""}>${esc(label)}</option>`;
-    const filters = `<form class="filters" role="search" aria-label="Filter the Board"><div class="field"><label for="filter-person">Person</label><select id="filter-person" name="person">${option("", "All people", query.person)}${people.map(p => option(p._id.toHexString(), p.name, query.person)).join("")}</select></div><div class="field"><label for="filter-tag">Tag</label><input id="filter-tag" name="tag" value="${esc(query.tag || "")}"></div><div class="field"><label for="filter-status">Status</label><select id="filter-status" name="status">${option("", "All statuses", query.status)}${STATUSES.map(s => option(s, statusLabel[s], query.status)).join("")}</select></div><div class="actions"><button>Filter</button>${filtered ? '<a href="/assign">Clear filters</a>' : ""}</div></form>`;
-    const welcome = !tasks.length && !lists.length ? '<section><h2>Get started</h2><ol><li><a href="/assign/tasks">Add Tasks</a> you want done.</li><li><a href="/assign/tasks">Group them into a List</a>.</li><li>Assign the List to someone and send them its link. Their progress shows up here.</li></ol></section>' : "";
-    const body = `${welcome}${filters}<p><a href="/assign/feed">Activity (${unread} unread)</a></p>${sections}${awaiting ? `<section><h2>Awaiting name</h2>${awaiting}</section>` : ""}${query.person ? "" : `<section><h2>Draft Lists</h2>${drafts.map(l => `<p><a href="${boardPath(l._id)}">${esc(l.name)}</a> <span class="muted">· not assigned yet</span></p>`).join("") || `<p class="empty">${filtered ? "Nothing matches these filters." : "No draft Lists."}</p>`}</section><section><h2>Unassigned Tasks</h2>${unassigned.map(t => `<p>${taskLink(t)}</p>`).join("") || `<p class="empty">${filtered ? "Nothing matches these filters." : tasks.length ? "Every Task is in a List." : "No Tasks yet."}</p>`}</section>`}`;
+    const option = (value: string, label: string, current: string) =>
+      `<option value="${esc(value)}"${value === current ? " selected" : ""}>${esc(label)}</option>`;
+    const filters = `<form class="filters" role="search" aria-label="Filter the Board"><div class="field"><label for="filter-person">Person</label><select id="filter-person" name="person">${option("", "All people", query.person)}${board.options.map((person) => option(String(person._id), person.name, query.person)).join("")}</select>${board.morePeople ? '<small><a href="/assign/people">Find more people</a></small>' : ""}</div><div class="field"><label for="filter-tag">Tag</label><input id="filter-tag" name="tag" value="${esc(query.tag)}"></div><div class="field"><label for="filter-status">Status</label><select id="filter-status" name="status">${option("", "All statuses", query.status)}${STATUSES.map((status) => option(status, statusLabel[status], query.status)).join("")}</select></div><div class="actions"><button>Filter</button>${filtered ? '<a href="/assign">Clear filters</a>' : ""}</div></form>`;
+    const welcome = !board.anyTasks && !board.anyLists ? '<section><h2>Get started</h2><ol><li><a href="/assign/tasks">Add Tasks</a> you want done.</li><li><a href="/assign/tasks">Group them into a List</a>.</li><li>Assign the List to someone and send them its link. Their progress shows up here.</li></ol></section>' : "";
+    const draftCards = board.drafts.rows.map((list) => `<p><a href="${boardPath(list._id)}">${esc(list.name)}</a> <span class="muted">· not assigned yet</span></p>`).join("");
+    const unassignedCards = board.unassigned.rows.map((task) => `<p>${taskLink(task)}</p>`).join("");
+    const noDrafts = board.drafts.page > 1 ? "No draft Lists on this page." : filtered ? "Nothing matches these filters." : "No draft Lists.";
+    const noUnassigned = board.unassigned.page > 1 ? "No unassigned Tasks on this page."
+      : filtered ? "Nothing matches these filters." : board.anyTasks ? "Every Task is in a List." : "No Tasks yet.";
+    const body = `${welcome}${filters}<p><a href="/assign/feed">Activity (${board.unread} unread)</a></p>
+      ${assigned}${nav("Assigned Lists", "assignedPage", board.assigned)}
+      ${awaiting || board.awaiting.page > 1 && !filtered ? `<section><h2>Awaiting name</h2>${awaiting || '<p class="empty">No Lists on this page.</p>'}${nav("Awaiting name", "awaitingPage", board.awaiting)}</section>` : ""}
+      ${query.person ? "" : `<section><h2>Draft Lists</h2>${draftCards || `<p class="empty">${noDrafts}</p>`}${nav("Draft Lists", "draftPage", board.drafts)}</section>
+      <section><h2>Unassigned Tasks</h2>${unassignedCards || `<p class="empty">${noUnassigned}</p>`}${nav("Unassigned Tasks", "unassignedPage", board.unassigned)}</section>`}`;
     return send(reply, "Board", body, { live: "/assign/events", current: "/assign" });
   });
   app.get("/assign/feed", async (request, reply) => {
     const owner = await ownerOf(ctx, request, reply); if (!owner) return;
-    const [events, tasks, lists, people] = await Promise.all([ctx.store.events.find({ ownerId: owner._id }).sort({ seq: -1 }).limit(200).toArray(), ctx.store.tasks.find({ ownerId: owner._id }).toArray(), ctx.store.lists.find({ ownerId: owner._id }).toArray(), ctx.store.people.find({ ownerId: owner._id }).toArray()]);
+    const ownerId = owner._id;
+    const events = await ctx.store.events.find({ ownerId }).sort({ seq: -1 }).limit(200).toArray();
+    const [tasks, lists, people] = await Promise.all([
+      ctx.store.tasks.find({ ownerId, _id: { $in: events.flatMap(({ taskId }) => taskId ? [taskId] : []) } }).project<{ _id: ObjectId; title: string }>({ title: 1 }).toArray(),
+      ctx.store.lists.find({ ownerId, _id: { $in: events.flatMap(({ listId }) => listId ? [listId] : []) } }).project<{ _id: ObjectId; name: string }>({ name: 1 }).toArray(),
+      ctx.store.people.find({ ownerId, _id: { $in: events.flatMap(({ personId }) => personId ? [personId] : []) } }).project<{ _id: ObjectId; name: string }>({ name: 1 }).toArray(),
+    ]);
+    const taskTitles = new Map(tasks.map(({ _id, title }) => [String(_id), title]));
+    const listNames = new Map(lists.map(({ _id, name }) => [String(_id), name]));
+    const personNames = new Map(people.map(({ _id, name }) => [String(_id), name]));
     if (request.headers["sec-fetch-site"] === "same-origin" && events[0]) {
       await ctx.store.owners.updateOne({ _id: owner._id }, { $max: { lastSeenEventId: events[0].seq } });
     }
-    const seenForm = events[0] ? `<form method="post" action="/assign/feed/read">${csrfMarker}<input type="hidden" name="event" value="${events[0].seq}"><button class="secondary">Mark activity as read</button></form>` : "";
+    const seenForm = events[0] ? `<form method="post" action="/assign/feed/read">${csrfMarker}<input type="hidden" name="event" value="${events[0].cursor ?? events[0].seq}"><button class="secondary">Mark activity as read</button></form>` : "";
     const describe = (event: typeof events[number]) => {
-      const task = tasks.find(t => t._id.equals(event.taskId || new ObjectId()))?.title || event.fromValue || event.toValue || "Task";
-      const list = lists.find(l => l._id.equals(event.listId || new ObjectId()))?.name || "List";
-      const person = people.find(p => p._id.equals(event.personId || new ObjectId()))?.name || "Someone";
+      const task = taskTitles.get(String(event.taskId)) || event.fromValue || event.toValue || "Task";
+      const list = listNames.get(String(event.listId)) || "List";
+      const person = personNames.get(String(event.personId)) || "Someone";
       if (event.kind === "assignment.opened") return `${person} opened ${list}`;
       if (event.kind === "assignment.claim") return `${person} claimed ${list}`;
       if (event.kind === "list.complete") return `${list} complete`;
@@ -461,16 +535,24 @@ export function registerWorkflow(app: FastifyInstance, ctx: AssignContext) {
   });
   app.post("/assign/feed/read", async (request, reply) => {
     const owner = await ownerOf(ctx, request, reply); if (!owner) return;
-    const seq = Number(field(parseForm(request.body), "event"));
-    if (Number.isSafeInteger(seq) && await ctx.store.events.findOne({ ownerId: owner._id, seq })) {
-      await ctx.store.owners.updateOne({ _id: owner._id }, { $max: { lastSeenEventId: seq } });
+    const cursor = eventCursor(field(parseForm(request.body), "event"));
+    const event = cursor && await ctx.store.events.findOne({ ownerId: owner._id, ...cursor }, { projection: { seq: 1 } });
+    if (event) {
+      await ctx.store.owners.updateOne({ _id: owner._id }, { $max: { lastSeenEventId: event.seq } });
     }
     return redirect(reply, "/assign/feed");
   });
-  app.get("/assign/people", async (request, reply) => {
-    const owner = await ownerOf(ctx, request, reply); if (!owner) return; const people = await ctx.store.people.find({ ownerId: owner._id, ...live }).toArray();
-    const body = (await Promise.all(people.map(async p => `<article class="row"><span><strong>${esc(p.name)}</strong> <span class="muted">· ${plural(await ctx.store.assignments.countDocuments({ ownerId: owner._id, personId: p._id, active: true }), "active link")}</span></span><a href="/assign/people/${p._id}/delete" data-dialog="delete-person-${p._id}" aria-haspopup="dialog" aria-label="Delete ${esc(p.name)}">Delete…</a>${confirmDialog(`delete-person-${p._id}`, `Delete ${p.name}?`, "Revokes their active links. Their Lists keep their Tasks.", `/assign/people/${p._id}/delete`, "Delete Person")}</article>`))).join("");
-    return send(reply, "People", body || '<p class="empty">No people yet. People are added when you <a href="/assign/tasks">assign a List</a> to someone.</p>', { current: "/assign/people" });
+  app.get<{ Querystring: { page?: string } }>("/assign/people", async (request, reply) => {
+    const owner = await ownerOf(ctx, request, reply); if (!owner) return;
+    const ownerId = owner._id;
+    const people = await readPage(ctx.store.people, { ownerId, ...live }, { nameLower: 1, _id: 1 }, pageNumber(request.query.page));
+    const counts = await ctx.store.assignments.aggregate<{ _id: ObjectId; count: number }>([
+      { $match: { ownerId, active: true, personId: { $in: people.rows.map(({ _id }) => _id) } } },
+      { $group: { _id: "$personId", count: { $sum: 1 } } },
+    ]).toArray();
+    const activeCounts = new Map(counts.map(({ _id, count }) => [String(_id), count]));
+    const body = people.rows.map(p => `<article class="row"><span><a href="/assign?person=${p._id}"><strong>${esc(p.name)}</strong></a> <span class="muted">· ${plural(activeCounts.get(String(p._id)) ?? 0, "active link")}</span></span><a href="/assign/people/${p._id}/delete" data-dialog="delete-person-${p._id}" aria-haspopup="dialog" aria-label="Delete ${esc(p.name)}">Delete…</a>${confirmDialog(`delete-person-${p._id}`, `Delete ${p.name}?`, "Revokes their active links. Their Lists keep their Tasks.", `/assign/people/${p._id}/delete`, "Delete Person")}</article>`).join("");
+    return send(reply, "People", (body || '<p class="empty">No people yet. People are added when you <a href="/assign/tasks">assign a List</a> to someone.</p>') + pageNav("People", "/assign/people", {}, "page", people.page, people.more), { current: "/assign/people" });
   });
   app.get("/assign/tasks/:id/delete", async (request, reply) => {
     const owner = await ownerOf(ctx, request, reply); if (!owner) return; const task = await ownTask(ctx, owner, request); if (!task) return fail(reply, 404, "Task not found.");
@@ -487,8 +569,11 @@ export function registerWorkflow(app: FastifyInstance, ctx: AssignContext) {
       const task = await ctx.store.tasks.findOneAndUpdate({ _id: id, ownerId: owner._id, ...live }, {
         $set: { deletedAt: ctx.now(), deleteReason: current.kind === "copy" ? "removed" : "template-deleted" },
         $unset: { addedToListAt: "" },
-      });
-      if (!task) return "already";
+      }, { returnDocument: "after" });
+      if (!task) {
+        if (current.kind === "copy" && current.deleteReason === "removed") await removedTask(ctx, current);
+        return "already";
+      }
       if (task.kind === "copy" && task.listId) await removedTask(ctx, task);
       await recordEvent(ctx, owner._id, "task.delete", { taskId: task._id, listId: task.listId, fromValue: task.title });
       return "deleted";

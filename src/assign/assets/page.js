@@ -92,4 +92,14 @@ const view = document.querySelector("[data-assignment-view]")?.dataset
 if (view && navigator.sendBeacon)
   navigator.sendBeacon(view, new Blob([], { type: "text/plain" }));
 
-document.querySelector("[data-status-notice]")?.focus({ preventScroll: true });
+const statusNotice = document.querySelector("[data-status-notice]");
+if (statusNotice) {
+  addEventListener("pageshow", () => {
+    // Native fragment navigation can move focus after deferred scripts run.
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      const active = document.activeElement;
+      const fragment = document.getElementById(location.hash.slice(1));
+      if (active === document.body || active === fragment) statusNotice.focus();
+    }));
+  }, { once: true });
+}

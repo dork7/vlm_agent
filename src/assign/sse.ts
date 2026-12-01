@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { type ObjectId, type WithId } from "mongodb";
 import type { AssignContext } from "./context.ts";
 import { accessFamily, currentOwner } from "./auth.ts";
-import { hub, listChannel, sessionChannel } from "./events.ts";
+import { eventCursor, hub, listChannel, sessionChannel } from "./events.ts";
 import { live, type AssignmentDoc, type EventDoc } from "./store.ts";
 
 const REPLAY_LIMIT = 500;
@@ -10,9 +10,9 @@ const STREAM_LIMIT = 8;
 const HEARTBEAT_MS = 20_000;
 
 function send(reply: FastifyReply, kind: string, event?: EventDoc) {
-  const payload = event ? { kind: event.kind, seq: event.seq, taskId: event.taskId?.toHexString(),
+  const payload = event ? { kind: event.kind, taskId: event.taskId?.toHexString(),
     listId: event.listId?.toHexString(), personId: event.personId?.toHexString(), summary: event.summary } : {};
-  reply.raw.write((event ? "id: " + event.seq + "\n" : "") + "event: " + kind + "\ndata: " + JSON.stringify(payload) + "\n\n");
+  reply.raw.write((event?.cursor ? "id: " + event.cursor + "\n" : "") + "event: " + kind + "\ndata: " + JSON.stringify(payload) + "\n\n");
 }
 
 type Scope = { ownerId: ObjectId; family?: string; assignment?: WithId<AssignmentDoc> };
@@ -87,17 +87,17 @@ export function registerSse(app: FastifyInstance, ctx: AssignContext) {
     hub.on(channel, onEvent);
     for (const session of sessionChannels) hub.on(session, onSessionClose);
 
-    const last = Number(request.headers["last-event-id"]);
+    const last = eventCursor(request.headers["last-event-id"]);
     const replayed = new Set<number>();
     try {
       if (request.headers["last-event-id"] !== undefined) {
-        if (!Number.isSafeInteger(last) || last < 1) send(reply, "reset");
+        if (!last) send(reply, "reset");
         else {
           const filter = { ownerId, ...(assignment ? { listId: assignment.listId } : {}) };
-          const [known, missed] = await Promise.all([
-            ctx.store.events.findOne({ ...filter, seq: last }),
-            ctx.store.events.find({ ...filter, seq: { $gt: last } }).sort({ seq: 1 }).limit(REPLAY_LIMIT + 1).toArray(),
-          ]);
+          const known = await ctx.store.events.findOne({ ...filter, ...last }, { projection: { seq: 1 } });
+          const missed = known
+            ? await ctx.store.events.find({ ...filter, seq: { $gt: known.seq } }).sort({ seq: 1 }).limit(REPLAY_LIMIT + 1).toArray()
+            : [];
           if (reply.raw.destroyed || reply.raw.writableEnded) return;
           if (!known || missed.length > REPLAY_LIMIT) send(reply, "reset");
           else for (const event of missed) {
