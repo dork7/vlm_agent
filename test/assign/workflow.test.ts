@@ -1370,6 +1370,33 @@ describe("Task assignment workflow", () => {
       expect.soft(body.match(/<nav class="pagination" aria-label="Assigned Lists pagination">.*?<\/nav>/)?.[0]).toBeUndefined();
     });
 
+    it("keeps clamped Board pages and filters when navigating Unassigned Tasks", async () => {
+      const { owner, tid } = await seedTasks("board-nav@example.com", []);
+      await owner.post("/assign/tasks", { title: "Inspect site", tags: "crew" });
+      const taskIds = await tid("Inspect site");
+      await owner.post("/assign/lists", { name: "Site inspection", taskIds, person: "Sam" });
+      for (let i = 1; i <= PAGE_SIZE + 1; i++) {
+        await owner.post("/assign/lists", { name: `Draft List ${i}`, taskIds });
+        await owner.post("/assign/tasks", { title: `Loose Task ${i}`, tags: "crew" });
+      }
+      await owner.post("/assign/tasks", { title: "Personal Task", tags: "personal" });
+
+      const board = await owner.get("/assign?tag=crew&status=open&assignedPage=99&awaitingPage=99&draftPage=99&unassignedPage=99");
+      expect(board.statusCode).toBe(200);
+      const previous = board.body.match(/aria-label="Unassigned Tasks pagination"><a href="([^"]+)">Previous<\/a>/)?.[1];
+      expect(previous).toBeDefined();
+      const url = previous!.replaceAll("&amp;", "&");
+      const nextBoard = await owner.get(url);
+
+      expect(Object.fromEntries(new URL(url, "http://assign.test").searchParams)).toEqual({
+        tag: "crew", status: "open", assignedPage: "1", awaitingPage: "1", draftPage: "2",
+      });
+      expect(nextBoard.statusCode).toBe(200);
+      expect(nextBoard.body).toContain(`>Loose Task ${PAGE_SIZE + 1}</a>`);
+      expect(nextBoard.body).not.toContain(">Loose Task 1</a>");
+      expect(nextBoard.body).not.toContain(">Personal Task</a>");
+    });
+
     it("retries an interrupted removal from the persisted Task tombstone", async () => {
       const { owner, store, tid } = await seedTasks("recover-removal@example.com", ["Interrupted"]);
       const created = await owner.post("/assign/lists", { name: "Repair", taskIds: await tid("Interrupted"), link: "1" });
