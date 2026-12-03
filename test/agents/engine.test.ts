@@ -152,7 +152,7 @@ describe('Agent engine', () => {
       expect(reply.text).toContain('I can only quote the price and payment terms shown');
     } finally { await f.cleanup(); }
   });
-  it('rejects rent amounts without the listing currency', async () => {
+  it('accepts a bare rent amount when it matches the selected listing', async () => {
     const f = await fixtureDir();
     try {
       const store = createAgentsStore(database().db);
@@ -164,7 +164,7 @@ describe('Agent engine', () => {
 
       const reply = await engine.handleMessage({ botId: bot._id, channel: 'console', chatId: 'bare-rent', text: 'Show me a studio.' });
 
-      expect(reply.text).toContain('I can only quote the price and payment terms shown');
+      expect(reply.text).toBe('Downtown studio is 4,000 monthly.');
     } finally { await f.cleanup(); }
   });
   it('states payment terms are unspecified instead of inventing them', async () => {
@@ -235,6 +235,7 @@ describe('Agent engine', () => {
     ['invented AED price', 'Marina 1 BHK is AED 5,501 yearly.', false],
     ['deposit', 'Downtown studio has a deposit of AED 2,000.', true],
     ['bare deposit', 'Downtown studio has a deposit of 2,000.', true],
+    ['deposit without a lead-in', 'Downtown studio deposit is 2,000.', true],
     ['incorrect bare deposit', 'Downtown studio has a deposit of 2,001.', false],
     ['rent as deposit', 'Downtown studio has a deposit of AED 4,000.', false],
     ['cheques', 'Downtown studio is payable in four cheques.', true],
@@ -246,6 +247,10 @@ describe('Agent engine', () => {
     ['incorrect percentage', 'Downtown studio has a 10% deposit.', false],
     ['incorrect spelled-out percentage', 'Downtown studio has a ten percent deposit.', false],
     ['cheque amount', 'Downtown studio is AED 1,000 per cheque.', true],
+    ['amount per cheque', 'Downtown studio is 1,000 per cheque.', true],
+    ['each cheque amount', 'Each cheque is AED 1,000.', true],
+    ['cheque amount after label', 'Downtown studio has 4 cheques of AED 1,000.', true],
+    ['incorrect bare cheque amount', 'Downtown studio has cheques of 1,001.', false],
     ['rent as cheque amount', 'Downtown studio is AED 4,000 per cheque.', false],
     ['two unit types in one area', 'Marina studio is AED 4,000 monthly and the 1 BHK is AED 5,500 yearly.', true],
   ])('grounds %s against the mapped facts', async (scenario, text, allowed) => {
@@ -363,10 +368,58 @@ describe('Agent engine', () => {
     ['9,800 dirhams monthly', true],
     ['Rent is 9,900', false],
     ['The price is 9,900', false],
-    ['The price is 111,720', false],
+    ['The price is 111,720', true],
     ['The lease is 1 year for 9,900', false],
     ['The lease is 1 year at 9,900', false],
     ['The lease is 1 year and costs 9900', false],
+    ['Marina 2BHK: 9,900', false],
+    ['Rent: 9,900', false],
+    ['Price - 9,900', false],
+    ['Rent = 9,900', false],
+    ['Rent was 9,900', false],
+    ['Rent will be 9,900', false],
+    ['Rent is only 9,900', false],
+    ['Rent is roughly 9,900', false],
+    ["It's 9,900", false],
+    ['Only 9,900', false],
+    ['Around 9,900', false],
+    ['You pay 9,900', false],
+    ['Asking 9,900', false],
+    ['Priced 9,900', false],
+    ['Listed 9,900', false],
+    ['Rent: 9.9k', false],
+    ['9,900 UAE dirhams', false],
+    ['AED 111,720/mth', false],
+    ['AED 9,800/mth', true],
+    ['AED 111,720 per mth', false],
+    ['AED 9,800 per mon', true],
+    ['AED 111,720 per mon', false],
+    ['AED 9,800 /m', true],
+    ['AED 111,720 pmth', false],
+    ['AED 111,720 p.c.m.', false],
+    ['AED 9,800 p.c.m.', true],
+    ['AED 9,800 p.y.', false],
+    ['AED 111,720 p.y.', true],
+    ['AED 111,720 for a full year', true],
+    ['AED 9,800 for a full year', false],
+    ['AED 111,720 per anno', true],
+    ['AED 9,800 per anno', false],
+    ['Rent is 9,900 - lease is 1 year', false],
+    ['Rent is 9,900 lease', false],
+    ['The rent is 9,900-term', false],
+    ['Rent in 9,900', false],
+    ['Rent after 9,900', false],
+    ['Payable within 9,900', false],
+    ['Rent is 9,800', true],
+    ['Rent is 9,800 monthly', true],
+    ['The lease is 12 months', true],
+    ['The lease is 1-year', true],
+    ['The lease is 2 years', true],
+    ['The deposit is 2,000', false],
+    ['Cheques of 1,001', false],
+    ['Agency fee is AED 4,000', false],
+    ['DEWA deposit AED 2,000', false],
+    ['service fee 500', false],
     // An explicit but unbound or unsupported cadence cannot fall back to amount-only matching.
     ['AED 9,800 under an arrangement that bills yearly', false],
     ['AED 111,720 under an arrangement that bills monthly', false],
