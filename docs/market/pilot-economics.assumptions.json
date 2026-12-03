@@ -1,0 +1,38 @@
+{
+  "pricingAed": {
+    "perConversation": 2,
+    "perOffice": 500,
+    "perSeat": 100
+  },
+  "delivery": {
+    "fxAedPerModelCurrency": 3.7,
+    "inputTokensPerConversation": 12000,
+    "outputTokensPerConversation": 1500,
+    "modelInputPerMillion": 2,
+    "modelOutputPerMillion": 8,
+    "providerBillableMessagesPerConversation": 1.5,
+    "providerAedPerBillableMessage": 0.14,
+    "otherAedPerConversation": 0.03,
+    "providerFixedAedPerOfficeMonth": 35,
+    "infraAedPerOfficeMonth": 50,
+    "supportHoursPerOfficeMonth": 1.5,
+    "supportAedPerHour": 80,
+    "onboardingHoursPerOffice": 4,
+    "onboardingAedPerHour": 80,
+    "onboardingRecoveryMonths": 3
+  },
+  "broker": {
+    "minutesSavedPerEligibleConversation": 4,
+    "eligibleConversationShare": 0.75,
+    "loadedAedPerHour": 65,
+    "realizedSavingsShare": 0.6,
+    "otherAedPerOfficeMonth": 25,
+    "incrementalClosedDealsPerOfficeMonth": 0,
+    "netAedPerIncrementalDeal": 0
+  },
+  "scenarios": {
+    "low": { "conversationsPerOfficeMonth": 100, "offices": 1, "seatsPerOffice": 3 },
+    "base": { "conversationsPerOfficeMonth": 500, "offices": 1, "seatsPerOffice": 6 },
+    "high": { "conversationsPerOfficeMonth": 1500, "offices": 1, "seatsPerOffice": 10 }
+  }
+}
