@@ -1359,6 +1359,17 @@ describe("Task assignment workflow", () => {
       expect((await owner.get(`/assign?person=${people.at(-1)!._id}`)).body).toContain(`Assigned ${padding(total)}`);
     });
 
+    it("clamps an out-of-range Assigned Lists page on the Board", async () => {
+      const { owner, tid } = await seedTasks("board-page@example.com", ["Inspect site"]);
+      const created = await owner.post("/assign/lists", { name: "Site inspection", taskIds: await tid("Inspect site"), person: "Sam" });
+      expect(created.statusCode).toBe(303);
+
+      const { body } = await owner.get("/assign?assignedPage=99");
+      expect.soft(body.includes("Site inspection")).toBe(true);
+      expect.soft(body.includes("No active Lists.")).toBe(false);
+      expect.soft(body.match(/<nav class="pagination" aria-label="Assigned Lists pagination">.*?<\/nav>/)?.[0]).toBeUndefined();
+    });
+
     it("retries an interrupted removal from the persisted Task tombstone", async () => {
       const { owner, store, tid } = await seedTasks("recover-removal@example.com", ["Interrupted"]);
       const created = await owner.post("/assign/lists", { name: "Repair", taskIds: await tid("Interrupted"), link: "1" });
