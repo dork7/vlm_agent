@@ -18,6 +18,8 @@
 
 AED list rates per delivered message to recipients in Meta's UAE market (+971), for the pricing in effect on 2026-12-03. Meta determines the market by the recipient's number, and the account's billing currency determines the rate card. Incoming user messages carry no Meta charge.
 
+The AED row in Meta’s published rate cards includes a readable PDF with list rates and volume tiers. The individual rates below link to the pricing data. [Meta rate cards and volume tiers](https://developers.facebook.com/documentation/business-messaging/whatsapp/pricing#rate-cards-and-volume-tiers)
+
 | Category | AED | Pilot treatment |
 | --- | ---: | --- |
 | Service | [0.0576](https://whatsappbusiness.com/wp-json/wab/v1/pricing?market=AE&currency=AED&category=Service) | First 1,000 delivered service messages per business phone number per month are free. Budget this rate from message 1,001. |

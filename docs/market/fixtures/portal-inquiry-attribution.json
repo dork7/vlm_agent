@@ -41,6 +41,15 @@
     "expected": {"source": "unknown", "confidence": "unknown", "listingRef": null, "countInquiry": true}
   },
   {
+    "case": "whitespace_only_listing_reference",
+    "input": {
+      "channel": "whatsapp",
+      "messageReceived": true,
+      "evidence": [{"kind": "matched_authorized_record", "portal": "dubizzle", "listingRef": "  "}]
+    },
+    "expected": {"source": "unknown", "confidence": "unknown", "listingRef": null, "countInquiry": true}
+  },
+  {
     "case": "conflicting_confirmed_sources",
     "input": {
       "channel": "whatsapp",
