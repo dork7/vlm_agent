@@ -74,6 +74,7 @@ describe('Agents console HTTP', () => {
     const filtered = await get(`/agents/bots/${a._id}/appointments?state=requested`);
     expect(filtered.body).toContain('Requested place');
     expect(filtered.body).not.toContain('Declined place');
+    expect(filtered.body).toContain('Location pin: pending');
   });
   it('validates dataset upload and mapping, and blocks image path traversal', async () => {
     await user();
@@ -90,5 +91,31 @@ describe('Agents console HTTP', () => {
     expect(valid.statusCode).toBe(303);
     expect(await store().rows.countDocuments({ datasetId: dataset._id })).toBe(1);
     expect((await get('/agents/files/images/%2e%2e/%2e%2e/package.json')).statusCode).toBe(404);
+  });
+  it('exposes stale deliveries for scoped operator reconciliation without a running bot', async () => {
+    await user();
+    const bot = await fixtureBot(store(), null, 77);
+    const other = await fixtureBot(store(), null, 77);
+    const { insertedId } = await store().appointments.insertOne({
+      botId: bot._id, listingId: other._id, listingSummary: 'Stale pin', customer: { channel: 'telegram', chatId: '1', name: null },
+      scheduledFor: new Date(), state: 'confirmed', agentNotifiedAt: new Date(), locationPromptMessageId: 42,
+      createdAt: new Date(), decidedAt: new Date(), locationSharedAt: null,
+    });
+    const setSending = (lastAttemptAt: Date) => store().appointments.updateOne({ _id: insertedId }, { $set: {
+      'delivery.location': { status: 'sending', attempts: 1, lastAttemptAt, deliveredAt: null, error: null },
+    } });
+    const url = (id: typeof bot._id) => `/agents/bots/${id}/appointments/${insertedId}/reconcile`;
+    const body = { recipient: 'location', outcome: 'sent', attempt: '1' };
+    await setSending(new Date());
+    expect((await get(`/agents/bots/${bot._id}/appointments`)).body).not.toContain('Mark delivered');
+    expect((await post(url(bot._id), body)).headers.location).toContain('delivery=unavailable');
+    await setSending(new Date(0));
+    expect((await get(`/agents/bots/${bot._id}/appointments`)).body).toContain('Mark delivered');
+    expect((await post(url(other._id), body)).headers.location).toContain('delivery=unavailable');
+    expect((await post(url(bot._id), { ...body, attempt: '2' })).headers.location).toContain('delivery=unavailable');
+    const crossOrigin = await server.inject({ method: 'POST', url: url(bot._id), ...form(body), headers: { ...form(body).headers, ...credentials, origin: 'https://other.example' } });
+    expect(crossOrigin.statusCode).toBe(403);
+    expect((await post(url(bot._id), body)).headers.location).toContain('delivery=reconciled');
+    expect((await store().appointments.findOne({ _id: insertedId }))?.delivery?.location?.status).toBe('sent');
   });
 });

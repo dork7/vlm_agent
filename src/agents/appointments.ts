@@ -38,8 +38,8 @@ export async function transitionAppointment(
   return current ? { ok: false, reason: "invalid", current: current.state } : { ok: false, reason: "not-found" };
 }
 
-/** A date ("YYYY-MM-DD") and time ("HH:MM") on the bot's wall clock as an instant; null when they are not real or already past. */
-export function parseViewingTime(date: string, time: string, timezone: string, now: Date): Date | { error: string } {
+/** Resolves a date and time on the bot's wall clock so past Appointments can also be looked up. */
+export function parseViewingTime(date: string, time: string, timezone: string): Date | { error: string } {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(time)) {
     return { error: "date must be YYYY-MM-DD and time must be HH:MM (24-hour)." };
   }
@@ -53,7 +53,6 @@ export function parseViewingTime(date: string, time: string, timezone: string, n
   if (Number.isNaN(at.getTime())) return { error: "That is not a real date or time." };
   const displayed = instantToWallClock(at, timezone);
   if (displayed.date !== date || displayed.time !== time) return { error: "The clocks skip that time. Ask for a different time." };
-  if (at.getTime() <= now.getTime()) return { error: "That time is in the past. Ask the customer for a future date and time." };
   return at;
 }
 

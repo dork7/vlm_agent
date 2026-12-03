@@ -3,14 +3,47 @@
 <p><a href="/agents/bots/<%= bot._id %>">← Bot</a></p>
 <% if (bot.propertyAgent.telegramId === null) { %><p class="warn">Telegram viewing requests require a linked Property Agent.</p><% } else { %><p>Telegram Property Agent: <%= bot.propertyAgent.name || 'linked' %> (Telegram ID <%= bot.propertyAgent.telegramId %>).</p><% } %>
 <% if (appointments.some((appointment) => appointment.customer.channel === "sip")) { %><p>Phone requests are managed in <a href="/appointments">Appointments</a>.</p><% } %>
+<% if (deliveryMessage) { %><p class="status"><%= deliveryMessage %></p><% } %>
 <p class="row-actions"><a href="/agents/bots/<%= bot._id %>/appointments"<%= state ? '' : ' aria-current=page' %>>All</a>
 <% for (const s of states) { %><a href="/agents/bots/<%= bot._id %>/appointments?state=<%= s %>"<%= state === s ? ' aria-current=page' : '' %>><%= s %></a><% } %></p>
 <% if (appointments.length === 0) { %><p>No appointments<%= state ? ' in this state' : ' yet' %>.</p><% } else { %>
 <div class="table-scroll"><table>
-  <thead><tr><th>Requested</th><th>Customer</th><th>Listing</th><th>Viewing time</th><th>State</th></tr></thead>
+  <thead><tr><th>Requested</th><th>Customer</th><th>Listing</th><th>Viewing time</th><th>State</th><th>Delivery</th></tr></thead>
   <tbody>
   <% for (const a of appointments) { %>
-    <tr><td><%= shown(a.createdAt) %></td><td><%= a.customer.name || "Customer" %> (<%= a.customer.channel === "sip" ? "Phone" : a.customer.channel %>)</td><td><%= a.listingSummary %><% if (!availableListings.has(String(a.listingId))) { %> <small>Archived or unavailable</small><% } %></td><td><%= shown(a.scheduledFor) %></td><td><%= a.state %></td></tr>
+    <tr><td><%= shown(a.createdAt) %></td><td><%= a.customer.name || "Customer" %> (<%= a.customer.channel === "sip" ? "Phone" : a.customer.channel %>)</td><td><%= a.listingSummary %><% if (!availableListings.has(String(a.listingId))) { %> <small>Archived or unavailable</small><% } %></td><td><%= shown(a.scheduledFor) %></td><td><%= a.state %></td><td>
+      <% if (a.customer.channel === 'telegram') { %>
+      <% const labels = { agent: "Agent notice", decision: "Customer decision notice", locationPrompt: "Agent location prompt", location: "Location pin", locationNotice: "Customer location notice" }; %>
+      <% for (const kind of kinds) {
+        const delivery = a.delivery?.[kind];
+        const status = deliveryStatus(delivery) || (kind === "agent" && a.agentNotifiedAt || kind === "locationPrompt" && a.locationPromptMessageId || kind === "location" && a.locationSharedAt ? "sent" : "pending");
+        const path = "/agents/bots/" + bot._id + "/appointments/" + a._id;
+      %>
+        <div>
+          <%= labels[kind] %>: <%= status === "needs-review" ? "Needs operator review" : status %>
+          <% if (managerRunning && canRetryNotice(a, kind)) { %>
+            <form class="inline" method="post" action="<%= path %>/retry">
+              <input type="hidden" name="recipient" value="<%= kind %>">
+              <button type="submit">Retry <%= labels[kind].toLowerCase() %></button>
+            </form>
+          <% } %>
+          <% if (status === "needs-review") { %>
+            <p>Check Telegram with the recipient. Record an outcome only after you verify it.</p>
+            <form method="post" action="<%= path %>/reconcile">
+              <input type="hidden" name="recipient" value="<%= kind %>">
+              <input type="hidden" name="attempt" value="<%= delivery.attempts %>">
+              <% if (kind === "locationPrompt") { %><label>Delivered prompt message ID <input name="messageId" type="number" min="1" step="1"></label><% } %>
+              <button type="submit" name="outcome" value="sent">Mark delivered</button>
+              <button type="submit" name="outcome" value="failed">Mark not delivered</button>
+            </form>
+          <% } %>
+          <% if (kind === "location" && a.state === "confirmed" && ["failed", "sent"].includes(status)) { %>
+            <small>Ask the Property Agent to reply to the original prompt with the pin to <%= status === "sent" ? "finish sharing the location" : "retry delivery" %>.</small>
+          <% } %>
+        </div>
+      <% } %>
+      <% } else { %>Phone request; delivery is handled by the Phone workflow.<% } %>
+    </td></tr>
   <% } %>
   </tbody>
 </table></div>

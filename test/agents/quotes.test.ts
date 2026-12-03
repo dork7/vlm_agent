@@ -1,0 +1,84 @@
+import { describe, expect, it } from 'vitest';
+import { checkListingQuotes } from '../../src/agents/quotes.ts';
+import type { Listing } from '../../src/agents/types.ts';
+
+const marina: Listing = {
+  id: 'marina', location: 'Marina', unitType: '2BHK', price: 9800, priceText: 'AED 9,800 / month',
+  payment: 'Monthly: AED 9,800 | Yearly: AED 111,720 (one payment, 5% off)', images: [], data: {},
+};
+const downtown: Listing = {
+  id: 'downtown', location: 'Downtown', unitType: 'studio', price: 4000, priceText: 'AED 4,000',
+  payment: 'monthly; 4 cheques (AED 1,000 per cheque) or 3 installments; 5% deposit (AED 2,000)', images: [], data: {},
+};
+const jvc: Listing = {
+  id: 'jvc', location: 'JVC', unitType: '1BHK', price: 60000, priceText: 'AED 60,000 / year',
+  payment: 'Agency fee: AED 3,000; security deposit: AED 5,000; DEWA deposit: AED 2,000', images: [], data: {},
+};
+const feeRental: Listing = { id: 'fee-rental', location: 'Marina', unitType: '2BHK', price: 9800, priceText: 'AED 9,800 / month', payment: 'Agency fee: AED 3,000; security deposit: AED 5,000; DEWA deposit: AED 2,000', images: [], data: {} };
+const areas = ['Marina', 'Downtown', 'JVC'];
+const units = ['2BHK', 'studio', '1BHK'];
+const valid = (listing: Listing, text: string) => checkListingQuotes(text, 'What does this Listing cost?', [listing], areas, units).valid;
+
+describe('Listing quote grounding', () => {
+  it.each([
+    'Ejari fee AED 4,000', 'Broker fee AED 4,000', 'Agent fee AED 4,000', 'Commission is AED 4,000',
+    'Chiller fee AED 4,000', 'AED 4,000 agency fee', '4,000 agency fee', 'AED 4,000 service charge',
+    'AED 4,000 DEWA deposit', '2,000 DEWA deposit', 'Chiller deposit AED 2,000', 'Pet deposit AED 2,000',
+    'Electricity deposit AED 2,000', 'Water deposit 2,000', 'Key deposit AED 2,000', 'Ejari deposit 2,000',
+    '4 cheques, each AED 4,000', 'Payable in 4 cheques, AED 4,000 each', '4 cheques: AED 4,000 each',
+    'AED 4,000 each cheque', 'AED 1,000 per installment', '3 installments of AED 1,000',
+    'AED 1,000 per cheque and AED 1,000 per installment', 'AED 4,000 per installment',
+    '9,900AEDs', '9,900 month lease',
+  ])('rejects an unlisted payment fact: %s', (text) => {
+    expect(valid(downtown, `Downtown studio: ${text}.`)).toBe(false);
+  });
+
+  it.each([
+    ['Agency fee is AED 3,000', true], ['Agency fee is AED 5,000', false], ['Agency fee is AED 2,000', false],
+    ['Security deposit is AED 5,000', true], ['Deposit is AED 5,000', true], ['Deposit is AED 3,000', false],
+    ['DEWA deposit is AED 2,000', true], ['DEWA deposit is AED 5,000', false], ['Security deposit is AED 2,000', false],
+    ['Rent is AED 60,000 per year', true], ['Rent is AED 3,000', false], ['Rent is AED 5,000 per year', false],
+    ['Agency fee is AED 5,000 and deposit is AED 5,000', false],
+    ['Agency fee is AED 3,000; security deposit is AED 5,000; DEWA deposit is AED 2,000', true],
+    ['No agency fee, rent is AED 4,000', false],
+  ])('grounds facts to their own Listing segment: %s', (text, expected) => {
+    expect(valid(jvc, `JVC 1BHK: ${text}.`)).toBe(expected);
+  });
+
+  it.each([
+    ['The agency fee costs AED 9,800', false],
+    ['The agency fee is AED 3,000, rent is AED 9,800', true],
+    ['The agency fee is AED 9,800, rent is AED 9,800', false],
+    ['The rent is AED 9,800 and the agency fee is AED 3,000', true],
+    ['The deposit for DEWA is AED 5,000', false],
+    ['The pet security deposit is AED 5,000', false],
+  ])('keeps adjacent rent and fees distinct: %s', (text, expected) => {
+    expect(valid(feeRental, `Marina 2BHK: ${text}.`)).toBe(expected);
+  });
+
+  it.each([
+    ['Monthly rent is 9,800', true], ['Monthly rent is 111,720', false], ['Yearly: 111,720', true],
+    ['Yearly: 9,800', false], ['Rent is 9,800 per month, yearly 111,720', true],
+    ['Rent is 9,800 pcm', true], ['Rent is 111,720 per annum', true],
+    ['Rent is 9,901, payable in advance', false], ['Rent is ten thousand dirhams a month', false],
+    ['Rent is one hundred thousand dirhams monthly', false],
+    ['Rent is four million dirhams per month', false], ['Rent is one hundred and nine thousand dirhams monthly', false],
+    ['Rent is two million nine thousand dirhams monthly', false], ['Rent is 99 pm', false],
+    ['Rent is 9,800/month for a 12-month lease', true], ['Rent is 9,800 a month on a 1 year lease', true],
+    ['Rent is 9,900 on a 12 month lease', false], ['9,900 x 12 months', false],
+    ['It is available from 1 January 2027', true], ['Viewings at 5 pm', true], ['It is on floor 12', true],
+    ['It has 2 bathrooms', true], ['It is 5 minutes from the metro', true], ['Call 0501234567 to book', true],
+    ['It is 1,200 sq ft', true], ['Building 7', true], ['Viewings at 17:00', true],
+  ])('grounds rent while allowing unrelated numbers: %s', (text, expected) => {
+    expect(valid(marina, `Marina 2BHK: ${text}.`)).toBe(expected);
+  });
+
+  it.each([
+    ['Your viewing is booked for 4 December at 5 pm.', true],
+    ['Your viewing is booked for 2026-12-04 at 17:00.', true],
+    ['Call +971 50 123 4567 for a viewing.', true],
+    ['I found 3 listings in Marina.', true],
+  ])('does not treat ordinary replies as rent claims: %s', (text, expected) => {
+    expect(checkListingQuotes(text, 'book a viewing', [], areas, units).valid).toBe(expected);
+  });
+});

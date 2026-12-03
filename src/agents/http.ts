@@ -13,7 +13,8 @@ import { DatasetError, guessMapping, importDataset, insideFolder, parseDatasetTe
 import { activeListingIds } from "./appointments.ts";
 import type { Engine } from "./engine.ts";
 import type { BotManager } from "./telegram.ts";
-import { APPOINTMENT_STATES, DEFAULT_PERSONA, FIELD_ROLES, type AgentBotDoc, type AgentsStore, type FieldMapping } from "./types.ts";
+import { canRetryNotice, deliveryStatus, reconcileDelivery } from "./delivery.ts";
+import { APPOINTMENT_STATES, DEFAULT_PERSONA, DELIVERY_KINDS, FIELD_ROLES, type AgentBotDoc, type AgentsStore, type DeliveryKind, type FieldMapping } from "./types.ts";
 
 const VIEWS = fileURLToPath(new URL("./views/", import.meta.url));
 const IMAGE_TYPES: Record<string, string> = { ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp", ".gif": "image/gif" };
@@ -188,13 +189,17 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
   });
 
   // ---- Test chat (no Telegram) ----
-  app.post<{ Params: { id: string }; Body: { text?: unknown } }>("/bots/:id/test-chat", async (request, reply) => {
+  app.post<{ Params: { id: string }; Body: { text?: unknown; requestId?: unknown } }>("/bots/:id/test-chat", async (request, reply) => {
     const bot = await ownBot(request.params.id);
     if (!bot) return notFound(reply);
     const text = typeof request.body?.text === "string" ? request.body.text.trim() : "";
     if (!text) return badRequest(reply, "Type a message first.");
+    const requestId = request.body.requestId;
+    if (requestId !== undefined && (typeof requestId !== "string" || !/^[a-zA-Z0-9_-]{1,80}$/.test(requestId))) {
+      return badRequest(reply, "Choose a valid request ID.");
+    }
     try {
-      const result = await engine.handleMessage({ botId: bot._id, channel: "console", chatId: String(request.user._id), text, customerName: request.user.username });
+      const result = await engine.handleMessage({ botId: bot._id, channel: "console", chatId: String(request.user._id), text, customerName: request.user.username, ...(requestId ? { requestId } : {}) });
       return { text: result.text, listings: result.listings };
     } catch (error) {
       app.log.error(error, "Test chat failed");
@@ -234,12 +239,51 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
   });
 
   // ---- Appointments ----
-  app.get<{ Params: { id: string }; Querystring: { state?: string } }>("/bots/:id/appointments", async (request, reply) => {
+  app.post<{ Params: { id: string; appointmentId: string }; Body: Form }>("/bots/:id/appointments/:appointmentId/retry", async (request, reply) => {
+    const bot = await ownBot(request.params.id);
+    const appointmentId = parseId(request.params.appointmentId);
+    const recipient = field(request.body, "recipient");
+    if (!bot || !appointmentId) return notFound(reply);
+    if (recipient !== "agent" && recipient !== "decision" && recipient !== "locationNotice" && recipient !== "locationPrompt") return badRequest(reply, "Choose a valid delivery notice.");
+    if (!manager) return badRequest(reply, "Telegram delivery retry is unavailable while the bot is stopped.");
+    const result = await manager.retryNotification(bot._id, appointmentId, recipient);
+    return reply.redirect(`/agents/bots/${bot._id}/appointments?delivery=${result}`, 303);
+  });
+
+  app.post<{ Params: { id: string; appointmentId: string }; Body: Form }>("/bots/:id/appointments/:appointmentId/reconcile", async (request, reply) => {
+    const bot = await ownBot(request.params.id);
+    const appointmentId = parseId(request.params.appointmentId);
+    if (!bot || !appointmentId) return notFound(reply);
+    const recipient = field(request.body, "recipient");
+    const outcome = field(request.body, "outcome");
+    const attempt = Number(field(request.body, "attempt"));
+    const messageId = Number(field(request.body, "messageId")) || null;
+    if (!(DELIVERY_KINDS as readonly string[]).includes(recipient) || (outcome !== "sent" && outcome !== "failed") || !Number.isSafeInteger(attempt) || attempt < 1) {
+      return badRequest(reply, "Choose a valid delivery attempt and verified outcome.");
+    }
+    if (recipient === "locationPrompt" && outcome === "sent" && (!messageId || !Number.isSafeInteger(messageId) || messageId < 1)) {
+      return badRequest(reply, "Enter the Telegram message ID of the delivered location prompt.");
+    }
+    const updated = await reconcileDelivery(store, bot._id, appointmentId, recipient as DeliveryKind, outcome, attempt, messageId);
+    return reply.redirect(`/agents/bots/${bot._id}/appointments?delivery=${updated ? "reconciled" : "unavailable"}`, 303);
+  });
+
+  app.get<{ Params: { id: string }; Querystring: { state?: string; delivery?: string } }>("/bots/:id/appointments", async (request, reply) => {
     const bot = await ownBot(request.params.id);
     if (!bot) return notFound(reply);
     const state = (APPOINTMENT_STATES as readonly string[]).includes(request.query.state ?? "") ? request.query.state! : "";
     const appointments = await store.appointments.find({ botId: bot._id, ...(state ? { state: state as never } : {}) }).sort({ createdAt: -1, _id: -1 }).limit(200).toArray();
-    return page(reply, "appointments", { bot, appointments, state, states: APPOINTMENT_STATES, availableListings: await activeListingIds(store, appointments) });
+    const deliveryMessage = ({
+      sent: "Notification sent.",
+      failed: "Telegram rejected the notification. You can retry it below.",
+      "needs-review": "Check Telegram and record the verified delivery outcome below.",
+      reconciled: "Verified delivery outcome recorded.",
+      unavailable: "This delivery attempt is unavailable for the requested action.",
+    } as Record<string, string>)[request.query.delivery ?? ""];
+    return page(reply, "appointments", {
+      bot, appointments, state, states: APPOINTMENT_STATES, deliveryMessage, kinds: DELIVERY_KINDS, deliveryStatus, canRetryNotice,
+      managerRunning: manager?.isRunning(bot._id) === true, availableListings: await activeListingIds(store, appointments),
+    });
   });
 
   // ---- Datasets ----
