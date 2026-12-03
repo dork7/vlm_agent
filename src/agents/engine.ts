@@ -143,6 +143,7 @@ export function createEngine(options: EngineOptions) {
     const id = String(args.listing_id ?? "");
     const listingId = ObjectId.isValid(id) ? new ObjectId(id) : null;
     const at = parseViewingTime(String(args.date ?? ""), String(args.time ?? ""), defaultTimezone);
+    // An exact replay returns the original Appointment. The same message can request a separate time.
     const replayKey = input.requestId && listingId && at instanceof Date
       ? { ...customerKey, listingId, scheduledFor: at, requestIds: input.requestId }
       : null;

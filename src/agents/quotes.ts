@@ -10,24 +10,35 @@ const paymentUnit = "(cheques?|checks?|instal{1,2}ments?)";
 const nextPaymentUnit = new RegExp(String.raw`^\s*(?:per\s+|/\s*)${paymentUnit}\b`, "i");
 const paymentUnitName = (value: string) => /^instal/i.test(value) ? "installments" : "cheques";
 const cadence = {
-  monthly: "monthly|month|mo",
-  yearly: "yearly|annually|annual|year|yr",
-  weekly: "weekly|week",
-  quarterly: "quarterly|quarter",
+  monthly: { label: "monthly", unit: "month", abbreviation: "mo" },
+  yearly: { label: "yearly|annual|annually", unit: "year", abbreviation: "yr" },
+  weekly: { label: "weekly", unit: "week" },
+  quarterly: { label: "quarterly", unit: "quarter" },
 };
-const periods = Object.entries(cadence).map(([name, words]) => {
-  const pattern = String.raw`\b(?:${name}|${name === "yearly" ? "annual|annually|" : ""}(?:per\s+|a\s+)(?:${words}))\b|/\s*(?:${words})\b`;
+const periodWords = ({ label, unit, abbreviation }: { label: string; unit: string; abbreviation?: string }) =>
+  abbreviation ? `${label}|${unit}|${abbreviation}` : `${label}|${unit}`;
+const priceLabel = "(?:rent|price|rate|payment|option)";
+const periods = Object.entries(cadence).map(([name, forms]) => {
+  const { label, unit } = forms;
+  const words = periodWords(forms);
+  const pattern = String.raw`\b(?:${label}|(?:per\s+|a\s+)(?:${words}))\b|/\s*(?:${words})\b`;
+  const delimitedLabel = String.raw`(?:${words})(?:\s*:|\s+${priceLabel}(?:\s*:|\s+(?:is|of)\b))`;
+  const plainLabel = String.raw`(?:${label})(?:\s+${priceLabel})?`;
+  // These forms qualify a nearby amount. Elsewhere they can describe a schedule or duration.
+  const suffix = String.raw`\b(?:(?:every|each)\s+${unit}|paid\s+(?:${label})|per-${unit})\b`;
+  const yearlySuffix = name === "yearly" ? String.raw`|\bfor\s+the\s+year\b|\bp\.a\.(?!\w)` : "";
   return {
     name,
     anywhere: new RegExp(pattern + String.raw`|\b(?:${words})(?=\s*:)`, "i"),
-    afterAmount: new RegExp("^\\s*(?:" + pattern + ")", "i"),
-    beforeAmount: new RegExp(String.raw`\b(?:${words})(?:\s*:|\s+(?:rent|price|rate|payment)(?:\s*:|\s+(?:is|of)\b))\s*$`, "i"),
+    afterAmount: new RegExp(String.raw`^\s*(?:${pattern}|${suffix}${yearlySuffix})`, "i"),
+    beforeAmount: new RegExp(String.raw`\b(?:${delimitedLabel}|${plainLabel})\s*$`, "i"),
   };
 });
-const periodicNumber = new RegExp(String.raw`\b${amount}(?:[\s-]+(week|month|quarter|year)\b|\s*(?:/\s*|(?:per|a)\s+)?(?:${Object.values(cadence).join("|")})\b)`, "gi");
+const allPeriodWords = Object.values(cadence).map(periodWords).join("|");
+const periodicNumber = new RegExp(String.raw`\b${amount}(?:[\s-]+(week|month|quarter|year)\b|\s*(?:/\s*|(?:per|a)\s+)?(?:${allPeriodWords})\b)`, "gi");
 const durationLeadIn = /\b(?:in|within|after|before)\s+$/i;
 const durationNoun = /^[\s-]+(?:lease|contract|term|notice)\b/i;
-const numericPrice = new RegExp(String.raw`^\s*${amount}(?:\s*/\s*(?:${Object.values(cadence).join("|")}))?\s*$`, "i");
+const numericPrice = new RegExp(String.raw`^\s*${amount}(?:\s*/\s*(?:${allPeriodWords}))?\s*$`, "i");
 const parseAmount = (value: string) => Number(value.replace(/[,k]/gi, "")) * (/k$/i.test(value) ? 1000 : 1);
 
 function isDeposit(text: string, start: number, end: number) {
@@ -135,7 +146,8 @@ export function checkListingQuotes(reply: string, question: string, listings: Li
   let { areas, units } = references(question);
   let context = matching(areas, units);
   let selected = context.length === 1 ? context[0] : undefined;
-  const sentences = reply.match(/(?:[^.!?;\n]|\.(?=\d))+(?:[!?]|\.(?!\d))?/g) ?? [];
+  // Keep the first dot in p.a. with the amount. Its final dot can close the sentence.
+  const sentences = reply.match(/(?:\bp\.a(?=\.)|[^.!?;\n]|\.(?=\d))+(?:[!?]|\.(?!\d))?/gi) ?? [];
   for (const sentence of sentences) {
     const [first, ...parts] = sentence.split(/(\s+(?:and|while|whereas|versus|vs)\s+|,\s+)/i);
     const clauses = [first!];

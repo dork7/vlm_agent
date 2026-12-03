@@ -276,6 +276,27 @@ describe('Agent engine', () => {
     ['The monthly rent is AED 9,800', true],
     ['Yearly: AED 9,800 per month', false],
     ['Monthly: AED 9,800 | Yearly: AED 111,720', true],
+    ['Monthly AED 111,720', false],
+    ['Monthly AED 9,800', true],
+    ['monthly rent AED 111,720', false],
+    ['monthly rent AED 9,800', true],
+    ['AED 111,720 every month', false],
+    ['AED 9,800 every month', true],
+    ['AED 111,720 each month', false],
+    ['AED 9,800 each month', true],
+    ['AED 111,720 paid monthly', false],
+    ['AED 9,800 paid monthly', true],
+    ['AED 111,720 per-month', false],
+    ['AED 9,800 per-month', true],
+    ['the yearly option is AED 9,800', false],
+    ['the yearly option is AED 111,720', true],
+    ['AED 9,800 p.a.', false],
+    ['AED 111,720 p.a.', true],
+    ['AED 9,800 for the year', false],
+    ['AED 111,720 for the year', true],
+    ['AED 9,800 with a 1-year lease', true],
+    ['AED 9,800. You can view it in 1 month', true],
+    ['AED 9,800. I can arrange viewings every month', true],
   ])('grounds the payment period in %s', async (quote, allowed) => {
     const f = await fixtureDir();
     try {
@@ -286,7 +307,7 @@ describe('Agent engine', () => {
         'data.rent': 'AED 9,800 / month',
         'data.terms': 'Monthly: AED 9,800 | Yearly: AED 111,720 (one payment, 5% off)',
       } });
-      const text = `Marina 2BHK. ${quote}.`;
+      const text = `Marina 2BHK. ${quote}${quote.endsWith('.') ? '' : '.'}`;
       const engine = createEngine({ store, defaultTimezone: 'UTC', now, llm: async (request) => request.messages.at(-1)?.role === 'tool'
         ? { text, toolCalls: [] }
         : { text: null, toolCalls: [call('search_listings', { location: 'Marina' })] } });
@@ -380,6 +401,49 @@ describe('Agent engine', () => {
       expect((await send()).text).toBe('requested, declined, requested');
       expect(await store.appointments.countDocuments({ botId: bot._id })).toBe(3);
       expect(notifications).toHaveLength(3);
+    } finally { await f.cleanup(); }
+  });
+  it('replays the same message, Listing and time but books and notifies again when the time changes', async () => {
+    const f = await fixtureDir();
+    try {
+      const store = createAgentsStore(database().db);
+      await ensureAgentsIndexes(store);
+      const dataset = await fixtureDataset(store, f.dir);
+      const listing = (await store.rows.findOne({ datasetId: dataset._id, location: 'Marina' }))!;
+      const bot = await fixtureBot(store, dataset._id, 77);
+      const notifications: string[] = [];
+      let time = '12:00';
+      const engine = createEngine({
+        store, defaultTimezone: 'UTC', now,
+        hooks: { appointmentRequested: async (appointment) => { notifications.push(String(appointment._id)); } },
+        llm: async (request) => {
+          const last = request.messages.at(-1);
+          return last?.role === 'tool'
+            ? { text: JSON.parse(last.content).status, toolCalls: [] }
+            : { text: null, toolCalls: [call('book_appointment', { listing_id: String(listing._id), date: '2026-12-01', time })] };
+        },
+      });
+      const send = () => engine.handleMessage({ botId: bot._id, channel: 'telegram', chatId: 'changed-time', text: 'Book this viewing.', requestId: '47' });
+      const appointments = () => store.appointments.find({ botId: bot._id }).sort({ scheduledFor: 1 }).toArray();
+
+      expect((await send()).text).toBe('requested');
+      const original = await appointments();
+      expect(original).toHaveLength(1);
+      expect((await send()).text).toBe('requested');
+      expect(await appointments()).toEqual(original);
+      expect(notifications).toEqual(original.map(({ _id }) => String(_id)));
+
+      time = '13:00';
+      expect((await send()).text).toBe('requested');
+      const revised = await appointments();
+      expect(revised.map(({ listingId, scheduledFor }) => [listingId, scheduledFor.toISOString()])).toEqual([
+        [listing._id, '2026-12-01T12:00:00.000Z'],
+        [listing._id, '2026-12-01T13:00:00.000Z'],
+      ]);
+      expect(revised[0]).toEqual(original[0]);
+      expect((await send()).text).toBe('requested');
+      expect(await appointments()).toEqual(revised);
+      expect(notifications).toEqual(revised.map(({ _id }) => String(_id)));
     } finally { await f.cleanup(); }
   });
   it('deduplicates concurrent booking replays but permits a distinct customer', async () => {
