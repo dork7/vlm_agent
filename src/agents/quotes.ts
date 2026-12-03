@@ -21,23 +21,28 @@ const priceLabel = "(?:rent|price|rate|payment|option)";
 const periods = Object.entries(cadence).map(([name, forms]) => {
   const { label, unit } = forms;
   const words = periodWords(forms);
-  const pattern = String.raw`\b(?:${label}|(?:per\s+|a\s+)(?:${words}))\b|/\s*(?:${words})\b`;
+  const pattern = String.raw`\b(?:${label}|(?:per[\s-]+(?:calendar\s+)?|a\s+)(?:${words}))\b|/\s*(?:${words})\b`;
   const delimitedLabel = String.raw`(?:${words})(?:\s*:|\s+${priceLabel}(?:\s*:|\s+(?:is|of)\b))`;
   const plainLabel = String.raw`(?:${label})(?:\s+${priceLabel})?`;
-  // These forms qualify a nearby amount. Elsewhere they can describe a schedule or duration.
-  const suffix = String.raw`\b(?:(?:every|each)\s+${unit}|paid\s+(?:${label})|per-${unit})\b`;
-  const yearlySuffix = name === "yearly" ? String.raw`|\bfor\s+the\s+year\b|\bp\.a\.(?!\w)` : "";
+  const suffix = String.raw`\b(?:paid\s+(?:${label}|(?:every|each)\s+${unit})|(?:every|each)\s+${unit}|in\s+(?:${label})\s+${priceLabel})\b`;
+  const yearlySuffix = name === "yearly" ? String.raw`|\b(?:per\s+annum|pa|for\s+(?:a|the(?:\s+whole)?)\s+year)\b|\bp\.a\.(?!\w)` : "";
+  const qualifier = String.raw`(?:${pattern}|${suffix}${yearlySuffix})`;
   return {
     name,
     anywhere: new RegExp(pattern + String.raw`|\b(?:${words})(?=\s*:)`, "i"),
-    afterAmount: new RegExp(String.raw`^\s*(?:${pattern}|${suffix}${yearlySuffix})`, "i"),
+    evidence: new RegExp(qualifier + String.raw`|\b${delimitedLabel}`, "i"),
+    // A label with a colon or "is/of" introduces the next price.
+    afterAmount: new RegExp(String.raw`^\s*(?:[,\(–—-]\s*)?(?!${delimitedLabel})${qualifier}`, "i"),
     beforeAmount: new RegExp(String.raw`\b(?:${delimitedLabel}|${plainLabel})\s*$`, "i"),
   };
 });
 const allPeriodWords = Object.values(cadence).map(periodWords).join("|");
 const periodicNumber = new RegExp(String.raw`\b${amount}(?:[\s-]+(week|month|quarter|year)\b|\s*(?:/\s*|(?:per|a)\s+)?(?:${allPeriodWords})\b)`, "gi");
+const barePeriodSuffix = new RegExp(String.raw`^\s+\(?\s*(?:${allPeriodWords})s?\b`, "i");
+const otherCadence = /\b(?:hourly|nightly|daily|fortnightly|(?:bi|semi)-?(?:weekly|monthly|annually|annual))\b|(?:\/\s*|\b(?:per|a|every|each)[\s-]+)(?:calendar\s+)?(?:hours?|nights?|days?|fortnights?)\b|\b(?:per|every|each)[\s-]+(?:\w+[\s-]+){1,2}(?:hours?|nights?|days?|weeks?|fortnights?|months?|quarters?|years?)\b/i;
 const durationLeadIn = /\b(?:in|within|after|before)\s+$/i;
 const durationNoun = /^[\s-]+(?:lease|contract|term|notice)\b/i;
+const contractDuration = /\b(?:lease|contract|term)\s+(?:is|lasts)\s+$/i;
 const numericPrice = new RegExp(String.raw`^\s*${amount}(?:\s*/\s*(?:${allPeriodWords}))?\s*$`, "i");
 const parseAmount = (value: string) => Number(value.replace(/[,k]/gi, "")) * (/k$/i.test(value) ? 1000 : 1);
 
@@ -171,18 +176,26 @@ export function checkListingQuotes(reply: string, question: string, listings: Li
       selected = context.length === 1 ? context[0] : undefined;
       const quotes = moneyFacts(clause);
       const terms = paymentFacts(clause);
+      // Cadence in the same clause makes amount-only matching unsafe.
+      const hasCadence = periods.some(({ evidence }) => evidence.test(clause)) || otherCadence.test(clause);
+      const unboundCadence = quotes.some(({ purpose, period, end }) => purpose === "price" && period === undefined &&
+        (hasCadence || barePeriodSuffix.test(clause.slice(end))));
+      const inQuote = (start: number) => quotes.some((quote) => start >= quote.start && start < quote.end);
       const unqualified = [...clause.matchAll(periodicNumber)].some((match) => {
         const start = match.index;
         const end = start + match[0].length;
-        const duration = match[1] && (durationLeadIn.test(clause.slice(0, start)) || durationNoun.test(clause.slice(end)));
-        return !duration && !quotes.some((quote) => start >= quote.start && start < quote.end);
-      });
+        const before = clause.slice(0, start);
+        const duration = match[1] && (durationLeadIn.test(before) || durationNoun.test(clause.slice(end)) ||
+          (/^1[\s-]/.test(match[0]) && contractDuration.test(before)));
+        return !duration && !inQuote(start);
+      }) || [...clause.matchAll(bareAmount)].some((match) => !inQuote(match.index) &&
+        periods.some(({ afterAmount }) => afterAmount.test(clause.slice(match.index + match[0].length))));
       const preferenceQuestion = clause.endsWith("?") && (
         /\byou\s+(?:prefer|want)\b/i.test(clause) ||
         /^\s*(?:which\s+(?:payment|option)|(?:monthly|yearly|weekly|quarterly)\s+or\s+(?:monthly|yearly|weekly|quarterly)\b)/i.test(clause)
       );
       if (!quotes.length && !unqualified && (!terms.length || (preferenceQuestion && !terms.some((term) => /[%=]/.test(term))))) continue;
-      if (unqualified || unidentified || ref.areas.length > 1 || !context.some((listing) => claimsMatch(listing, quotes, terms))) {
+      if (unboundCadence || unqualified || unidentified || ref.areas.length > 1 || !context.some((listing) => claimsMatch(listing, quotes, terms))) {
         return { valid: false, selected };
       }
     }
