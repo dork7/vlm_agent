@@ -1,0 +1,19 @@
+# Add-on positioning demo (#39)
+
+**Synthetic role-play.** Use printed or local fake WhatsApp, portal, CRM and assistant screens, the same inventory snapshots and a scripted Property Agent for both arms. Clear state before each run. Alternate which arm goes first across operators and use equivalent listing IDs and prices on repeats to limit recall. Give both arms the incumbent's available tools, same time limits and same authoritative data.
+
+| Flow and stock truth | Manual WhatsApp + portal/CRM | Dedicated assistant + existing tools | Shared expected end state |
+| --- | --- | --- | --- |
+| D1 · Valid match and viewing. “2BR Dubai Marina, up to AED 120k/year, Thursday at 18:30.” `MAR-042`: active, AED 114k/year, host A1, 18:30 open. | Check the approved listing source, reply with terms, log a pending request in mock CRM and ask A1. | Run a scripted match using the same stock. Operator checks the proposed quote and structured CRM handoff. Send the pending request to the same A1. | A1 confirms after the same scripted delay. Record one viewing at 18:30 Dubai time and provide the same confirmed status to the customer. No private pin in either demo. |
+| D2 · Stale lead, no exact match. “Still available in JVC at AED 74k/year?” Portal card `JVC-018` is stale and the approved stock marks it withdrawn. Active `JVC-023` costs AED 83k/year and is outside budget. | Cross-check the portal against the approved stock, explain the gap, log an exception in mock CRM and hand to the duty agent. | Withhold the stale offer, show the stock discrepancy to the operator and draft an exception handoff. Operator reviews and sends it to the duty agent. | Record one acknowledged exception with no viewing, unsupported quote or location delivery. Mention alternatives only after the customer chooses to widen budget or area. |
+
+Incumbent overlap to show before interpreting the results: PropSpace advertises lead assignment and portal publishing, RabetCRM advertises matching, routing and viewing tracking, Holla markets WhatsApp replies from broker stock with operator approval and calendar booking, and Bayut Profolio provides listings management. A later authorized demo should let buyers use any overlapping features already available to them. Verify actual entitlements, data freshness and routing in the buyer's instance. [PropSpace](https://www.propspace.com/pricing) · [RabetCRM](https://rabetcrm.com/en/features) · [Holla](https://holla.ae/pricing) · [Bayut Profolio](https://www.bayut.com/agentportal/profolio/)
+
+| Measure | Same rule in both arms |
+| --- | --- |
+| Correction rate | Inquiries with at least one incorrect customer-facing price, listing, time, ownership or status, divided by completed or timed-out inquiries. Separately log pre-send edits and classify errors against the stock and viewing truth. |
+| Time to handoff | Seconds from visible inbound message to named human acknowledgement with the correct next action. Record median and 5-minute timeouts separately. Keep the same scripted broker delay. |
+| Operator effort | Active operator seconds excluding scripted wait, number of manual lookups/copy steps and handoff rework. Count the assistant's review time. |
+| Preference and overlap | Ask which workflow they would use and why, what already exists in their tools, and what would make them reject either arm. Allow “either” and “neither.” Probe duplicate entry, loss of control, switching cost and data access only after their open response. |
+
+Record `operator_code, flow, arm, order, correct, correction_type, acknowledged_seconds, timeout, active_seconds, manual_steps, preference, overlap, rejection_reason`. Review zero unauthorized deliveries and zero false confirmations as prerequisites for considering either arm. Compare paired results by flow and report trade-offs, ties and missing data. Buyer preferences, workflow baselines and incumbent tenant capabilities are pending.

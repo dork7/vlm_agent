@@ -1,0 +1,23 @@
+# Worklog · Synthetic market workflows
+
+## 2026-12-03 · Orca task `task_9e1699523703`
+
+Prepared local synthetic exercises on `dork7/vlm-workflows`. Reviewed the eight public issue bodies, the checkout's channel ADR and reminder code, the versioned Agent Bots spec and ticket 08 report, and the related local candidate `c3800234ef3985b9b06f79efcc84fbf115bd4527`. Public evidence was viewed read-only. Fixture deadlines, roster coverage, scoring weights and pilot thresholds are proposals for review.
+
+| Issue | Acceptance evidence | Pending human, customer or system access |
+| --- | --- | --- |
+| [#29](https://github.com/dork7/vlm_agent/issues/29) | Three representative CRM references, six required field mappings, CSV and matching JSON example, retry and reconciliation cases, CSV versus HubSpot test-account decision rules. [CRM handoff](../market/crm-handoff.md) | Actual brokerage CRM and owner, authorized test-account access, object/field mapping, permissions and vendor import/replay behavior. |
+| [#34](https://github.com/dork7/vlm_agent/issues/34) | Three fictional rosters exercise available, absent and silent owners across office queue, direct owner and time-boxed escalation policies. [Listing routing](../market/listing-routing.md) | Buyer consultation, approved routing sources/rules and a named real fallback with confirmation authority. |
+| [#35](https://github.com/dork7/vlm_agent/issues/35) | Five takeover cases, proposed deadlines, pause/resume assertions and source review. [Inbound takeover](../market/inbound-takeover.md) | A safe conversation-level claim/pause/resume seam, authorized human operators, staffed escalation and approved channel controls. The existing bot Stop and viewing decision paths cannot validate takeover. |
+| [#37](https://github.com/dork7/vlm_agent/issues/37) | Manual, ICS and Google Calendar options, Dubai time and WhatsApp rules, and five failure fixtures. [Calendar exercise](../market/viewing-calendar.md) | Buyer's demonstrated failure, named system of record and booking owner, authorized calendar/OAuth, template and channel account access. |
+| [#39](https://github.com/dork7/vlm_agent/issues/39) | Two paired demo scripts, scoring definitions and incumbent overlap/rejection prompts. [Add-on demo](../market/add-on-demo.md) | Desk operator and buyer sessions, actual workflow baseline, incumbent capabilities and observed preferences. |
+| [#40](https://github.com/dork7/vlm_agent/issues/40) | Five scored public evidence rows and a proposed two-desk sample plus a smaller team alternative. [Candidate rubric](../market/pilot-candidate-rubric.md) | Exact entity and roster licensing, buyer, inventory authority, baseline access and consent. Outreach is outside this task. |
+| [#41](https://github.com/dork7/vlm_agent/issues/41) | Draft metrics, sample floors, baseline/trial controls, pause/rollback responsibilities and unsigned decision template. [Pilot decision](../market/pilot-decision.md) | Named owners, approved consent/data/operational setup, baseline and trial results, and signed launch/continuation decision. |
+| [#42](https://github.com/dork7/vlm_agent/issues/42) | Twelve resettable synthetic scenarios, answer key, measurement protocol and response-log schema. [Broker recovery](../market/broker-recovery.md) | Approved local UI fixture environment and participant access, broker teammate trials, measured median and false confirmations, and active UI owner for findings. |
+
+### Local verification
+
+- Ran existing Agent Bots, property workspace and task reminder tests against an isolated archive of the referenced candidate using fake transports and local MongoDB. The first parallel run encountered a MongoDB binary download lock race. The cached serial run with `--no-file-parallelism` passed all 56 tests across 10 files. Coverage includes represented appointment states, guarded decisions and task reminder delivery. No takeover behavior, real calendar/CRM integration, or human recovery benchmark was observed.
+- All 24 existing task reminder tests across three files also passed in an isolated archive of this task branch.
+- Markdown lint, all 10 relative links, and CRM request/response fixture consistency passed. Of 32 distinct public source URLs in the market docs, 28 returned 2xx on direct checks. The three Betterhomes pages returned 429 and the Edwards & Towers contact page timed out in that check. All four had readable content via browser search. The eight GitHub issue bodies were fetched using the unauthenticated public API.
+- The only tracked changes are the market docs and this worklog. No issue status updates, outreach, credentials, spend, push or merge were involved.
