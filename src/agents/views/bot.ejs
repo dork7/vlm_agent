@@ -64,7 +64,8 @@
   document.getElementById("chat-form").addEventListener("submit", function (e) {
     e.preventDefault(); var text = input.value.trim(); if (!text) return; input.value = ""; add("me", text);
     var wait = add("bot", "…");
-    fetch(base, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: text }) })
+    var requestId = Array.from(crypto.getRandomValues(new Uint32Array(4)), function (part) { return part.toString(16).padStart(8, "0"); }).join("");
+    fetch(base, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ text: text, requestId: requestId }) })
       .then(function (r) { return r.json().then(function (j) { return { ok: r.ok, j: j }; }); })
       .then(function (r) { wait.textContent = r.ok ? r.j.text : (r.j.error || "Something went wrong."); if (r.ok) r.j.listings.forEach(card); box.scrollTop = box.scrollHeight; })
       .catch(function () { wait.textContent = "Could not reach the server."; });

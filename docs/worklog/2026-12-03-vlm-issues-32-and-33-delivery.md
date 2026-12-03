@@ -1,0 +1,11 @@
+# VLM issues #32–#33 worklog
+
+## 2026-12-03
+
+- Each Telegram Appointment tracks the Property Agent notice, customer decision notice, Agent location prompt, pin and customer location text separately. Tests cover confirmation followed by the location text, preserving a failed confirmation after successful pin and location-text delivery, and retrying the original confirmation afterward.
+- Each attempt is claimed atomically and its result is written against the claimed attempt number. An explicit Telegram rejection is eligible for retry. An ambiguous transport or provider result is recorded as needing review. A claim left in `sending` becomes eligible for operator review after 15 minutes.
+- On the Agent Bot's Appointments page, verify the outcome with the Telegram recipient and record **Mark delivered** or **Mark not delivered**. A delivered location prompt requires its Telegram message ID so replies route to the right Appointment. For a reconciled pin, ask the Property Agent to respond to the original prompt again. A verified delivered pin advances the Appointment without relaying another pin. A verified undelivered pin can be relayed after a new reply. The console action is scoped to the Agent Bot and attempt, and works with the bot stopped.
+- Tests simulate an ambiguous Telegram pin result and a database write failure after Telegram acknowledged a pin. They verify that a second pin is held pending reconciliation and that the acknowledged pin needs only one provider send. The test for failed notices also checks concurrent retry.
+- Regression tests reproduced the shared notice slot, ambiguous delivery retry and missing reconciliation action before the fixes. The final focused run passed 80 tests, and the full run under `caffeinate` passed 485 tests across 44 files. Typecheck and diff checks passed.
+- The WebSocket adapter and `ws` update remain. The scoped LiveKit override uses `glob@13.0.7` within `^13.0.0` and `minimatch@10.2.6` within `^10.2.2`. Local checks verified both ranges and ran glob using the transformer's package resolution. `npm audit` reports six moderate entries in this dependency chain.
+- Verification used in-memory MongoDB and simulated Telegram responses. The production legacy-duplicate scan remains a deploy gate in the [#31 worklog](2026-12-03-vlm-issues-19-and-31.md).

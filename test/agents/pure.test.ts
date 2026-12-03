@@ -15,6 +15,7 @@ describe('Agent Bots pure checks', () => {
     const caption = cardCaption({ id: 'x', location: 'Marina', unitType: '2BHK', price: 5500, priceText: 'AED 5,500', payment: 'monthly|yearly', images: [], data: {} });
     expect(caption).toContain('AED 5,500');
     expect(caption).toContain('monthly|yearly');
+    expect(cardCaption({ id: 'y', location: 'Downtown', unitType: 'studio', price: 4000, priceText: 'AED 4,000', payment: '', images: [], data: {} })).toContain('Payment terms: not specified');
   });
   it('keeps grammY out of the channel-neutral engine', async () => {
     const source = await readFile(new URL('../../src/agents/engine.ts', import.meta.url), 'utf8');

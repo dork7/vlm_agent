@@ -88,6 +88,10 @@ export type AgentMessageDoc = {
 
 export const APPOINTMENT_STATES = ["requested", "confirmed", "declined", "location-shared"] as const;
 export type AppointmentState = (typeof APPOINTMENT_STATES)[number];
+export const ACTIVE_APPOINTMENT_STATES: AppointmentState[] = ["requested", "confirmed", "location-shared"];
+export type DeliveryStatus = { status: "pending" | "sending" | "sent" | "failed" | "needs-review"; attempts: number; lastAttemptAt: Date | null; deliveredAt: Date | null; error: string | null };
+export const DELIVERY_KINDS = ["agent", "decision", "locationPrompt", "location", "locationNotice"] as const;
+export type DeliveryKind = (typeof DELIVERY_KINDS)[number];
 
 export type AppointmentDoc = {
   _id?: ObjectId;
@@ -96,6 +100,8 @@ export type AppointmentDoc = {
   /** What the Listing was called when booked, so the record outlives a re-import. */
   listingSummary: string;
   customer: { channel: string; chatId: string; name: string | null };
+  /** Inbound message IDs that requested this viewing, including duplicates received while it was active. */
+  requestIds?: string[];
   scheduledFor: Date;
   state: AppointmentState;
   /** Set once the Property Agent has been messaged about the request. */
@@ -105,6 +111,8 @@ export type AppointmentDoc = {
   createdAt: Date;
   decidedAt: Date | null;
   locationSharedAt: Date | null;
+  /** External message delivery is tracked separately from the appointment decision state. */
+  delivery?: Partial<Record<DeliveryKind, DeliveryStatus>>;
 };
 
 export type AgentsStore = {
@@ -133,9 +141,27 @@ export async function ensureAgentsIndexes(store: AgentsStore): Promise<void> {
   await store.messages.createIndex({ botId: 1, createdAt: -1 });
   await store.appointments.createIndex({ botId: 1, state: 1, createdAt: -1 });
   await store.appointments.createIndex({ scheduledFor: 1 });
+  const active = { "customer.channel": { $type: "string" }, state: { $in: ACTIVE_APPOINTMENT_STATES } } as const;
+  const legacyDuplicate = await store.appointments.aggregate([
+    { $match: active },
+    { $group: { _id: { botId: "$botId", listingId: "$listingId", channel: "$customer.channel", chatId: "$customer.chatId", scheduledFor: "$scheduledFor" }, count: { $sum: 1 } } },
+    { $match: { count: { $gt: 1 } } },
+    { $limit: 1 },
+  ]).hasNext();
+  if (legacyDuplicate) {
+    throw new Error("Cannot enable appointment replay protection: duplicate legacy viewing requests exist in active states. Run the duplicate scan in the #31 worklog before restarting.");
+  }
   await store.appointments.createIndex(
     { botId: 1, listingId: 1, "customer.channel": 1, "customer.chatId": 1, scheduledFor: 1 },
     { unique: true, partialFilterExpression: { "customer.channel": "sip" } },
+  );
+  await store.appointments.createIndex(
+    { botId: 1, "customer.channel": 1, "customer.chatId": 1, listingId: 1, scheduledFor: 1 },
+    { unique: true, name: "active_appointment_unique", partialFilterExpression: active },
+  );
+  await store.appointments.createIndex(
+    { botId: 1, "customer.channel": 1, "customer.chatId": 1, requestIds: 1 },
+    { unique: true, name: "appointment_inbound_request_unique", partialFilterExpression: { requestIds: { $type: "string" } } },
   );
 }
 

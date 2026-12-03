@@ -3,8 +3,9 @@ import type { Tool } from "../llm/openrouter.ts";
 import { instantToWallClock, todayIn, formatInstant } from "../time.ts";
 import { parseViewingTime } from "./appointments.ts";
 import { availableListing, getListing, searchListings, toListing } from "./dataset.ts";
+import { checkListingQuotes } from "./quotes.ts";
 import type { AgentChatMessage, AgentLlm } from "./llm.ts";
-import type { AgentBotDoc, AgentsStore, AppointmentDoc, DatasetDoc, Listing } from "./types.ts";
+import { ACTIVE_APPOINTMENT_STATES, DELIVERY_KINDS, type AgentBotDoc, type AgentsStore, type AppointmentDoc, type DatasetDoc, type Listing } from "./types.ts";
 
 export type EngineOptions = {
   store: AgentsStore;
@@ -17,11 +18,13 @@ export type EngineOptions = {
   };
 };
 
-export type ChatInput = { botId: ObjectId; channel: string; chatId: string; text: string; customerName?: string | null };
+export type ChatInput = { botId: ObjectId; channel: string; chatId: string; text: string; customerName?: string | null; requestId?: string };
 export type ChatReply = { text: string; listings: Listing[] };
 
 const MAX_HISTORY = 20;
 const MAX_ROUNDS = 6;
+
+const asksPaymentTerms = (text: string) => /\b(?:payment\s+terms?|how\s+(?:do|can)\s+i\s+pay|payment\s+options?)\b/i.test(text);
 
 export class EngineError extends Error {}
 
@@ -78,7 +81,7 @@ export function createEngine(options: EngineOptions) {
         : "## Dataset\nNo Dataset is connected, so you cannot show listings.",
       [
         "## Rules",
-        "- Never invent listings, prices, payment options or photos. Use search_listings and quote prices and payment options exactly as the tool returns them. Earlier results in the conversation may have been withdrawn. Search again before offering a previously shown listing.",
+        "- Never invent listings, prices, payment options or photos. Use search_listings and quote prices and payment options exactly as the tool returns them. If a listing has no payment terms, say they are not specified. Earlier results in the conversation may have been withdrawn. Only use active earlier results included in the conversation context. A numeric price with no currency in the mapped price column is in AED.",
         "- Listing photos and a price card are attached automatically for the listings your search returns, so do not paste image links; you may refer to them briefly.",
         "- If the location or unit type is missing, ask for it before searching.",
         "- If nothing matches, say so and suggest the alternatives the tool returns or the available locations and unit types. Do not make a listing up.",
@@ -89,20 +92,21 @@ export function createEngine(options: EngineOptions) {
     ].join("\n\n");
   };
 
-  async function history(bot: AgentBotDoc & { _id: ObjectId }, channel: string, chatId: string, dataset: DatasetDoc | null): Promise<AgentChatMessage[]> {
+  async function history(bot: AgentBotDoc & { _id: ObjectId }, channel: string, chatId: string, dataset: DatasetDoc | null) {
     const recent = (await store.messages.find({ botId: bot._id, channel, chatId }).sort({ createdAt: -1, _id: -1 }).limit(MAX_HISTORY).toArray()).reverse();
     const ids = recent.flatMap((m) => m.listingIds);
     const rows = ids.length && dataset ? await store.rows.find({ _id: { $in: ids }, datasetId: dataset._id, ...availableListing }).toArray() : [];
-    return recent.map((m): AgentChatMessage => {
+    const listings = new Map(rows.map((row) => [String(row._id), toListing(row, dataset?.mapping ?? null)]));
+    const messages = recent.map((m): AgentChatMessage => {
       if (m.role === "customer") return { role: "user", content: m.text };
       const shown = m.listingIds.flatMap((id) => {
-        const row = rows.find((r) => r._id.equals(id));
-        if (!row) return [];
-        const l = toListing(row, dataset?.mapping ?? null);
+        const l = listings.get(String(id));
+        if (!l) return [];
         return [`id ${l.id}: ${l.location}, ${l.unitType}, ${l.priceText}, ${l.payment}`];
       });
       return { role: "assistant", content: shown.length ? `${m.text}\n[Listings shown with this reply: ${shown.join(" | ")}]` : m.text };
     });
+    return { messages, listings };
   }
 
   const forLlm = (l: Listing) => ({ id: l.id, location: l.location, unit_type: l.unitType, price: l.priceText, payment: l.payment, details: Object.fromEntries(Object.entries(l.data).filter(([k]) => !/image|photo|picture/i.test(k))) });
@@ -135,6 +139,11 @@ export function createEngine(options: EngineOptions) {
   }
 
   async function book(bot: AgentBotDoc & { _id: ObjectId }, input: ChatInput, args: Record<string, unknown>) {
+    const customerKey = { botId: bot._id, "customer.channel": input.channel, "customer.chatId": input.chatId };
+    const replayKey = input.requestId ? { ...customerKey, requestIds: input.requestId } : null;
+    const alreadyRequested = (appointment: AppointmentDoc) => ({ ok: true, status: appointment.state, note: "This request already exists." });
+    const replay = replayKey && await store.appointments.findOne(replayKey);
+    if (replay) return alreadyRequested(replay);
     if (bot.propertyAgent.telegramId === null) return { ok: false, error: "Viewings cannot be booked yet: no Property Agent is linked to this bot. Tell the customer booking is unavailable right now." };
     if (!bot.datasetId) return { ok: false, error: "No Dataset is connected." };
     const listing = await getListing(store, bot.datasetId, String(args.listing_id ?? ""));
@@ -143,15 +152,31 @@ export function createEngine(options: EngineOptions) {
     if (!(at instanceof Date)) return { ok: false, error: at.error };
     const listingId = new ObjectId(listing.id);
     const customer = { channel: input.channel, chatId: input.chatId, name: input.customerName ?? null };
-    const existing = await store.appointments.findOne({ botId: bot._id, listingId, "customer.channel": input.channel, "customer.chatId": input.chatId, scheduledFor: at, state: { $in: ["requested", "confirmed"] } });
-    if (existing) return { ok: true, status: existing.state, note: "This request already exists." };
+    const activeKey = { ...customerKey, listingId, scheduledFor: at, state: { $in: ACTIVE_APPOINTMENT_STATES } };
+    const appointmentId = new ObjectId();
     const appointment: AppointmentDoc = {
-      botId: bot._id, listingId, listingSummary: `${listing.unitType} in ${listing.location}`, customer, scheduledFor: at,
+      _id: appointmentId, botId: bot._id, listingId, listingSummary: `${listing.unitType} in ${listing.location}`, customer, scheduledFor: at,
       state: "requested", agentNotifiedAt: null, locationPromptMessageId: null, createdAt: now(), decidedAt: null, locationSharedAt: null,
+      delivery: Object.fromEntries(DELIVERY_KINDS.map((kind) => [kind, {
+        status: "pending", attempts: 0, lastAttemptAt: null, deliveredAt: null, error: null,
+      }])),
     };
-    const { insertedId } = await store.appointments.insertOne(appointment);
-    try { await hooks?.appointmentRequested?.({ ...appointment, _id: insertedId }, bot); } catch { /* notified on the bot's next start */ }
-    return { ok: true, status: "requested", note: `Request sent for ${formatInstant(at, defaultTimezone)}. It is waiting for the Property Agent to confirm; tell the customer so.` };
+    const attachRequest = input.requestId ? { $addToSet: { requestIds: input.requestId } } : {};
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const saved = await store.appointments.findOneAndUpdate(activeKey, { $setOnInsert: appointment, ...attachRequest }, { upsert: true, returnDocument: "after" });
+        if (!saved) throw new Error("Appointment upsert returned no record.");
+        if (!saved._id.equals(appointmentId)) return alreadyRequested(saved);
+        try { await hooks?.appointmentRequested?.(saved, bot); } catch { /* delivery is tracked by the channel */ }
+        return { ok: true, status: "requested", note: `Request sent for ${formatInstant(at, defaultTimezone)}. It is waiting for the Property Agent to confirm; tell the customer so.` };
+      } catch (error) {
+        if (!(error && typeof error === "object" && "code" in error && error.code === 11000)) throw error;
+        const won = replayKey && await store.appointments.findOne(replayKey);
+        if (won) return alreadyRequested(won);
+        if (attempt >= 2) throw error;
+        // Retry the active upsert to attach this message ID to the concurrent winner, if still active.
+      }
+    }
   }
 
   return {
@@ -164,9 +189,10 @@ export function createEngine(options: EngineOptions) {
         ? await Promise.all([store.rows.distinct("location", { datasetId: bot.datasetId!, ...availableListing }), store.rows.distinct("unitType", { datasetId: bot.datasetId!, ...availableListing })])
         : [[], []];
 
+      const context = await history(bot, input.channel, input.chatId, dataset);
       const messages: AgentChatMessage[] = [
         { role: "system", content: systemPrompt(bot, dataset, locations, unitTypes) },
-        ...(await history(bot, input.channel, input.chatId, dataset)),
+        ...context.messages,
         { role: "user", content: input.text },
       ];
       const tools = [...(searchable ? [searchTool] : []), ...(bot.datasetId ? [bookTool] : [])];
@@ -188,17 +214,19 @@ export function createEngine(options: EngineOptions) {
           if (call.name === "search_listings" && searchable) {
             const found = await runSearch(bot, args);
             shown = found.listings;
+            for (const listing of shown) context.listings.set(listing.id, listing);
             result = found.result;
           } else if (call.name === "book_appointment" && bot.datasetId) result = await book(bot, input, args);
           else result = { error: `Unknown tool ${call.name}.` };
           messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(result) });
         }
       }
-      // Prices must come from the Dataset: a currency amount in the reply that no tool result or earlier listing contains is withheld.
-      const known = messages.filter((m) => m.role === "tool" || m.role === "assistant" || m.role === "user").map((m) => (typeof m.content === "string" ? m.content : "")).join(" ").replace(/,/g, "");
-      const amounts = [...(text ?? "").matchAll(/(?:AED|USD|Dhs?|\$)\s*(\d[\d,]*(?:\.\d+)?)|(\d[\d,]*(?:\.\d+)?)\s*(?:AED|USD|Dhs?)\b/gi)].map((m) => (m[1] ?? m[2] ?? "").replace(/,/g, ""));
-      const invented = amounts.some((amount) => !new RegExp(`(?<![\\d.])${amount.replace(".", "\\.")}(?![\\d])`).test(known));
-      if (invented) text = "Sorry, I can only quote prices from our listings. Tell me the area and unit type and I'll look them up.";
+      const { valid, selected } = checkListingQuotes(text ?? "", input.text, [...context.listings.values()], locations, unitTypes);
+      if (!valid || (selected && asksPaymentTerms(input.text) && !selected.payment)) {
+        text = selected && !selected.payment
+          ? `The payment terms are not specified for this ${selected.unitType} in ${selected.location}. Please confirm them with the Property Agent.`
+          : "Sorry, I can only quote the price and payment terms shown for a specific listing. Tell me which listing you mean and I'll check it.";
+      }
       const finalText = (text ?? "").trim() || "Sorry, I couldn't work that out. Could you say it another way?";
       await store.messages.insertMany([
         { botId: bot._id, channel: input.channel, chatId: input.chatId, role: "customer", text: input.text, listingIds: [], createdAt: askedAt },
