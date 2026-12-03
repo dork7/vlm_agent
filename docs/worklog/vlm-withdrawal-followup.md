@@ -10,4 +10,10 @@ The follow-up is based on the independently tested PR #49 head `1ef1a35f4f50f1f8
 
 The browser run used a loopback server and isolated synthetic MongoDB. It edited an imported property through the dashboard, changed only the temporary source CSV, re-imported, checked customer search and HTTP 422 for a new viewing, then confirmed that the previous appointment showed the original snapshot and the unavailable badge. It reintroduced the source and found the same listing ID with its workspace edit. The focused HTTP regression also verifies a separate workspace-created listing and manual archive persistence. The voice runtime, live calls and provider delivery stayed off.
 
-[Properties at 320 px](../screenshots/property-workspace-followup/properties-320.png) · [Properties at 390 px](../screenshots/property-workspace-followup/properties-390.png) · [Withdrawn property detail](../screenshots/property-workspace-followup/property-withdrawn.png)
+[Properties at 320 × 1000](../screenshots/property-workspace-followup/properties-320.png) · [Properties at 390 × 1000](../screenshots/property-workspace-followup/properties-390.png) · [Withdrawn property detail](../screenshots/property-workspace-followup/property-withdrawn.png)
+
+## Mobile screenshot verification
+
+Captured `/properties` at 320 × 1000 and 390 × 1000 CSS pixels in headless Chrome using Playwright mobile emulation at 1× device scale. The loopback Fastify server loaded the synthetic Sample listings Dataset from `dataset/sample-listings.csv` into a temporary MongoDB replica set and used a fixture administrator.
+
+Each PNG is a single viewport capture taken after scrolling past the site navigation. Both show the full filter panel, the results count, and the first complete Listing card. At both widths, the layout viewport, visual viewport, and document scroll width matched the configured width. All four filter controls fit inside the panel and were at least 44 CSS pixels tall.
