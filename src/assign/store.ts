@@ -16,7 +16,7 @@ export type ViewDoc = { ownerId: ObjectId; assignmentId: ObjectId; viewedAt: Dat
 export type EventKind = "task.create" | "task.delete" | "task.edit" | "task.note" | "task.status" |
   "assignment.claim" | "assignment.create" | "assignment.opened" | "assignment.revoke" |
   "list.add" | "list.complete" | "list.create" | "list.delete" | "list.edit" | "list.remove" | "person.delete";
-export type EventDoc = { ownerId: ObjectId; seq: number; kind: EventKind; createdAt: Date; listId?: ObjectId; taskId?: ObjectId; personId?: ObjectId; assignmentId?: ObjectId; fromValue?: string; toValue?: string; summary?: string };
+export type EventDoc = { ownerId: ObjectId; seq: number; cursor?: string; kind: EventKind; createdAt: Date; listId?: ObjectId; taskId?: ObjectId; personId?: ObjectId; assignmentId?: ObjectId; fromValue?: string; toValue?: string; summary?: string };
 export type AssignStore = { owners: Collection<OwnerDoc>; loginTokens: Collection<LoginTokenDoc>; refreshTokens: Collection<RefreshTokenDoc>; tasks: Collection<TaskDoc>; lists: Collection<ListDoc>; people: Collection<PersonDoc>; assignments: Collection<AssignmentDoc>; views: Collection<ViewDoc>; events: Collection<EventDoc>; counters: Collection<{ name: string; seq: number }> };
 export async function openAssignStore(db: Db): Promise<AssignStore> {
   const store: AssignStore = { owners: db.collection("ta_owners"), loginTokens: db.collection("ta_login_tokens"), refreshTokens: db.collection("ta_refresh_tokens"), tasks: db.collection("ta_tasks"), lists: db.collection("ta_lists"), people: db.collection("ta_people"), assignments: db.collection("ta_assignments"), views: db.collection("ta_views"), events: db.collection("ta_events"), counters: db.collection("ta_counters") };
@@ -32,6 +32,11 @@ export async function ensureIndexes(store: AssignStore) {
     store.refreshTokens.createIndex({ ownerId: 1, family: 1, expiresAt: -1 }),
     store.tasks.createIndex({ ownerId: 1, listId: 1, deletedAt: 1 }),
     store.events.createIndex({ ownerId: 1, listId: 1, seq: 1 }),
+    store.tasks.createIndex({ ownerId: 1, kind: 1, createdAt: -1, _id: -1 }),
+    store.tasks.createIndex({ ownerId: 1, templateId: 1, deletedAt: 1 }),
+    store.lists.createIndex({ ownerId: 1, createdAt: 1, _id: 1 }),
+    store.assignments.createIndex({ ownerId: 1, active: 1, personId: 1, _id: 1 }),
+    store.events.createIndex({ ownerId: 1, cursor: 1 }, { unique: true, partialFilterExpression: { cursor: { $exists: true } } }),
     store.events.createIndex({ createdAt: 1 }),
     store.views.createIndex({ viewedAt: 1 }),
     store.views.createIndex({ assignmentId: 1, day: 1, category: 1 }, { unique: true, partialFilterExpression: { day: { $exists: true } } }),

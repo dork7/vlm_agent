@@ -39,20 +39,26 @@ async function syncCompletion(ctx: AssignContext, ownerId: ObjectId, listId: Obj
 }
 export async function removedTask(ctx: AssignContext, task: TaskDoc & { _id: ObjectId }) {
   if (!task.listId) return;
-  const list = await ctx.store.lists.findOne({ _id: task.listId, ownerId: task.ownerId, ...live });
-  if (!list) return;
-  const taskCount = await ctx.store.tasks.countDocuments({ listId: list._id, ownerId: task.ownerId, ...live });
-  const removed = { taskId: task._id, title: task.title, removedAt: ctx.now() };
-  await ctx.store.lists.updateOne({ _id: list._id, ownerId: task.ownerId, ...live }, [
-    { $set: { taskCount, ...(list.firstAssignedAt ? {
-      removedTasks: { $concatArrays: [
-        { $filter: { input: { $ifNull: ["$removedTasks", []] }, as: "entry", cond: { $ne: ["$$entry.taskId", task._id] } } },
-        { $literal: [removed] },
+  const scope = { ownerId: task.ownerId, listId: task.listId };
+  const taskCount = await ctx.store.tasks.countDocuments({ ...scope, ...live });
+  const removedAt = task.deletedAt ?? ctx.now();
+  const removed = { taskId: task._id, title: task.title, removedAt };
+  const entries = { $ifNull: ["$removedTasks", []] };
+  const list = await ctx.store.lists.findOneAndUpdate({ _id: task.listId, ownerId: task.ownerId, ...live }, [
+    { $set: { taskCount, removedTasks: { $cond: [
+      { $and: [
+        { $ne: [{ $ifNull: ["$firstAssignedAt", null] }, null] },
+        { $lte: ["$firstAssignedAt", removedAt] },
+        { $not: [{ $in: [task._id, { $ifNull: ["$removedTasks.taskId", []] }] }] },
       ] },
-    } : {}) } },
+      { $concatArrays: [entries, { $literal: [removed] }] },
+      { $ifNull: ["$removedTasks", "$$REMOVE"] },
+    ] } } },
   ]);
-  if (list.firstAssignedAt) {
-    const active = await ctx.store.assignments.findOne({ ownerId: task.ownerId, listId: list._id, active: true });
+  if (!list) return;
+  const wasShared = list.firstAssignedAt && list.firstAssignedAt <= removedAt;
+  if (wasShared && !list.removedTasks?.some(({ taskId }) => taskId.equals(task._id))) {
+    const active = await ctx.store.assignments.findOne({ ...scope, active: true });
     await recordEvent(ctx, task.ownerId, "list.remove", { listId: list._id, taskId: task._id, fromValue: task.title, summary: active ? `Task removed: ${task.title}` : undefined });
   }
   await syncCompletion(ctx, task.ownerId, list._id);
@@ -131,7 +137,13 @@ export function addTasks(ctx: AssignContext, ownerId: ObjectId, list: ListDoc & 
     const members = await ctx.store.tasks.find({ ownerId, listId: list._id, ...live }, { projection: { templateId: 1 } }).toArray();
     const present = new Set(members.map((task) => String(task.templateId)));
     const templates = found.filter((task) => !present.has(String(task._id)));
-    if (!templates.length) return null;
+    if (!templates.length) {
+      if (members.length !== current.taskCount) {
+        await ctx.store.lists.updateOne({ _id: list._id, ownerId, ...live }, { $set: { taskCount: members.length } });
+        await syncCompletion(ctx, ownerId, list._id);
+      }
+      return null;
+    }
     if (members.length + templates.length > 50) return "A List holds at most 50 Tasks.";
 
     const now = ctx.now();
@@ -142,7 +154,16 @@ export function addTasks(ctx: AssignContext, ownerId: ObjectId, list: ListDoc & 
         { $set: { taskCount: members.length + copies.length }, $unset: { completedAt: "" } });
     } catch (error) {
       // Ordered inserts can fail after writing a prefix. Compensate only the IDs allocated for this request.
-      await ctx.store.tasks.deleteMany({ ownerId, listId: list._id, _id: { $in: copies.map((copy) => copy._id) } });
+      try {
+        await ctx.store.tasks.deleteMany({ ownerId, listId: list._id, _id: { $in: copies.map((copy) => copy._id) } });
+        const taskCount = await ctx.store.tasks.countDocuments({ ownerId, listId: list._id, ...live });
+        await ctx.store.lists.updateOne({ _id: list._id, ownerId, ...live }, { $set: { taskCount } });
+        if (current.completedAt && taskCount === members.length) {
+          await ctx.store.lists.updateOne({ _id: list._id, ownerId, ...live }, { $set: { completedAt: current.completedAt } });
+        } else await syncCompletion(ctx, ownerId, list._id);
+      } catch (compensationError) {
+        ctx.log?.error({ err: compensationError, listId: list._id }, "Could not reconcile failed Task addition");
+      }
       throw error;
     }
     if (current.status === "active") {

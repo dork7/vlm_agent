@@ -18,12 +18,25 @@
       } catch {}
     });
   }
+  const bar = document.getElementById("select-tasks");
+  const selectionKey = bar ? "ta_selection:" + bar.dataset.selectionOwner : null;
+  const selection = new Set();
+  const boxes = [...document.querySelectorAll('input[type="checkbox"][name=taskIds]')];
+  const visibleIds = new Set(boxes.map((box) => box.value));
+  function persistSelection() {
+    try {
+      if (selectionKey) sessionStorage.setItem(selectionKey, JSON.stringify([...selection]));
+    } catch {}
+  }
+  try {
+    const saved = JSON.parse(selectionKey ? sessionStorage.getItem(selectionKey) || "[]" : "[]");
+    for (const id of saved) if (/^[0-9a-f]{24}$/.test(id)) selection.add(id);
+  } catch {}
+  for (const box of boxes) box.checked = selection.has(box.value) || box.checked;
+
   let drag = null;
   const ticked = (id) => {
-    const all = [
-      ...document.querySelectorAll("input[name=taskIds]:checked"),
-    ].map((i) => i.value);
-    return all.includes(id) ? all : [id];
+    return selection.has(id) ? [...selection] : [id];
   };
   document.addEventListener("dragstart", (e) => {
     const t =
@@ -101,22 +114,37 @@
     }
     location.reload();
   });
-  const bar = document.getElementById("select-tasks");
   if (bar) {
-    const boxes = () => [...document.querySelectorAll("input[name=taskIds]")];
-    const selected = () => boxes().filter((box) => box.checked);
     const add = bar.querySelector("[data-add-existing]");
     const create = bar.querySelector("[data-create-share]");
     const clear = bar.querySelector("[data-clear-selection]");
     const sync = () => {
-      const count = selected().length;
+      for (const box of boxes) {
+        if (box.checked) selection.add(box.value);
+        else selection.delete(box.value);
+      }
+      persistSelection();
+      const count = selection.size;
       bar.querySelector("[data-sel-count]").textContent = count;
       create.setAttribute("aria-disabled", String(!count));
       clear.setAttribute("aria-disabled", String(!count));
       add?.setAttribute("aria-disabled", String(!count || !bar.elements.listId.value));
     };
     bar.addEventListener("submit", (event) => {
-      if (!selected().length || !bar.elements.listId?.value) event.preventDefault();
+      if (!selection.size || !bar.elements.listId?.value) {
+        event.preventDefault();
+        return;
+      }
+      for (const id of selection) {
+        if (visibleIds.has(id)) continue;
+        const input = document.createElement("input");
+        input.type = "hidden";
+        input.name = "taskIds";
+        input.value = id;
+        bar.append(input);
+      }
+      selection.clear();
+      persistSelection();
     });
     document.addEventListener("change", (e) => {
       if (e.target.matches("input[name=taskIds], #add-target")) sync();
@@ -125,7 +153,8 @@
       .querySelector("[data-clear-selection]")
       .addEventListener("click", () => {
         if (clear.getAttribute("aria-disabled") === "true") return;
-        for (const c of boxes()) c.checked = false;
+        for (const box of boxes) box.checked = false;
+        selection.clear();
         sync();
       });
     bar
@@ -136,7 +165,7 @@
           token = document.querySelector("input[name=csrf]"),
           body = new URLSearchParams();
         if (b.getAttribute("aria-disabled") === "true") return;
-        for (const c of selected()) body.append("taskIds", c.value);
+        for (const id of selection) body.append("taskIds", id);
         body.set("name", bar.elements.name.value);
         body.set("link", "1");
         b.disabled = true;
@@ -163,6 +192,8 @@
           try {
             sessionStorage.setItem("ta_alert", note);
           } catch {}
+          selection.clear();
+          persistSelection();
           location.href = "/assign/tasks?list=" + listId + "#list-" + listId;
         } catch (error) {
           b.disabled = false;

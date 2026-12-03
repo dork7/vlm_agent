@@ -8,6 +8,8 @@ import { openAssignStore } from "../../src/assign/store.ts";
 import type { Mail } from "../../src/assign/mailer.ts";
 import { Writable } from "node:stream";
 import { purgeOld } from "../../src/assign/housekeeping.ts";
+import { addTasks } from "../../src/assign/mutations.ts";
+import { PAGE_SIZE } from "../../src/assign/pagination.ts";
 import { createRateLimiter } from "../../src/assign/rate-limit.ts";
 
 describe("Task assignment workflow", () => {
@@ -183,24 +185,29 @@ describe("Task assignment workflow", () => {
     expect((await store.assignments.findOne({ _id: assignment._id }))!.viewCount).toBe(0);
     expect(await store.views.countDocuments({ assignmentId: assignment._id, counted: false })).toBe(2);
   });
-  it("replays later events and resets an unknown event ID", async () => {
+  it("replays scoped opaque IDs, accepts legacy cursors and resets out-of-scope cursors", async () => {
     const owner = browser(); await owner.login("owner@example.com");
+    const other = browser(); await other.login("other@example.com");
     await owner.post("/assign/tasks", { title: "First" });
     const store = await openAssignStore(db);
-    const first = (await store.events.findOne({ kind: "task.create" }))!.seq;
+    const first = (await store.events.findOne({ kind: "task.create" }))!;
+    await other.post("/assign/tasks", { title: "Other account task" });
     await owner.post("/assign/tasks", { title: "Second" });
-    const second = (await store.events.find({ kind: "task.create" }).sort({ seq: -1 }).limit(1).next())!.seq;
+    const second = (await store.events.findOne({ ownerId: first.ownerId, kind: "task.create", seq: { $gt: first.seq } }))!;
+    const foreign = (await store.events.findOne({ ownerId: { $ne: first.ownerId }, kind: "task.create" }))!;
     const read = async (lastId: string) => {
       const stream = await openStream("/assign/events", { cookie: owner.cookie(), "last-event-id": lastId });
       try { return await stream.readUntil("data:", 3); } finally { stream.close(); }
     };
-    const replay = await read(String(first));
-    expect(replay).toContain(`id: ${second}`);
-    expect(replay).not.toContain(`id: ${first}`);
+    const replay = await read(first.cursor!);
+    expect(replay).toContain(`id: ${second.cursor}`);
+    expect(replay).not.toMatch(/"seq"|id: \d/);
+    expect(replay).not.toContain(foreign.cursor);
+    expect(await read(String(first.seq))).toContain(`id: ${second.cursor}`);
+    expect(await read(foreign.cursor!)).toContain("event: reset");
     expect(await read("999999")).toContain("event: reset");
-    const account = (await store.owners.findOne({ email: "owner@example.com" }))!;
-    await store.events.insertMany(Array.from({ length: 501 }, (_, i) => ({ ownerId: account._id, seq: second + i + 1, kind: "task.edit", createdAt: new Date() })));
-    expect(await read(String(first))).toContain("event: reset");
+    await store.events.insertMany(Array.from({ length: 501 }, (_, i) => ({ ownerId: first.ownerId, seq: second.seq + i + 1, kind: "task.edit", createdAt: new Date() })));
+    expect(await read(first.cursor!)).toContain("event: reset");
   });
   it("sends a live revoke to an open assignee stream", async () => {
     const owner = browser(); await owner.login("owner@example.com");
@@ -748,7 +755,7 @@ describe("Task assignment workflow", () => {
       expect(mine.text()).toContain("New Task added: Extra A");
       expect(ownerStream.text()).toContain("New Task added: Extra A");
       const stored = (await store.events.findOne({ kind: "list.add", listId: list._id }))!;
-      expect(mine.text()).toContain(`id: ${stored.seq}\n`);
+      expect(mine.text()).toContain(`id: ${stored.cursor}\n`);
       await new Promise(r => setTimeout(r, 200));
       for (const stream of [sibling, theirs, otherOwner]) expect(stream.text()).not.toContain("New Task added");
       expect(await store.events.countDocuments({ kind: "list.add" })).toBe(1);
@@ -1302,6 +1309,102 @@ describe("Task assignment workflow", () => {
     expect(page).not.toContain("tap Add to List");
   });
   describe("review fixes", () => {
+    it("pages Templates, List cards, Board sections and People without crossing Owner scope", async () => {
+      const owner = browser(); await owner.login("paged@example.com");
+      const outsider = browser(); await outsider.login("outsider@example.com");
+      await outsider.post("/assign/tasks", { title: "Other Tenant Only", tags: "crew" });
+      const store = await openAssignStore(db);
+      const account = (await store.owners.findOne({ email: "paged@example.com" }))!;
+      const ownerId = account._id;
+      const padding = (number: number) => String(number).padStart(3, "0");
+      const at = new Date("2026-01-01T00:00:00Z");
+      const total = PAGE_SIZE + 3;
+      const names = Array.from({ length: total }, (_, i) => padding(i + 1));
+      const people = names.map(name => ({ _id: new ObjectId(), ownerId, name: `Worker ${name}`, nameLower: `worker ${name}` }));
+      const drafts = names.map(name => ({ _id: new ObjectId(), ownerId, name: `Draft ${name}`, status: "draft" as const, createdAt: at, taskCount: 0 }));
+      const assigned = names.map(name => ({ _id: new ObjectId(), ownerId, name: `Assigned ${name}`, status: "active" as const, createdAt: at, taskCount: 1 }));
+      await store.tasks.insertMany(names.map(name => ({ ownerId, title: `Template ${name}`, kind: "template", status: "open",
+        tags: ["crew"], instruction: "", note: "", createdAt: at, updatedAt: at })));
+      await store.lists.insertMany([...drafts, ...assigned]);
+      await store.people.insertMany(people);
+      await store.assignments.insertMany(assigned.map((list, index) => ({ ownerId, listId: list._id, personId: people[index]!._id,
+        active: true, code: `J${String(index).padStart(9, "0")}`, viewCount: 0 })));
+      await store.tasks.insertMany(assigned.map((list, index) => ({ ownerId, listId: list._id, title: `Copy ${names[index]}`,
+        kind: "copy", status: "done", tags: ["crew"], instruction: "", note: "", createdAt: at, updatedAt: at })));
+
+      const first = (await owner.get("/assign/tasks?tag=CREW")).body;
+      expect(first).toContain(`Template ${padding(total)}`);
+      expect(first).not.toContain("Template 001");
+      expect(first).not.toContain("Other Tenant Only");
+      expect(first).toContain('aria-label="Templates pagination"');
+      const second = (await owner.get("/assign/tasks?tag=crew&templatePage=2&listPage=2")).body;
+      expect(second).toContain("Template 001");
+      expect(second).not.toContain(`Template ${padding(total)}`);
+      expect(second).toContain(`Draft ${padding(total)}`);
+      expect(second).toContain("tag=crew&amp;");
+      const focused = (await owner.get(`/assign/tasks?list=${assigned.at(-1)!._id}`)).body;
+      expect(focused).toMatch(new RegExp(`id="list-${assigned.at(-1)!._id}" open`));
+
+      const board = (await owner.get("/assign?tag=crew&status=done&assignedPage=2")).body;
+      expect(board).toContain(`Assigned ${padding(total)}`);
+      expect(board).toContain(`Copy ${padding(total)}`);
+      expect(board).not.toContain("Assigned 001");
+      expect(board).toContain("tag=crew&amp;status=done");
+      const loose = (await owner.get("/assign?tag=crew&unassignedPage=2")).body;
+      expect(loose).toContain("Template 001");
+      expect(loose).not.toContain(`Template ${padding(total)}`);
+      const peoplePage = (await owner.get("/assign/people?page=2")).body;
+      expect(peoplePage).toContain(`Worker ${padding(total)}`);
+      expect(peoplePage).not.toContain("Worker 001");
+      expect((await owner.get(`/assign?person=${people.at(-1)!._id}`)).body).toContain(`Assigned ${padding(total)}`);
+    });
+
+    it("retries an interrupted removal from the persisted Task tombstone", async () => {
+      const { owner, store, tid } = await seedTasks("recover-removal@example.com", ["Interrupted"]);
+      const created = await owner.post("/assign/lists", { name: "Repair", taskIds: await tid("Interrupted"), link: "1" });
+      const { listId } = created.json() as { listId: string };
+      const list = (await store.lists.findOne({ _id: new ObjectId(listId) }))!;
+      const task = (await store.tasks.findOne({ listId: list._id }))!;
+      await store.tasks.updateOne({ _id: task._id }, { $set: { deleteReason: "removed", deletedAt: clock } });
+      expect((await store.lists.findOne({ _id: list._id }))?.taskCount).toBe(1);
+
+      const path = `/assign/lists/${listId}/remove`;
+      expect((await owner.post(path, { taskId: String(task._id) })).statusCode).toBe(303);
+      expect((await owner.post(`/assign/tasks/${task._id}/delete`)).statusCode).toBe(303);
+      const repaired = await store.lists.findOne({ _id: list._id });
+      expect(repaired?.taskCount).toBe(0);
+      expect(repaired?.removedTasks).toEqual([{ taskId: task._id, title: task.title, removedAt: clock }]);
+      expect(await store.events.countDocuments({ listId: list._id, taskId: task._id, kind: "list.remove" })).toBe(1);
+    });
+
+    it("compensates a Task addition when the List update succeeds but acknowledgement fails", async () => {
+      const { owner, store, tid } = await seedTasks("recover-insert@example.com", ["Original", "Candidate"]);
+      const created = await owner.post("/assign/lists", { name: "Recover Add", taskIds: await tid("Original"), link: "1" });
+      const { listId } = created.json() as { listId: string };
+      const list = (await store.lists.findOne({ _id: new ObjectId(listId) }))!;
+      const copy = (await store.tasks.findOne({ listId: list._id }))!;
+      await owner.post(`/assign/tasks/${copy._id}/status`, { status: "done" });
+      const completedAt = (await store.lists.findOne({ _id: list._id }))?.completedAt;
+      const config = loadAssignConfig({ PUBLIC_URL: "http://assign.test", RESEND_API_KEY: "re_fixture", MAIL_FROM: "test@assign.test", ASSIGN_JWT_SECRET: "x".repeat(32) })!;
+      const ctx = { store, config, now: () => clock, mailer: { send: async () => {} }, limiter: createRateLimiter(() => clock) };
+      const update = store.lists.updateOne.bind(store.lists);
+      const fail = vi.spyOn(store.lists, "updateOne").mockImplementationOnce(async (...args) => {
+        await update(...args);
+        throw new Error("fixture lost acknowledgement");
+      });
+      try {
+        await expect(addTasks(ctx, list.ownerId, list, [new ObjectId(await tid("Candidate"))])).rejects.toThrow("fixture lost acknowledgement");
+      } finally {
+        fail.mockRestore();
+      }
+      expect(await store.tasks.find({ listId: list._id }).project({ title: 1 }).toArray()).toEqual([{ _id: copy._id, title: "Original" }]);
+      expect(await store.lists.findOne({ _id: list._id })).toMatchObject({ taskCount: 1, completedAt });
+      await store.lists.updateOne({ _id: list._id }, { $set: { taskCount: 0 } });
+      const retry = await owner.post(`/assign/lists/${list._id}/add`, { taskId: await tid("Original") });
+      expect(retry.statusCode).toBe(303);
+      expect(await store.lists.findOne({ _id: list._id })).toMatchObject({ taskCount: 1, completedAt });
+    });
+
     it("keeps edit and List inputs with specific validation feedback", async () => {
       const { owner, tid } = await seedTasks("form-feedback@example.com", ["Original"]);
       const taskId = await tid("Original");

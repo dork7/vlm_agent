@@ -3,6 +3,7 @@ import { buildServer } from "../../src/server.ts";
 import { AssignConfigError, loadAssignConfig } from "../../src/assign/config.ts";
 import { consoleMailer, resendMailer } from "../../src/assign/mailer.ts";
 import { createRateLimiter } from "../../src/assign/rate-limit.ts";
+import { useMemoryMongo } from "../fakes/memory-mongo.ts";
 
 describe("Task assignment configuration and mail delivery", () => {
   it("leaves the module off without both settings", async () => {
@@ -55,5 +56,32 @@ describe("Task assignment configuration and mail delivery", () => {
     await consoleMailer().send(message);
     expect(log).toHaveBeenCalledWith(message.text);
     log.mockRestore();
+  });
+});
+
+describe("Assignment proxy trust at the server boundary", () => {
+  const database = useMemoryMongo();
+
+  it("separates clients behind one hop and ignores earlier forwarded addresses", async () => {
+    const config = loadAssignConfig({
+      PUBLIC_URL: "http://127.0.0.1", ASSIGN_JWT_SECRET: "x".repeat(32), ASSIGN_TRUST_PROXY: "1",
+    })!;
+    const server = buildServer({
+      logger: false, inventory: { items: [], apiKey: "test" },
+      assign: { db: database().db, config, mailer: { send: async () => {} }, now: () => new Date(0) },
+    });
+    const request = (client: string, untrusted: string) => server.inject({
+      url: "/l/AbCd123456", remoteAddress: "192.0.2.10",
+      headers: { "x-forwarded-for": `${untrusted}, ${client}` },
+    });
+    try {
+      for (let index = 1; index <= 60; index++) {
+        expect((await request("198.51.100.10", `203.0.113.${index}`)).statusCode).toBe(200);
+      }
+      expect((await request("198.51.100.10", "203.0.113.61")).statusCode).toBe(429);
+      expect((await request("198.51.100.11", "203.0.113.61")).statusCode).toBe(200);
+    } finally {
+      await server.close();
+    }
   });
 });
