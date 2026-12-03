@@ -154,10 +154,11 @@ function isStandaloneTransactionRejection(error: unknown): boolean {
   const original: unknown = error.originalError;
   const serverError = error.code === undefined && original instanceof MongoServerError ? original : error;
   return serverError.code === 20 &&
+    serverError.codeName === "IllegalOperation" &&
     serverError.message === "Transaction numbers are only allowed on a replica set member or mongos";
 }
 
-/** A property mutation and a refresh of its Dataset must never commit against different mappings. */
+/** Guard a single Listing mutation against concurrent publication on transaction-capable servers. */
 export async function writeWorkspaceInventory<T>(
   store: AgentsStore,
   dataset: WithId<DatasetDoc>,
@@ -244,8 +245,9 @@ export async function importDataset(input: ImportInput): Promise<WithId<DatasetD
       return { ...doc, _id };
     });
   } catch (error) {
-    if (error instanceof MongoServerError && error.code === 20) {
-      throw new DatasetError("Dataset publication needs a MongoDB replica set or Atlas. The current Dataset is still available.", 503);
+    if (isStandaloneTransactionRejection(error)) {
+      const message = "Dataset publication needs a MongoDB replica set or Atlas.";
+      throw new DatasetError(existing ? `${message} The current Dataset is still available.` : message, 503);
     }
     throw error;
   }
