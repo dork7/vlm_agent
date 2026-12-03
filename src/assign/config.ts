@@ -32,9 +32,12 @@ export function loadAssignConfig(env: Record<string, string | undefined>): Assig
   if (!(["http:", "https:"].includes(url.protocol)) || url.pathname !== "/" || url.search || url.hash)
     throw new AssignConfigError("PUBLIC_URL must be an HTTP(S) origin");
   const local = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
-  if (noLogin && (!local || ![undefined, "127.0.0.1", "localhost", "::1"].includes(env.HOST))) throw new AssignConfigError("ASSIGN_NO_LOGIN is only for a local-only app");
-  const signupMode = env.SIGNUP_MODE?.trim() || "open";
+  const loopbackBind = ["127.0.0.1", "localhost", "::1"].includes(env.HOST?.trim() || "127.0.0.1");
+  if (noLogin && (!local || !loopbackBind)) throw new AssignConfigError("ASSIGN_NO_LOGIN is only for a local-only app");
+  const localDevelopment = local && loopbackBind && env.NODE_ENV !== "production";
+  const signupMode = env.SIGNUP_MODE?.trim() || (localDevelopment ? "open" : "allowlist");
   if (signupMode !== "open" && signupMode !== "allowlist") throw new AssignConfigError("SIGNUP_MODE must be open or allowlist");
+  if (signupMode === "open" && !localDevelopment) throw new AssignConfigError("SIGNUP_MODE=open requires local development with a loopback PUBLIC_URL and HOST");
   const apiKey = env.RESEND_API_KEY?.trim();
   const from = env.MAIL_FROM?.trim();
   if (apiKey && !from) throw new AssignConfigError("MAIL_FROM is required with RESEND_API_KEY");

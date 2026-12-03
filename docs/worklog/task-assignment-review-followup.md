@@ -20,7 +20,7 @@ This branch starts at frozen PR #43, SHA 8edd57cfe6b333975c2f0f495e5f43e0bfc3e37
 | 14 | Implemented current-password or recent verified-link checks and a change email. An HTTP test verifies rejection after the proof expires. |
 | 15 | Implemented email validation, newest outstanding token behavior and a uniform provider-failure response. |
 | 16 | Implemented a 90-day absolute cap, scoped access cookies and signed double-submit CSRF. Owner visits still do not count as Assignee views. HTTP tests verify the age cap after continued refresh and rejection of an unsigned token. |
-| 17 | Partial. Housekeeping expires events and view rows, and views coalesce by Assignment, day and visitor category. Tasks, Lists, Board sections and People paginate. New SSE IDs are opaque and scoped on replay. Owner quota accounting and signup policy await maintainer decisions. |
+| 17 | Housekeeping expires events and view rows, and views coalesce by Assignment, day and visitor category. Tasks, Lists, Board sections and People paginate. New SSE IDs are opaque and scoped on replay. The [pilot policy](task-assignment-pilot.md) requires administrator approval for new hosted Owners and defers Owner caps pending usage data. |
 | 18 | Already met at the base. Config disallows production no-login, checks Host and warns at local startup. |
 | 19 | Implemented local back-link fallback and explicit Feed read action. Only same-origin Fetch Metadata permits automatic marking on GET. A cross-origin regression exercises that path. Form parsing retains its null-prototype parser. Additional hostile-input cases remain. |
 | 20 | Implemented scoped replay bounds and link-specific revocation. A replacement-link replay regression exercises the prior-link case. |
@@ -64,7 +64,7 @@ The follow-up starts from PR #54 at `c3800234ef3985b9b06f79efcc84fbf115bd4527`. 
 
 - Chrome verified Blocked and Done with keyboard Enter and with a mouse, plus native row focus with JavaScript disabled. An additional browser flow selected Templates across pages, added them to a List on another page, and verified both copies after navigation.
 - HTTP and synthetic Mongo tests cover multiple pages, Owner scope, filtered Board navigation, deep links, trusted proxy separation, opaque SSE cursor replay and legacy compatibility. Fault tests verify authoritative counts and completion after a lost add acknowledgement and after retrying an interrupted removal.
-- The browser page size is 20. It controls UI and query size. Owner quotas and the production signup policy remain decisions for the maintainer.
+- The browser page size is 20. It controls UI and query size. The [pilot runbook](../../README.md#task-assignment-pilot) covers signup and usage tracking.
 - Follow-up regression should replay Assignment status navigation, pagination, selection, SSE reconnect and List recovery on the published pin. The earlier VLM release checks retain their original evidence. Use the same synthetic replica-set harness for a combined smoke. Hosted provider and actual proxy topology checks remain separate.
 
 ### Remaining checks by ticket
@@ -74,7 +74,7 @@ The follow-up starts from PR #54 at `c3800234ef3985b9b06f79efcc84fbf115bd4527`. 
 | 01, 04, 09 | Current mutation coordination and live delivery remain process-local. Confirm the supported Assignment topology before changing coordination. If multiple workers are supported, prove simultaneous Add, Remove and Delete and revocation across processes, including interruption during replay. |
 | 06 | The configured one-hop example passes in the real Fastify boundary. Verify the deployed ingress strips or appends forwarded addresses as expected, and verify two clients use distinct throttle buckets there. |
 | 09 | Replay exceptions and teardown during a pending database query still need fault-injection assertions for listeners and heartbeats. |
-| 17 | The maintainer must choose Task, List and Person caps, what counts toward them, and the production signup default. After agreement, verify boundary counts, concurrent writes, and disabled or configured environments. The Mongo event sequence remains internal for ordering and old browser cursors; new SSE IDs reveal no sequence. |
+| 17 | Configure and smoke-test the hosted allowlist and email provider. Start read-only Owner counts and review caps after collecting pilot data. |
 | 19 | Extend the HTTP seam with malformed Referer and repeated form-key cases. Cross-origin Feed marking is already covered. |
 | 22 | Add coverage for the rendered view toggle and remaining row-scoped markers. |
 | 23 | Existing tests and local dependency audit do not replace CI. Confirm workflow ownership, enable the production-dependency audit in CI, and reconcile ADR and glossary references with their tests. |

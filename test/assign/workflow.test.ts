@@ -20,7 +20,7 @@ describe("Task assignment workflow", () => {
   beforeEach(async () => {
     clock = new Date();
     mail.length = 0; serverAddress = undefined; db = client.db(`workflow_${crypto.randomUUID()}`); app = Fastify({ logger: false });
-    await app.register(assignRoutes, { db, config: loadAssignConfig({ PUBLIC_URL: "http://assign.test", RESEND_API_KEY: "re_fixture", MAIL_FROM: "test@assign.test", ASSIGN_JWT_SECRET: "x".repeat(32) })!, mailer: { send: async (m: Mail) => { mail.push(m.text); } }, now: () => clock });
+    await app.register(assignRoutes, { db, config: loadAssignConfig({ PUBLIC_URL: "http://127.0.0.1", ASSIGN_JWT_SECRET: "x".repeat(32) })!, mailer: { send: async (m: Mail) => { mail.push(m.text); } }, now: () => clock });
     await app.ready();
   });
   afterEach(async () => { await app.close(); });
@@ -512,7 +512,7 @@ describe("Task assignment workflow", () => {
     const first = await owner.post(`/assign/lists/${list._id}/link`);
     expect(first.statusCode).toBe(200);
     const url = (first.json() as { url: string }).url;
-    expect(url).toMatch(/^http:\/\/assign\.test\/l\/[A-Za-z0-9]{10}$/);
+    expect(url).toMatch(/^http:\/\/127\.0\.0\.1\/l\/[A-Za-z0-9]{10}$/);
     const again = await owner.post(`/assign/lists/${list._id}/link`);
     expect((again.json() as { url: string }).url).toBe(url);
     expect(await store.assignments.countDocuments({ listId: list._id })).toBe(1);
@@ -1278,7 +1278,7 @@ describe("Task assignment workflow", () => {
     const made = await owner.post("/assign/lists", { name: "", taskIds: both, link: "1" });
     expect(made.statusCode).toBe(200);
     const body = made.json() as { url: string; listId: string };
-    expect(body.url).toMatch(/^http:\/\/assign\.test\/l\/[A-Za-z0-9]{10}$/);
+    expect(body.url).toMatch(/^http:\/\/127\.0\.0\.1\/l\/[A-Za-z0-9]{10}$/);
     const first = (await store.lists.findOne({ _id: new ObjectId(body.listId) }))!;
     expect(first.name).toBe("List 1"); expect(first.taskCount).toBe(2);
     expect(await store.tasks.countDocuments({ listId: first._id, kind: "copy" })).toBe(2);
