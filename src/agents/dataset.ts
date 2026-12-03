@@ -16,8 +16,37 @@ import {
   type MissingImage,
 } from "./types.ts";
 
-/** Eligibility for customer search and new viewing requests. */
+/** Visibility stored by the workspace and source reconciliation. */
 export const availableListing = { archived: { $ne: true }, sourceRetired: { $ne: true } } as const;
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const sourceTimestamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
+const withdrawnStatus = /^\s*withdrawn\s*$/i;
+const staleStatus = /^\s*stale\s*$/i;
+export const listingFollowUp = "I couldn't verify a current match. A Property Agent can check availability for you.";
+
+export function listingFreshness(maxAgeDays: number | undefined, at: Date) {
+  // Bound the cutoff to the earliest instant representable by a JavaScript Date.
+  return maxAgeDays === undefined ? undefined : { at, cutoff: new Date(Math.max(-8.64e15, at.getTime() - maxAgeDays * DAY_MS)) };
+}
+
+type ListingFreshness = ReturnType<typeof listingFreshness>;
+
+/** Withdrawal takes precedence over age. With the pilot limit enabled, active rows become stale when outside the window. */
+export function currentListing(freshness?: ListingFreshness) {
+  if (!freshness) return { ...availableListing, "data.status": { $nin: [withdrawnStatus, staleStatus] } };
+  return {
+    ...availableListing,
+    "data.status": /^\s*active\s*$/i,
+    "data.updated_at": sourceTimestamp,
+    $expr: {
+      $let: {
+        vars: { updated: { $convert: { input: "$data.updated_at", to: "date", onError: null, onNull: null } } },
+        in: { $and: [{ $gte: ["$$updated", freshness.cutoff] }, { $lte: ["$$updated", freshness.at] }] },
+      },
+    },
+  };
+}
 
 export class DatasetError extends Error {
   constructor(message: string, readonly status = 400) {
@@ -307,7 +336,14 @@ function reconcileRows(
     const sourceReference = referenceField ? source[referenceField]!.trim() : "";
     const old = (sourceReference ? choose(byReference.get(sourceReference)) : undefined) ?? choose(byFingerprint.get(sourceKey));
     if (old) matched.add(String(old._id));
-    const data = old?.workspaceManaged ? old.data : source;
+    const data = old?.workspaceManaged ? { ...old.data } : source;
+    if (old?.workspaceManaged) {
+      // A workspace edit preserves listing details, while the new export supplies availability evidence.
+      for (const field of ["status", "updated_at"]) {
+        if (source[field] === undefined) delete data[field];
+        else data[field] = source[field];
+      }
+    }
     return {
       _id: old?._id ?? new ObjectId(), datasetId, index: index + 1, data,
       ...mappedListingData(data, mapping), sourceKey,
@@ -357,8 +393,8 @@ export type SearchFilters = {
 const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** Rows of one Dataset matching the filters. Location matches when every word of it appears in the row's location. */
-export async function searchListings(store: AgentsStore, datasetId: ObjectId, filters: SearchFilters): Promise<Listing[]> {
-  const query: Record<string, unknown> = { datasetId, ...availableListing };
+export async function searchListings(store: AgentsStore, datasetId: ObjectId, filters: SearchFilters, freshness?: ListingFreshness): Promise<Listing[]> {
+  const query: Record<string, unknown> = { datasetId, ...currentListing(freshness) };
   const and: Record<string, unknown>[] = [];
   for (const word of (filters.location ?? "").split(/[\s,]+/).filter((w) => w.length > 0)) {
     and.push({ location: { $regex: escapeRegExp(word), $options: "i" } });
@@ -391,12 +427,12 @@ export function toListing(row: DatasetRowDoc & { _id: ObjectId }, mapping: Field
   };
 }
 
-export async function getListing(store: AgentsStore, datasetId: ObjectId, id: string): Promise<Listing | null> {
+export async function getListing(store: AgentsStore, datasetId: ObjectId, id: string, freshness?: ListingFreshness): Promise<Listing | null> {
   if (!ObjectId.isValid(id) || id.length !== 24) return null;
   return readInventorySnapshot(store, async (session) => {
     const dataset = await store.datasets.findOne({ _id: datasetId }, { session });
     if (!dataset?.mapping) return null;
-    const row = await store.rows.findOne({ _id: new ObjectId(id), datasetId, ...availableListing }, { session });
+    const row = await store.rows.findOne({ _id: new ObjectId(id), datasetId, ...currentListing(freshness) }, { session });
     return row ? toListing(row, dataset.mapping) : null;
   });
 }

@@ -11,6 +11,7 @@ export async function createAgents(options: {
   database: Database;
   openRouter: { apiKey: string; baseUrl: string; models: string[] };
   defaultTimezone: string;
+  listingMaxAgeDays?: number;
   datasetDir: string;
   llm?: AgentLlm;
 }) {
@@ -21,6 +22,7 @@ export async function createAgents(options: {
     store,
     llm: options.llm ?? createAgentLlm(options.openRouter),
     defaultTimezone: options.defaultTimezone,
+    ...(options.listingMaxAgeDays !== undefined ? { listingMaxAgeDays: options.listingMaxAgeDays } : {}),
     hooks: { appointmentRequested: (appointment, bot) => manager.current?.notifyAppointment(appointment, bot) ?? Promise.resolve() },
   });
   manager.current = createBotManager({ store, engine, datasetDir: options.datasetDir, defaultTimezone: options.defaultTimezone });

@@ -7,6 +7,7 @@ export type Config = {
   dashboardRequireLogin: boolean;
   defaultTimezone: string;
   markdownDir: string;
+  listingMaxAgeDays?: number;
   telegram: { botToken: string; mode: TelegramMode };
   mongo: { uri: string; dbName: string };
   /** With `local`, an OpenAI-compatible server on this machine whose models are tried after every OpenRouter one. */
@@ -71,6 +72,11 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
   }
   const login = value("DASHBOARD_REQUIRE_LOGIN") ?? "false";
   if (login !== "true" && login !== "false") throw new ConfigError("DASHBOARD_REQUIRE_LOGIN must be true or false.");
+  const configuredAge = value("LISTING_MAX_AGE_DAYS");
+  const listingMaxAgeDays = configuredAge ? Number(configuredAge) : undefined;
+  if (configuredAge && (!/^\d+$/.test(configuredAge) || !Number.isSafeInteger(listingMaxAgeDays) || Number(listingMaxAgeDays) <= 0)) {
+    throw new ConfigError("LISTING_MAX_AGE_DAYS must be a positive whole number of days.");
+  }
 
   return {
     port,
@@ -78,6 +84,7 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     dashboardRequireLogin: login === "true",
     defaultTimezone,
     markdownDir: value("MARKDOWN_DIR") ?? "./markdown",
+    ...(listingMaxAgeDays !== undefined ? { listingMaxAgeDays } : {}),
     telegram: { botToken: required("TELEGRAM_BOT_TOKEN"), mode: telegramMode(value) },
     mongo: { uri: required("MONGODB_URI"), dbName: value("MONGODB_DB") ?? "voice_notes_bot" },
     openRouter: {

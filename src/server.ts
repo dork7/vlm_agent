@@ -4,9 +4,7 @@ import { inventoryRoutes, type InventoryApiOptions } from "./inventory/api.ts";
 import { realtimePlugin, type RealtimeOptions } from "./realtime/websocket.ts";
 import { assignRoutes, type AssignOptions } from "./assign/index.ts";
 import { agentsRoutes, type AgentsOptions } from "./agents/http.ts";
-import { propertyVoiceRoutes } from "./properties/voice-api.ts";
-import type { AgentsStore } from "./agents/types.ts";
-import type { PropertyVoiceApiConfig } from "./properties/voice-config.ts";
+import { propertyVoiceRoutes, type PropertyVoiceOptions } from "./properties/voice-api.ts";
 
 export function buildServer(options: {
   logger?: boolean;
@@ -20,7 +18,7 @@ export function buildServer(options: {
   assign?: AssignOptions;
   /** The Agent Bots console, under /agents. */
   agents?: AgentsOptions;
-  propertyVoice?: { config: PropertyVoiceApiConfig; store: AgentsStore; defaultTimezone: string; now?: () => Date };
+  propertyVoice?: PropertyVoiceOptions;
 }): FastifyInstance {
   const proxy = options.assign?.config.trustProxy ?? false;
   const trustProxy = typeof proxy === "number" ? (_address: string, hop: number) => hop < proxy : proxy;
