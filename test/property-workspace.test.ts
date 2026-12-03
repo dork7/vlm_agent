@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
-import { ObjectId } from "mongodb";
-import { fixtureBot, fixtureDataset, fixtureDir } from "./agents/helpers.ts";
+import { MongoServerError, ObjectId } from "mongodb";
+import { fixtureBot, fixtureDataset, fixtureDir, mapping } from "./agents/helpers.ts";
 import { datasetRevision, importDataset, searchListings } from "../src/agents/dataset.ts";
 import { createAgentsStore, ensureAgentsIndexes } from "../src/agents/types.ts";
 import { buildServer } from "../src/server.ts";
@@ -40,6 +40,58 @@ const room = "property-viewing-synthetic-call";
 const auth = (user: string) => ({ authorization: `Basic ${Buffer.from(`${user}:fixture-pass`).toString("base64")}` });
 const operator = auth("operator");
 const worker = { authorization: `Bearer ${secret}` };
+
+describe("property workspace on standalone MongoDB", () => {
+  const db = useMemoryMongo();
+
+  it("creates, edits, archives and restores Listings after the driver wraps the transaction rejection", async () => {
+    const store = createAgentsStore(db().db);
+    const dataset = {
+      _id: new ObjectId(), name: "Legacy", sourceFile: "legacy.csv", mapping,
+      fields: Object.values(mapping), rowCount: 0, importedAt: now(), missingImages: [],
+    };
+    await store.datasets.insertOne(dataset);
+    await db().users.insertOne({ username: "operator", password: hashPassword("fixture-pass"),
+      isAdmin: true, timezone: "Asia/Dubai", channelIdentities: [], createdAt: now() });
+
+    const rejectedWrite = db().db.client.withSession((session) => session.withTransaction(() =>
+      store.datasets.updateOne({ _id: dataset._id }, { $set: { workspaceWriteId: new ObjectId() } }, { session }),
+    ));
+    await expect(rejectedWrite).rejects.toSatisfy((error: unknown) =>
+      error instanceof MongoServerError && error.code === undefined && error.codeName === undefined &&
+      error.originalError instanceof MongoServerError,
+    );
+    await expect(rejectedWrite).rejects.toMatchObject({
+      message: "This MongoDB deployment does not support retryable writes. Please add retryWrites=false to your connection string.",
+      originalError: expect.objectContaining({
+        code: 20,
+        codeName: "IllegalOperation",
+        message: "Transaction numbers are only allowed on a replica set member or mongos",
+      }),
+    });
+
+    const app = buildServer({ logger: false, inventory: { items: [], apiKey: "test" },
+      dashboard: { database: db(), defaultTimezone: "UTC", now } });
+    const post = (url: string, fields: Record<string, string>) => app.inject({
+      method: "POST", url, headers: { ...operator, "content-type": "application/x-www-form-urlencoded" },
+      payload: new URLSearchParams(fields).toString(),
+    });
+    const fields = { dataset: String(dataset._id), revision: datasetRevision(dataset),
+      field0: "New Marina", field1: "studio", field2: "4800", field3: "", field4: "monthly" };
+    try {
+      expect((await post("/properties/new", fields)).statusCode).toBe(303);
+      const [listing] = await searchListings(store, dataset._id, {});
+      expect(listing).toMatchObject({ location: "New Marina", price: 4800 });
+      expect((await post(`/properties/${listing!.id}`, { ...fields, field2: "5200" })).statusCode).toBe(303);
+      expect((await post(`/properties/${listing!.id}/visibility`, { action: "archive" })).statusCode).toBe(303);
+      expect(await searchListings(store, dataset._id, {})).toEqual([]);
+      expect((await post(`/properties/${listing!.id}/visibility`, { action: "restore" })).statusCode).toBe(303);
+      expect(await searchListings(store, dataset._id, {})).toMatchObject([{ id: listing!.id, price: 5200 }]);
+    } finally {
+      await app.close();
+    }
+  });
+});
 
 describe("property workspace and voice handoff", () => {
   const db = useMemoryMongo({ replicaSet: true });

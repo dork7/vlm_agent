@@ -148,6 +148,15 @@ export function datasetRevision(dataset: DatasetDoc): string {
   return dataset.publicationId?.toHexString() ?? dataset.importedAt.toISOString();
 }
 
+function isStandaloneTransactionRejection(error: unknown): boolean {
+  if (!(error instanceof MongoServerError)) return false;
+  // The driver wraps code 20 on write commands and preserves the server error in originalError.
+  const original: unknown = error.originalError;
+  const serverError = error.code === undefined && original instanceof MongoServerError ? original : error;
+  return serverError.code === 20 &&
+    serverError.message === "Transaction numbers are only allowed on a replica set member or mongos";
+}
+
 /** A property mutation and a refresh of its Dataset must never commit against different mappings. */
 export async function writeWorkspaceInventory<T>(
   store: AgentsStore,
@@ -155,6 +164,8 @@ export async function writeWorkspaceInventory<T>(
   write: (session?: ClientSession) => Promise<T>,
 ): Promise<T | null> {
   const marker = new ObjectId();
+  // Once the marker succeeds on any attempt, the transaction has been accepted and the write may have run.
+  let markerAccepted = false;
   try {
     return await inventoryTransaction(store, async (session) => {
       const result = await store.datasets.updateOne(
@@ -162,10 +173,11 @@ export async function writeWorkspaceInventory<T>(
         { $set: { workspaceWriteId: marker } },
         { session },
       );
+      markerAccepted = true;
       return result.matchedCount ? write(session) : null;
     });
   } catch (error) {
-    if (error instanceof MongoServerError && error.code === 20) return write();
+    if (!markerAccepted && isStandaloneTransactionRejection(error)) return write();
     throw error;
   }
 }
