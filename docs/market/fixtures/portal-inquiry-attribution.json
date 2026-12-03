@@ -1,0 +1,64 @@
+[
+  {
+    "case": "bayut_whatsapp_with_validated_referral_mapping",
+    "input": {
+      "channel": "whatsapp",
+      "messageReceived": true,
+      "evidence": [{"kind": "validated_referral_mapping", "portal": "bayut", "listingRef": "SYN-BY-01"}]
+    },
+    "expected": {"source": "bayut", "confidence": "confirmed", "listingRef": "SYN-BY-01", "countInquiry": true}
+  },
+  {
+    "case": "dubizzle_whatsapp_with_authorized_record_match",
+    "input": {
+      "channel": "whatsapp",
+      "messageReceived": true,
+      "evidence": [{"kind": "matched_authorized_record", "portal": "dubizzle", "listingRef": "SYN-DZ-02"}]
+    },
+    "expected": {"source": "dubizzle", "confidence": "confirmed", "listingRef": "SYN-DZ-02", "countInquiry": true}
+  },
+  {
+    "case": "buyer_report_without_match",
+    "input": {
+      "channel": "whatsapp",
+      "messageReceived": true,
+      "evidence": [{"kind": "buyer_report", "portal": "dubizzle"}]
+    },
+    "expected": {"source": "dubizzle", "confidence": "reported", "listingRef": null, "countInquiry": true}
+  },
+  {
+    "case": "shared_inbox_without_referral_signal",
+    "input": {"channel": "whatsapp", "messageReceived": true, "evidence": []},
+    "expected": {"source": "unknown", "confidence": "unknown", "listingRef": null, "countInquiry": true}
+  },
+  {
+    "case": "unrecognized_reference",
+    "input": {
+      "channel": "whatsapp",
+      "messageReceived": true,
+      "evidence": [{"kind": "unmatched_reference", "reference": "SYN-UNMAPPED"}]
+    },
+    "expected": {"source": "unknown", "confidence": "unknown", "listingRef": null, "countInquiry": true}
+  },
+  {
+    "case": "conflicting_confirmed_sources",
+    "input": {
+      "channel": "whatsapp",
+      "messageReceived": true,
+      "evidence": [
+        {"kind": "validated_referral_mapping", "portal": "bayut", "listingRef": "SYN-BY-01"},
+        {"kind": "matched_authorized_record", "portal": "dubizzle", "listingRef": "SYN-DZ-02"}
+      ]
+    },
+    "expected": {"source": "unknown", "confidence": "unknown", "listingRef": null, "countInquiry": true}
+  },
+  {
+    "case": "bayut_whatsapp_view_without_message",
+    "input": {
+      "channel": "whatsapp",
+      "messageReceived": false,
+      "evidence": [{"kind": "authorized_portal_view", "portal": "bayut", "listingRef": "SYN-BY-01"}]
+    },
+    "expected": {"source": "bayut", "confidence": "confirmed", "listingRef": "SYN-BY-01", "countInquiry": false}
+  }
+]
