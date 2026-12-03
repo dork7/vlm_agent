@@ -28,6 +28,21 @@ describe("Task assignment configuration and mail delivery", () => {
     expect(() => loadAssignConfig({ ASSIGN_NO_LOGIN: "true", HOST: "0.0.0.0" })).toThrow(/local-only/);
     expect(() => loadAssignConfig({ ASSIGN_NO_LOGIN: "true", NODE_ENV: "production" })).toThrow(/local-only/);
   });
+  it("defaults production and hosted deployments to allowlisted signup", () => {
+    const local = { PUBLIC_URL: "http://127.0.0.1", ASSIGN_JWT_SECRET: "x".repeat(32) };
+    const production = { ...local, NODE_ENV: "production" };
+    const hosted = { ...local, PUBLIC_URL: "https://tasks.example", RESEND_API_KEY: "re_test", MAIL_FROM: "login@example.com" };
+    const exposed = { ...local, HOST: "0.0.0.0" };
+    for (const env of [production, hosted, exposed]) {
+      expect(loadAssignConfig(env)).toMatchObject({ signupMode: "allowlist", allowedEmails: [] });
+      expect(loadAssignConfig({ ...env, SIGNUP_MODE: " " })?.signupMode).toBe("allowlist");
+      expect(() => loadAssignConfig({ ...env, SIGNUP_MODE: "open" })).toThrow(/requires local development/);
+    }
+    expect(loadAssignConfig(local)?.signupMode).toBe("open");
+    expect(loadAssignConfig({ ...local, HOST: "" })?.signupMode).toBe("open");
+    expect(loadAssignConfig({ ...local, SIGNUP_MODE: "open" })?.signupMode).toBe("open");
+    expect(loadAssignConfig({ ...local, SIGNUP_MODE: "allowlist" })?.signupMode).toBe("allowlist");
+  });
   it("validates explicit trusted proxy hops or CIDR ranges and bounds rate-limit memory", () => {
     const env = { PUBLIC_URL: "http://127.0.0.1", ASSIGN_JWT_SECRET: "x".repeat(32) };
     expect(loadAssignConfig({ ...env, ASSIGN_TRUST_PROXY: "2" })?.trustProxy).toBe(2);

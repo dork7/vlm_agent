@@ -1,31 +1,48 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import Fastify from "fastify";
-import { MongoClient } from "mongodb";
+import { MongoClient, type Db } from "mongodb";
 import { MongoMemoryServer } from "mongodb-memory-server";
 import { assignRoutes } from "../../src/assign/index.ts";
 import type { Mail } from "../../src/assign/mailer.ts";
 import { loadAssignConfig } from "../../src/assign/config.ts";
+import { PAGE_SIZE } from "../../src/assign/pagination.ts";
+import { openAssignStore } from "../../src/assign/store.ts";
 
 describe("Task assignment login", () => {
   let mongo: MongoMemoryServer;
   let client: MongoClient;
+  let db: Db;
   let app: ReturnType<typeof Fastify>;
   let now: Date;
   const mail: Mail[] = [];
-  const config = loadAssignConfig({ PUBLIC_URL: "http://assign.test", RESEND_API_KEY: "re_fixture", MAIL_FROM: "test@assign.test", ASSIGN_JWT_SECRET: "x".repeat(32) })!;
+  const secret = "x".repeat(32);
+  const config = loadAssignConfig({ PUBLIC_URL: "http://127.0.0.1", ASSIGN_JWT_SECRET: secret })!;
+  const pilotConfig = loadAssignConfig({
+    NODE_ENV: "production",
+    PUBLIC_URL: "https://assign.test",
+    ASSIGN_JWT_SECRET: secret,
+    RESEND_API_KEY: "re_fixture",
+    MAIL_FROM: "test@assign.test",
+    ASSIGN_ALLOWED_EMAILS: " ALLOWED@Example.com ",
+  })!;
+  async function startApp(appConfig = config) {
+    app = Fastify({ logger: false });
+    await app.register(assignRoutes, { db, config: appConfig, mailer: { send: async (m: Mail) => { mail.push(m); } }, now: () => now });
+    await app.ready();
+  }
   beforeAll(async () => { mongo = await MongoMemoryServer.create(); client = await MongoClient.connect(mongo.getUri()); });
   beforeEach(async () => {
     now = new Date("2026-11-12T09:00:00Z"); mail.length = 0;
-    app = Fastify({ logger: false });
-    await app.register(assignRoutes, { db: client.db(`assign_${crypto.randomUUID()}`), config, mailer: { send: async (m: Mail) => { mail.push(m); } }, now: () => now });
-    await app.ready();
+    db = client.db(`assign_${crypto.randomUUID()}`);
+    await startApp();
   });
   afterEach(async () => { await app.close(); });
   afterAll(async () => { await client?.close(); await mongo?.stop(); });
   const post = async (url: string, form: Record<string, string>, cookie = "") => {
     const initial = await app.inject({ method: "GET", url: "/assign/login" });
-    const csrf = (initial.headers["set-cookie"] as string[]).find(x => x.startsWith("ta_csrf="))!.split(";")[0]!;
-    const token = csrf.slice("ta_csrf=".length);
+    const csrf = [initial.headers["set-cookie"] ?? []].flat()
+      .find(value => value.startsWith("ta_csrf=") || value.startsWith("__Host-ta-csrf="))!.split(";")[0]!;
+    const token = csrf.slice(csrf.indexOf("=") + 1);
     return app.inject({ method: "POST", url, headers: { "content-type": "application/x-www-form-urlencoded", cookie: `${csrf}${cookie ? `; ${cookie}` : ""}` }, payload: new URLSearchParams({ ...form, csrf: token }).toString() });
   };
   it("keeps a preview GET harmless and accepts the token once", async () => {
@@ -153,19 +170,57 @@ describe("Task assignment login", () => {
     expect(expired.body).toContain('href="/assign/login"');
     expect((await app.inject("/assign/login")).body).toMatch(/<label for="login-email">/);
   });
-  it("keeps allowlist responses uniform and emails only allowed addresses", async () => {
-    const sent: Mail[] = [];
-    const restricted = Fastify({ logger: false });
-    await restricted.register(assignRoutes, { db: client.db(`allow_${crypto.randomUUID()}`), config: { ...config, signupMode: "allowlist", allowedEmails: ["allowed@example.com"] }, mailer: { send: async (message: Mail) => { sent.push(message); } } });
-    await restricted.ready();
-    const csrfReply = await restricted.inject("/assign/login");
-    const csrf = (csrfReply.headers["set-cookie"] as string[]).find(x => x.startsWith("ta_csrf="))!.split(";")[0]!;
-    const request = (email: string) => restricted.inject({ method: "POST", url: "/assign/login", headers: { cookie: csrf, "content-type": "application/x-www-form-urlencoded" }, payload: new URLSearchParams({ email, csrf: csrf.slice(8) }).toString() });
-    const allowed = await request("allowed@example.com"), denied = await request("denied@example.com");
-    expect(allowed.statusCode).toBe(denied.statusCode);
-    expect(allowed.body).toBe(denied.body);
-    expect(sent.map(x => x.to)).toEqual(["allowed@example.com"]);
-    await restricted.close();
+  describe("hosted pilot", () => {
+    const tokenFrom = (message: Mail) => new URL(message.text.replace(/^Log in: /, "")).searchParams.get("token")!;
+
+    it("admits allowlisted signups and existing Owners while keeping login responses uniform", async () => {
+      await post("/assign/login", { email: "denied@example.com" });
+      const oldToken = tokenFrom(mail[0]!);
+      mail.length = 0;
+      await app.close();
+      await startApp(pilotConfig);
+      const store = await openAssignStore(db);
+      await store.owners.insertOne({ email: "existing@example.com", createdAt: now, lastSeenEventId: 0 });
+
+      const allowed = await post("/assign/login", { email: "Allowed@Example.com" });
+      const denied = await post("/assign/login", { email: "denied@example.com" });
+      const existing = await post("/assign/login", { email: "existing@example.com" });
+      expect(allowed.statusCode).toBe(200);
+      expect(denied.statusCode).toBe(allowed.statusCode);
+      expect(denied.body).toBe(allowed.body);
+      expect(existing.body).toBe(allowed.body);
+      expect(mail.map(m => m.to)).toEqual(["allowed@example.com", "existing@example.com"]);
+
+      expect((await post("/assign/auth", { token: oldToken })).statusCode).toBe(400);
+      expect((await post("/assign/auth", { token: tokenFrom(mail[0]!) })).statusCode).toBe(303);
+      expect((await post("/assign/auth", { token: tokenFrom(mail[1]!) })).statusCode).toBe(303);
+      expect(await store.owners.findOne({ email: "allowed@example.com" })).toBeTruthy();
+      expect(await store.owners.findOne({ email: "denied@example.com" })).toBeNull();
+      expect(await store.owners.countDocuments()).toBe(2);
+    });
+
+    it("lets an Owner create Tasks, Lists and People beyond a single page", async () => {
+      await app.close();
+      await startApp(pilotConfig);
+      await post("/assign/login", { email: "allowed@example.com" });
+      const login = await post("/assign/auth", { token: tokenFrom(mail[0]!) });
+      expect(login.statusCode).toBe(303);
+      const cookie = [login.headers["set-cookie"] ?? []].flat().find(value => value.startsWith("ta_access="))!.split(";")[0]!;
+      const store = await openAssignStore(db);
+      const { _id: ownerId } = (await store.owners.findOne({ email: "allowed@example.com" }))!;
+
+      for (let index = 0; index < PAGE_SIZE + 1; index++) {
+        const title = `Pilot Task ${index}`;
+        expect((await post("/assign/tasks", { title }, cookie)).statusCode).toBe(303);
+        const task = (await store.tasks.findOne({ ownerId, kind: "template", title }))!;
+        const list = { name: `Pilot List ${index}`, taskIds: task._id.toHexString(), person: `Pilot Person ${index}` };
+        expect((await post("/assign/lists", list, cookie)).statusCode).toBe(303);
+      }
+
+      expect(await store.tasks.countDocuments({ ownerId, kind: "template" })).toBe(PAGE_SIZE + 1);
+      expect(await store.lists.countDocuments({ ownerId })).toBe(PAGE_SIZE + 1);
+      expect(await store.people.countDocuments({ ownerId })).toBe(PAGE_SIZE + 1);
+    });
   });
   it("offers system and manual appearance controls on auth and link pages", async () => {
     const login = await app.inject("/assign/login");

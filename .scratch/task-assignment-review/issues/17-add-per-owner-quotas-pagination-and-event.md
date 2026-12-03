@@ -1,10 +1,10 @@
 # 17: Add per-Owner quotas, pagination and event retention
 
-**What to build:** Owners have quotas on Tasks, Lists and People; Tasks, Board and People pages paginate instead of loading everything; `ta_events` has a retention TTL; view rows per Assignment are capped or coalesced per day. The global event sequence no longer leaks cross-tenant activity volume to SSE `id:` values. The production default for `SIGNUP_MODE` is reviewed. This is a larger design change than most Low items; the maintainer should confirm quota values.
+**What to build:** Require administrator approval for new Owners in production and hosted environments. Paginate Tasks, Lists, Board and People, purge old `ta_events`, coalesce views per Assignment and day, and use opaque SSE cursors. Defer per-Owner caps on Tasks, Lists and People while the pilot operator collects the usage data described in the [pilot runbook](../../../README.md#task-assignment-pilot).
 
 **Blocked by:** None
 
-**Status:** needs-triage
+**Status:** ready-for-human
 
 **Severity:** Low
 
@@ -12,8 +12,11 @@
 
 **Acceptance criteria:**
 
-- [ ] Creating past a quota returns a clear message.
-- [ ] Tasks, Board and People pages page their results.
-- [ ] Events older than the retention window are purged by housekeeping.
-- [ ] Repeated `/l/:code/view` calls do not create unbounded rows.
-- [ ] Covered by tests through the existing HTTP workflow test seam.
+- [x] Hosted and production signup uses the allowlist and loopback development supports open signup.
+- [x] A pilot Owner can create Tasks, Lists and People beyond one page of results.
+- [x] Tasks, Lists, Board and People pages page their results.
+- [x] Events older than the retention window are purged by housekeeping.
+- [x] Repeated `/l/:code/view` calls coalesce per Assignment, day and visitor category.
+- [x] New SSE cursors are opaque and scoped on replay.
+- [x] HTTP and Mongo-backed tests cover the pilot policy and existing workflow.
+- [ ] An operator configures the hosted allowlist and email delivery, runs the hosted smoke checks and starts tracking usage.

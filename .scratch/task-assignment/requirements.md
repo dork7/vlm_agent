@@ -56,7 +56,7 @@ Priority: **P1** = MVP, **P2** = next.
 
 | ID | Requirement | Priority |
 | --- | --- | --- |
-| TA-45 | Sign up and log in by entering an email and following a **magic link**. `SIGNUP_MODE=open\|allowlist` (default `open`) controls whether any email may create an account | P1 |
+| TA-45 | Sign up and log in by entering an email and following a **magic link**. Hosted and production signup requires approval in `ASSIGN_ALLOWED_EMAILS`. Open signup is available in loopback development. | P1 |
 | TA-46 | Magic links are single-use, expire after 15 minutes, and tokens are random and stored hashed. The response is identical whether or not the email can sign in. Requests are rate-limited per email and per IP (e.g. 5 per 15 min) | P1 |
 | TA-47 | After the first login, offer **Set a password?** with a visible Skip. If skipped, the user stays on magic-link login. A password can be set or changed later in settings | P1 |
 | TA-48 | The login screen offers "email me a link" and, if a password is set, password login. Passwords use argon2id, minimum 10 characters, and failed attempts are rate-limited. Magic link is the recovery path, so there is no separate "forgot password" flow | P1 |

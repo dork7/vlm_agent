@@ -9,7 +9,7 @@
 - [ ] With the module unconfigured, `/assign` is a 404 and the bot starts exactly as before.
 - [ ] Requesting a link for any email gives the same response and page, whether or not the email can sign in.
 - [ ] The emailed link logs the owner in once; a second use, or use after 15 minutes, is refused. Only a hash of the token is stored.
-- [ ] `SIGNUP_MODE=allowlist` (with `ASSIGN_ALLOWED_EMAILS`) sends no link to other emails; `open` creates an account on first login.
+- [x] Hosted and production signup defaults to `SIGNUP_MODE=allowlist`. A new Owner needs an email in `ASSIGN_ALLOWED_EMAILS` to receive and redeem a link. Existing Owners can still sign in. `open` allows signup in loopback development.
 - [ ] Link requests are limited to 5 per 15 minutes per email and per IP, and new accounts to 5 per hour per IP.
 - [ ] An architecture test fails if `src/assign/` imports from `src/core`, `src/telegram` or `src/dashboard`, or they import from it.
 - [ ] Resend is called with the API key, sender and the link; with no key, the link is logged to the console instead.
