@@ -226,6 +226,11 @@ describe('Agent engine', () => {
     ['brief clarification', 'Monthly or yearly payments?', true],
     ['clarification with a request', 'Can you tell me whether you prefer monthly or yearly payments?', true],
     ['contract duration', 'Downtown studio is AED 4,000 monthly with a minimum 1 year contract.', true],
+    ['viewing lead time', 'I can arrange a viewing in 1 week.', true],
+    ['notice duration', 'The lease requires 1 month notice.', true],
+    ['unsupported bare monthly price', 'Marina 1 BHK is 6200 per month.', false],
+    ['duration with unsupported bare price', 'You can view in 1 week and rent it for 6200 per month.', false],
+    ['unsupported bare monthly shorthand', 'You can rent it for 6200 month.', false],
     ['numeric price', 'Marina 1 BHK is AED 5,500 yearly.', true],
     ['invented AED price', 'Marina 1 BHK is AED 5,501 yearly.', false],
     ['deposit', 'Downtown studio has a deposit of AED 2,000.', true],
@@ -258,6 +263,34 @@ describe('Agent engine', () => {
         ? { text, toolCalls: [] }
         : { text: null, toolCalls: [call('search_listings', {})] } });
       const reply = await engine.handleMessage({ botId: bot._id, channel: 'console', chatId: scenario, text: 'Show me listings.' });
+      expect(reply.text).toBe(allowed ? text : "Sorry, I can only quote the price and payment terms shown for a specific listing. Tell me which listing you mean and I'll check it.");
+    } finally { await f.cleanup(); }
+  });
+  it.each([
+    ['AED 9,800 per month', true],
+    ['AED 111,720 per year', true],
+    ['AED 9,800 per year', false],
+    ['AED 111,720 per month', false],
+    ['Yearly: AED 9,800', false],
+    ['The monthly rent is AED 111,720', false],
+    ['The monthly rent is AED 9,800', true],
+    ['Yearly: AED 9,800 per month', false],
+    ['Monthly: AED 9,800 | Yearly: AED 111,720', true],
+  ])('grounds the payment period in %s', async (quote, allowed) => {
+    const f = await fixtureDir();
+    try {
+      const store = createAgentsStore(database().db);
+      const dataset = await fixtureDataset(store, f.dir);
+      const bot = await fixtureBot(store, dataset._id);
+      await store.rows.updateOne({ datasetId: dataset._id, location: 'Marina' }, { $set: {
+        'data.rent': 'AED 9,800 / month',
+        'data.terms': 'Monthly: AED 9,800 | Yearly: AED 111,720 (one payment, 5% off)',
+      } });
+      const text = `Marina 2BHK. ${quote}.`;
+      const engine = createEngine({ store, defaultTimezone: 'UTC', now, llm: async (request) => request.messages.at(-1)?.role === 'tool'
+        ? { text, toolCalls: [] }
+        : { text: null, toolCalls: [call('search_listings', { location: 'Marina' })] } });
+      const reply = await engine.handleMessage({ botId: bot._id, channel: 'console', chatId: quote, text: 'What is the Marina 2BHK price?' });
       expect(reply.text).toBe(allowed ? text : "Sorry, I can only quote the price and payment terms shown for a specific listing. Tell me which listing you mean and I'll check it.");
     } finally { await f.cleanup(); }
   });
@@ -306,6 +339,49 @@ describe('Agent engine', () => {
       expect(await store.appointments.countDocuments({ botId: bot._id })).toBe(2);
     } finally { await f.cleanup(); }
   });
+  it('creates distinct Appointments from one inbound message and replays each exact request independently', async () => {
+    const f = await fixtureDir();
+    try {
+      const store = createAgentsStore(database().db);
+      // Simulate upgrading a database that already enforced message-only uniqueness.
+      await store.appointments.createIndex(
+        { botId: 1, 'customer.channel': 1, 'customer.chatId': 1, requestIds: 1 },
+        { unique: true, name: 'appointment_inbound_request_unique', partialFilterExpression: { requestIds: { $type: 'string' } } },
+      );
+      await ensureAgentsIndexes(store);
+      const dataset = await fixtureDataset(store, f.dir);
+      const marina = (await store.rows.findOne({ datasetId: dataset._id, location: 'Marina' }))!;
+      const downtown = (await store.rows.findOne({ datasetId: dataset._id, location: 'Downtown' }))!;
+      const bot = await fixtureBot(store, dataset._id, 77);
+      const bookings = [[marina._id, '12:00'], [downtown._id, '13:00'], [marina._id, '13:00']] as const;
+      const notifications: string[] = [];
+      let clock = now();
+      const engine = createEngine({
+        store, defaultTimezone: 'UTC', now: () => clock,
+        hooks: { appointmentRequested: async (appointment) => { notifications.push(String(appointment._id)); } },
+        llm: async (request) => {
+          const results = request.messages.filter((message) => message.role === 'tool');
+          if (results.length) return { text: results.map(({ content }) => JSON.parse(content).status).join(', '), toolCalls: [] };
+          return { text: null, toolCalls: bookings.map(([id, time], index) => ({
+            ...call('book_appointment', { listing_id: String(id), date: '2026-12-01', time }), id: `book-${index}`,
+          })) };
+        },
+      });
+      const send = () => engine.handleMessage({ botId: bot._id, channel: 'telegram', chatId: 'multi-book', text: 'Book all three viewings.', requestId: '45' });
+      expect((await send()).text).toBe('requested, requested, requested');
+      const appointments = await store.appointments.find({ botId: bot._id }).sort({ _id: 1 }).toArray();
+      expect(appointments.map(({ listingId, scheduledFor }) => [String(listingId), scheduledFor.toISOString()])).toEqual(
+        bookings.map(([id, time]) => [String(id), `2026-12-01T${time}:00.000Z`]),
+      );
+      await transitionAppointment(store, appointments[1]!._id, 'declined');
+      expect((await send()).text).toBe('requested, declined, requested');
+      await store.rows.updateOne({ _id: downtown._id }, { $set: { archived: true } });
+      clock = new Date('2026-12-02T10:00:00Z');
+      expect((await send()).text).toBe('requested, declined, requested');
+      expect(await store.appointments.countDocuments({ botId: bot._id })).toBe(3);
+      expect(notifications).toHaveLength(3);
+    } finally { await f.cleanup(); }
+  });
   it('deduplicates concurrent booking replays but permits a distinct customer', async () => {
     const f = await fixtureDir();
     try {
@@ -324,7 +400,7 @@ describe('Agent engine', () => {
         await barrier;
         return { text: null, toolCalls: [call('book_appointment', { listing_id: String(listing._id), date: '2026-12-01', time: '12:00' })] };
       } });
-      const send = (chatId: string) => engine.handleMessage({ botId: bot._id, channel: 'telegram', chatId, text: 'Book this viewing.' });
+      const send = (chatId: string) => engine.handleMessage({ botId: bot._id, channel: 'telegram', chatId, text: 'Book this viewing.', requestId: '46' });
 
       const replies = await Promise.all([send('same-customer'), send('same-customer')]);
 

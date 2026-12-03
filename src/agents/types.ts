@@ -1,4 +1,4 @@
-import type { Collection, Db, ObjectId } from "mongodb";
+import { MongoServerError, type Collection, type Db, type ObjectId } from "mongodb";
 
 /** The Dataset fields an Agent Bot needs to know the role of. */
 export const FIELD_ROLES = ["location", "unit_type", "price", "images", "payment"] as const;
@@ -160,9 +160,18 @@ export async function ensureAgentsIndexes(store: AgentsStore): Promise<void> {
     { unique: true, name: "active_appointment_unique", partialFilterExpression: active },
   );
   await store.appointments.createIndex(
-    { botId: 1, "customer.channel": 1, "customer.chatId": 1, requestIds: 1 },
-    { unique: true, name: "appointment_inbound_request_unique", partialFilterExpression: { requestIds: { $type: "string" } } },
+    { botId: 1, "customer.channel": 1, "customer.chatId": 1, listingId: 1, scheduledFor: 1, requestIds: 1 },
+    { unique: true, name: "appointment_inbound_booking_unique", partialFilterExpression: { requestIds: { $type: "string" } } },
   );
+  // Create the replacement first so existing replay identities stay protected during upgrades.
+  const legacyReplayIndex = "appointment_inbound_request_unique";
+  if (await store.appointments.indexExists(legacyReplayIndex)) {
+    try {
+      await store.appointments.dropIndex(legacyReplayIndex);
+    } catch (error) {
+      if (!(error instanceof MongoServerError && error.codeName === "IndexNotFound")) throw error;
+    }
+  }
 }
 
 /** A Listing as shown to customers: everything comes straight from the Dataset row. */

@@ -140,17 +140,21 @@ export function createEngine(options: EngineOptions) {
 
   async function book(bot: AgentBotDoc & { _id: ObjectId }, input: ChatInput, args: Record<string, unknown>) {
     const customerKey = { botId: bot._id, "customer.channel": input.channel, "customer.chatId": input.chatId };
-    const replayKey = input.requestId ? { ...customerKey, requestIds: input.requestId } : null;
+    const id = String(args.listing_id ?? "");
+    const listingId = ObjectId.isValid(id) ? new ObjectId(id) : null;
+    const at = parseViewingTime(String(args.date ?? ""), String(args.time ?? ""), defaultTimezone);
+    const replayKey = input.requestId && listingId && at instanceof Date
+      ? { ...customerKey, listingId, scheduledFor: at, requestIds: input.requestId }
+      : null;
     const alreadyRequested = (appointment: AppointmentDoc) => ({ ok: true, status: appointment.state, note: "This request already exists." });
     const replay = replayKey && await store.appointments.findOne(replayKey);
     if (replay) return alreadyRequested(replay);
     if (bot.propertyAgent.telegramId === null) return { ok: false, error: "Viewings cannot be booked yet: no Property Agent is linked to this bot. Tell the customer booking is unavailable right now." };
     if (!bot.datasetId) return { ok: false, error: "No Dataset is connected." };
-    const listing = await getListing(store, bot.datasetId, String(args.listing_id ?? ""));
+    const listing = listingId && await getListing(store, bot.datasetId, id);
     if (!listing) return { ok: false, error: "That listing_id is not one of this bot's listings. Use an id from search_listings." };
-    const at = parseViewingTime(String(args.date ?? ""), String(args.time ?? ""), defaultTimezone, now());
     if (!(at instanceof Date)) return { ok: false, error: at.error };
-    const listingId = new ObjectId(listing.id);
+    if (at.getTime() <= now().getTime()) return { ok: false, error: "That time is in the past. Ask the customer for a future date and time." };
     const customer = { channel: input.channel, chatId: input.chatId, name: input.customerName ?? null };
     const activeKey = { ...customerKey, listingId, scheduledFor: at, state: { $in: ACTIVE_APPOINTMENT_STATES } };
     const appointmentId = new ObjectId();
