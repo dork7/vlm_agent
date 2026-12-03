@@ -1,9 +1,9 @@
 import type { Listing } from "./types.ts";
 
 const amount = String.raw`\d+(?:,\d{3})*(?:\.\d+)?(?:k\b)?`;
-const currency = "AED|USD|Dhs?|dirhams?|EUR|GBP|SAR|INR";
+const currency = "AEDs?|USD|Dhs?|dirhams?|EUR|GBP|SAR|INR";
 const money = new RegExp(String.raw`\b(${currency})\s*(${amount})|\$\s*(${amount})|(${amount})\s*(${currency})\b`, "gi");
-const bareAmount = new RegExp(String.raw`(?<![\w.,])${amount}(?![\w,]|\.\d)`, "gi");
+const bareAmount = new RegExp(String.raw`(?<![\w.,])${amount}(?!\w|,\d|\.\d)`, "gi");
 const depositLabel = /\bdeposit\s*(?:(?:of|is)\s+|[:(]\s*)?$/i;
 const afterDepositAmount = /^\s*(?:security\s+)?deposit\b/i;
 const paymentUnit = "(cheques?|checks?|instal{1,2}ments?)";
@@ -48,7 +48,14 @@ const durationNoun = /^[\s-]+(?:lease|contract|term|notice)\b/i;
 const contractDuration = /\b(?:lease|contract|term)\s+(?:is|lasts)\s+$/i;
 const durationUnit = /^\s*-?\s*(?:days?|weeks?|months?|quarters?|years?)\b/i;
 const durationNounAfterUnit = /^\s*-?\s*(?:days?|weeks?|months?|quarters?|years?)\s+(?:lease|contract|term|notice)\b/i;
-const countOrUnit = /^\s*(?:bhk|bedrooms?|beds?|cheques?|checks?|instal{1,2}ments?|units?|options?|listings?|views?|floors?|storeys?|levels?|sq\.?\s*(?:ft|m)|square\s+(?:feet|met(?:er|re)s?)|sqft|sqm|m[²2])\b/i;
+const countOrUnit = /^\s*(?:bhk|bedrooms?|beds?|bathrooms?|baths?|cheques?|checks?|instal{1,2}ments?|units?|options?|listings?|views?|floors?|storeys?|levels?|minutes?|mins?|hours?|sq\.?\s*(?:ft|m)|square\s+(?:feet|met(?:er|re)s?)|sqft|sqm|m[²2])\b/i;
+const descriptivePrefix = /\b(?:on\s+)?(?:floor|level|storey|building|tower|bathrooms?|baths?|bedrooms?|beds?|minutes?|mins?|hours?|distance|phone|mobile|call|whatsapp|contact)\s*(?:is|no\.?|number|#|of|at)?\s*$/i;
+const monthNames = String.raw`jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?`;
+const dateFormats = [new RegExp(String.raw`\b\d{1,2}\s+(?:${monthNames})(?:\s+\d{2,4})?\b`, "gi"),
+  new RegExp(String.raw`\b(?:${monthNames})\s+\d{1,2}(?:,?\s+\d{2,4})?\b`, "gi"),
+  /\b\d{4}-\d{1,2}-\d{1,2}\b/g, /\b\d{1,2}\/\d{1,2}\/\d{2,4}\b/g];
+const timeFormats = [/\b\d{1,2}:\d{2}\b/g, /\b\d{1,2}\s*(?:a\.?m\.?|p\.?m\.?)\b/gi];
+const phoneFormat = /(?:\+\d{1,3}[\s().-]*)?\b\d{2,4}(?:[\s().-]+\d{2,4}){2,4}\b/g;
 const numericPrice = new RegExp(String.raw`^\s*${amount}(?:\s*/\s*(?:${allPeriodWords}))?\s*$`, "i");
 const parseAmount = (value: string) => Number(value.replace(/[,k]/gi, "")) * (/k$/i.test(value) ? 1000 : 1);
 
@@ -57,22 +64,87 @@ function isDeposit(text: string, start: number, end: number) {
 }
 
 function amountPurpose(text: string, start: number, end: number): string {
-  const before = text.slice(0, start);
-  const after = text.slice(end);
-  if (/\b(?:dewa|utility)\s+deposit\b/i.test(before)) return "utility deposit";
-  const fee = /\b(agency|service|maintenance|cleaning|admin|registration|brokerage|management)\s+(?:fees?|charges?)\b/i.exec(before);
-  if (fee) return `fee:${fee[1]!.toLowerCase()}`;
-  if (isDeposit(text, start, end)) return "deposit";
-  if (/\b(?:each|every)\s+(?:post[- ]dated\s+)?cheques?\s+(?:is|of|are|at)?\s*$/i.test(before) ||
-      /\b(?:cheques?|checks?)\s+(?:of|is|are|at)\s*$/i.test(before) || nextPaymentUnit.test(after)) return "cheques";
-  return "price";
+  const isFieldBoundary = (index: number) => index >= 0 && (text[index] === ";" || text[index] === "|" || (text[index] === "," && /^,\s+[\p{L}]/u.test(text.slice(index))));
+  const boundaries = [...text.matchAll(/[;|]/g), ...text.matchAll(/,\s+(?=(?:(?:the|a|an)\s+)?(?:rent|price|rate|agency|broker|agent|service|maintenance|cleaning|admin|registration|management|security|refundable|returnable|dewa|utility|chiller|pet|water|electricity|key|ejari|commission|deposit|fee|charge)\b)/gi)].map((match) => match.index!);
+  const left = boundaries.filter((index) => index < start && isFieldBoundary(index)).at(-1)! + 1 || 0;
+  const right = boundaries.find((index) => index >= end && isFieldBoundary(index)) ?? text.length;
+  const segment = text.slice(left, right);
+  const localStart = start - left;
+  const localEnd = end - left;
+  const before = segment.slice(0, localStart);
+  const after = segment.slice(localEnd);
+  const candidates: Array<{ purpose: string; distance: number }> = [];
+  const addBefore = (regex: RegExp, purpose: (match: RegExpExecArray) => string) => {
+    const matches = [...before.matchAll(new RegExp(regex.source, regex.flags.includes("g") ? regex.flags : `${regex.flags}g`))];
+    for (const match of matches) candidates.push({ purpose: purpose(match as unknown as RegExpExecArray), distance: before.length - (match.index + match[0].length) });
+  };
+  const addAfter = (regex: RegExp, purpose: (match: RegExpExecArray) => string) => {
+    const matches = [...after.matchAll(new RegExp(regex.source, regex.flags.includes("g") ? regex.flags : `${regex.flags}g`))];
+    for (const match of matches) candidates.push({ purpose: purpose(match as unknown as RegExpExecArray), distance: match.index + (match[1]?.length ?? 0) });
+  };
+  const feeWords = String.raw`(?:[\p{L}][\p{L}-]*\s+){0,3}`;
+  const feeLabel = new RegExp(String.raw`\b(${feeWords})(fees?|charges?|commission)\b`, "giu");
+  const purposeName = (prefix: string, fallback: string) => {
+    const ignored = new Set(["no", "not", "the", "a", "an", "is", "are", "was", "will", "be", "this", "any", "of", "and", "please", "pay", "i", "you"]);
+    const words = prefix.toLowerCase().trim().split(/\s+/).filter((word) => word && !ignored.has(word));
+    return words.length ? `fee:${words.slice(-2).join(" ")}` : fallback;
+  };
+  addBefore(feeLabel, (match) => purposeName(match[1] ?? "", match[2]!.toLowerCase() === "commission" ? "fee:commission" : "fee:generic"));
+  addAfter(feeLabel, (match) => purposeName(match[1] ?? "", match[2]!.toLowerCase() === "commission" ? "fee:commission" : "fee:generic"));
+
+  const depositLabelPattern = new RegExp(String.raw`\b((?:[\p{L}][\p{L}-]*\s+){0,2})deposit\b`, "giu");
+  const depositPurpose = (match: RegExpExecArray) => {
+    const rawQualifiers = (match[1] ?? "").toLowerCase().trim().split(/\s+/).filter(Boolean);
+    const ignoredEnding = ["a", "an", "the", "my", "your", "our", "their", "its", "has", "is", "of", "are", "was", "studio", "bedroom", "bedrooms", "bhk"].includes(rawQualifiers.at(-1) ?? "") || /^\d+(?:bhk)?$/i.test(rawQualifiers.at(-1) ?? "");
+    const qualifiers = rawQualifiers.filter((word) => !/^\d+(?:\.\d+)?%?$/.test(word) && !["a", "an", "the", "my", "your", "our", "their", "its", "has", "is", "of", "are", "was", "studio", "bedroom", "bedrooms", "bhk"].includes(word) && !/^\d+bhk$/i.test(word));
+    const qualifier = qualifiers.at(-1);
+    const generic = ignoredEnding || !qualifier || qualifiers.every((word) => ["security", "refundable", "returnable"].includes(word));
+    return generic ? "deposit" : `deposit:${qualifiers.slice(-2).join(" ")}`;
+  };
+  addBefore(depositLabelPattern, depositPurpose);
+  addAfter(depositLabelPattern, depositPurpose);
+  addBefore(/\bdeposit\s+(?:for|on)\s+([\p{L}-]+)(?:\s+(?:is|of|at)\b)?\s*$/iu, (match) => `deposit:${match[1]!.toLowerCase()}`);
+
+  const priceLabels = /\b(?:rent|price|rate|asking|listed|priced)\b/gi;
+  addBefore(priceLabels, () => "price");
+  addAfter(priceLabels, () => "price");
+
+  const paymentSuffix = nextPaymentUnit.exec(after);
+  if (paymentSuffix) candidates.push({ purpose: paymentUnitName(paymentSuffix[1]!), distance: 0 });
+  const eachUnit = /^\s*each\s+(cheques?|checks?|instal{1,2}ments?)\b/i.exec(after);
+  if (eachUnit) candidates.push({ purpose: paymentUnitName(eachUnit[1]!), distance: 0 });
+  const eachAfterAmount = /^\s*each\b/i.test(after) && /\b(cheques?|checks?|instal{1,2}ments?)\b/i.test(before.slice(-60));
+  if (eachAfterAmount) {
+    const unit = /\b(cheques?|checks?|instal{1,2}ments?)\b/i.exec(before.slice(-60))![1]!;
+    candidates.push({ purpose: paymentUnitName(unit), distance: 0 });
+  }
+  addBefore(/\b(?:each|every)\s+(cheques?|checks?|instal{1,2}ments?)\s+(?:is|of|are|at)?\s*$/i, (match) => paymentUnitName(match[1]!));
+  addBefore(/\b(cheques?|checks?|instal{1,2}ments?)\s+(?:of|is|are|at)\s*$/i, (match) => paymentUnitName(match[1]!));
+  addBefore(/\b(cheques?|checks?|instal{1,2}ments?)\b[^;|]{0,20}\beach\s*$/i, (match) => paymentUnitName(match[1]!));
+
+  candidates.sort((a, b) => a.distance - b.distance);
+  return candidates[0]?.purpose ?? "price";
 }
 
 function isNonPriceNumber(value: string, before: string, after: string) {
   const number = parseAmount(value);
-  if (/^\s*(?:%|percent\b)/i.test(after) || countOrUnit.test(after)) return true;
+  const context = before + value + after;
+  const numberStart = before.length;
+  const numberEnd = numberStart + value.length;
+  if (dateFormats.some((format) => [...context.matchAll(new RegExp(format.source, format.flags))]
+    .some((match) => numberStart >= match.index! && numberEnd <= match.index! + match[0].length))) return true;
+  const rentLead = /\b(?:rent|price|rate|cost|costs?)\s*(?:is|of|at)?\s*$/i.test(before);
+  if (!rentLead && timeFormats.some((format) => [...context.matchAll(new RegExp(format.source, format.flags))]
+    .some((match) => numberStart >= match.index! && numberEnd <= match.index! + match[0].length))) return true;
+  if (phoneFormat && [...context.matchAll(new RegExp(phoneFormat.source, phoneFormat.flags))].some((match) => numberStart >= match.index! && numberEnd <= match.index! + match[0].length)) return true;
+  if (/^\s*(?:%|percent\b)/i.test(after) || countOrUnit.test(after) || descriptivePrefix.test(before)) return true;
+  if (/^\d{7,}$/.test(value.replace(/[,.]/g, "")) && /\b(?:call|phone|mobile|whatsapp|contact)\s*$/i.test(before)) return true;
+  const timeLead = /\b(?:at|around|by|from|until)\s*$/i.test(before);
+  if (timeLead && (/^\s*(?::\d{2}\b|(?:a\.?m\.?|p\.?m\.?)\b)/i.test(after) ||
+      /^\s*\d{1,2}\s*(?:a\.?m\.?|p\.?m\.?)\b/i.test(after))) return true;
+  if (/\b\d{1,2}:\d{2}\s*$/.test(before)) return true;
   if (!durationUnit.test(after)) return false;
-  return ((durationLeadIn.test(before) || /\bfor\s+$/i.test(before)) && number <= 120) || durationNoun.test(after) || durationNounAfterUnit.test(after) ||
+  return ((durationLeadIn.test(before) || /\bfor\s+$/i.test(before)) && number <= 120) || ((durationNoun.test(after) || durationNounAfterUnit.test(after)) && number <= 120) ||
     (contractDuration.test(before) && number <= 120) || number <= 24;
 }
 
@@ -87,7 +159,7 @@ function moneyFacts(text: string): MoneyFact[] {
     const label = periods.find(({ beforeAmount }) => beforeAmount.test(text.slice(0, start)))?.name;
     const suffix = periods.map((period) => ({ period, match: period.afterAmount.exec(next) })).find(({ match }) => match);
     return {
-      currency: /^(?:dhs?|dirhams?)$/i.test(unit) ? "AED" : unit.toUpperCase(),
+      currency: /^(?:aeds?|dhs?|dirhams?)$/i.test(unit) ? "AED" : unit.toUpperCase(),
       amount: parseAmount(match[2] ?? match[3] ?? match[4]!),
       purpose: amountPurpose(text, start, end),
       period: label && suffix && label !== suffix.period.name ? null : label ?? suffix?.period.name,
@@ -95,6 +167,17 @@ function moneyFacts(text: string): MoneyFact[] {
       end: end + (suffix?.match?.[0].length ?? 0),
     };
   });
+  for (const match of text.matchAll(writtenCurrencyAmount)) {
+    const start = match.index;
+    const end = start + match[0].length;
+    const next = text.slice(end);
+    const label = periods.find(({ beforeAmount }) => beforeAmount.test(text.slice(0, start)))?.name;
+    const suffix = periods.map((period) => ({ period, match: period.afterAmount.exec(next) })).find(({ match }) => match);
+    const supported = supportedWrittenThousands.exec(match[1]!.trim());
+    facts.push({ currency: "AED", amount: supported ? spelledNumberValue(supported[1]!) * 1000 : NaN, purpose: amountPurpose(text, start, end),
+      period: label && suffix && label !== suffix.period.name ? null : label ?? suffix?.period.name,
+      start, end: end + (suffix?.match?.[0].length ?? 0) });
+  }
   for (const match of text.matchAll(bareAmount)) {
     const start = match.index;
     const end = start + match[0].length;
@@ -103,8 +186,10 @@ function moneyFacts(text: string): MoneyFact[] {
     const after = text.slice(end);
     if (isNonPriceNumber(match[0], before, after)) continue;
     const suffix = periods.map((period) => ({ period, match: period.afterAmount.exec(after) })).find(({ match }) => match);
+    const label = periods.find(({ beforeAmount }) => beforeAmount.test(before))?.name;
     facts.push({ currency: null, amount: parseAmount(match[0]), purpose: amountPurpose(text, start, end),
-      period: suffix?.period.name, start, end: end + (suffix?.match?.[0].length ?? 0) });
+      period: label && suffix && label !== suffix.period.name ? null : label ?? suffix?.period.name,
+      start, end: end + (suffix?.match?.[0].length ?? 0) });
   }
   return facts;
 }
@@ -118,6 +203,18 @@ const spelledNumber = String.raw`(?:${tens.join("|")})(?:[- ](?:${countWords.sli
 const countPattern = new RegExp(String.raw`\b(?:(\d+|${spelledNumber}|a|single)[\s-]+)?(?:(?:post[- ]dated|monthly|weekly|quarterly|yearly)\s+)?${paymentUnit}\b`, "gi");
 const percentage = new RegExp(String.raw`\b(\d+(?:\.\d+)?|${spelledNumber})\s*(?:%|percent\b)`, "gi");
 
+const spokenNumberToken = [...countWords, ...tens, "hundred", "thousand", "million", "billion", "and"].join("|");
+const writtenCurrencyAmount = new RegExp(String.raw`\b((?:${spelledNumber})(?:[ -]+(?:${spokenNumberToken}))*)\s+(AED|dirhams?)\b`, "gi");
+const supportedWrittenThousands = new RegExp(String.raw`^(${spelledNumber})\s+thousand$`, "i");
+function spelledNumberValue(value: string) {
+  const normalized = value.toLowerCase();
+  if (countWords.includes(normalized)) return countWords.indexOf(normalized);
+  const [first, second] = normalized.split(/[- ]/);
+  const ten = tens.indexOf(first!);
+  return ten < 0 ? NaN : (ten + 2) * 10 + (second ? countWords.indexOf(second) : 0);
+}
+
+
 function paymentCount(value: string) {
   if (value === "a" || value === "single") return 1;
   if (/^\d/.test(value)) return Number(value);
@@ -128,6 +225,13 @@ function paymentCount(value: string) {
 
 function paymentFacts(text: string) {
   const facts = periods.filter(({ anywhere }) => anywhere.test(text)).map(({ name }) => name);
+  // Bare "pm" is ambiguous: a clock time such as 5 pm is not monthly pricing.
+  if (/\b\d{1,2}\s*p\.?m\.?\b/i.test(text)) {
+    const withoutClockTime = text.replace(/\b\d{1,2}\s*p\.?m\.?\b/gi, "");
+    for (let index = facts.length - 1; index >= 0; index--) {
+      if (facts[index] === "monthly" && !periods.find(({ name }) => name === "monthly")!.anywhere.test(withoutClockTime)) facts.splice(index, 1);
+    }
+  }
   if (/\bdeposit\b/i.test(text)) facts.push("deposit");
   if (/\bpayment plans?\b/i.test(text)) facts.push("payment plan");
   for (const match of text.matchAll(countPattern)) {
@@ -204,10 +308,11 @@ export function checkListingQuotes(reply: string, question: string, listings: Li
       }
       context = matching(areas, units);
       selected = context.length === 1 ? context[0] : undefined;
+      const safeClause = clause.replace(/\b\d{1,2}\s*p\.?m\.?\b/gi, "");
       const quotes = moneyFacts(clause);
-      const terms = paymentFacts(clause);
+      const terms = paymentFacts(safeClause);
       // Cadence in the same clause makes amount-only matching unsafe.
-      const hasCadence = periods.some(({ evidence }) => evidence.test(clause)) || otherCadence.test(clause);
+      const hasCadence = periods.some(({ evidence }) => evidence.test(safeClause)) || otherCadence.test(safeClause);
       const unboundCadence = quotes.some(({ purpose, period, end }) => purpose === "price" && period === undefined &&
         (hasCadence || barePeriodSuffix.test(clause.slice(end))));
       const inQuote = (start: number) => quotes.some((quote) => start >= quote.start && start < quote.end);
@@ -219,9 +324,10 @@ export function checkListingQuotes(reply: string, question: string, listings: Li
         const after = clause.slice(start + number.length);
         return !isNonPriceNumber(number, before, after) && !inQuote(start);
       }) || [...clause.matchAll(bareAmount)].some((match) => !inQuote(match.index) &&
+        !isNonPriceNumber(match[0], clause.slice(0, match.index), clause.slice(match.index + match[0].length)) &&
         periods.some(({ afterAmount }) => afterAmount.test(clause.slice(match.index + match[0].length))));
-      const preferenceQuestion = clause.endsWith("?") && (
-        /\byou\s+(?:prefer|want)\b/i.test(clause) ||
+      const preferenceQuestion = safeClause.endsWith("?") && (
+        /\byou\s+(?:prefer|want)\b/i.test(safeClause) ||
         /^\s*(?:which\s+(?:payment|option)|(?:monthly|yearly|weekly|quarterly)\s+or\s+(?:monthly|yearly|weekly|quarterly)\b)/i.test(clause)
       );
       if (!quotes.length && !unqualified && (!terms.length || (preferenceQuestion && !terms.some((term) => /[%=]/.test(term))))) continue;
