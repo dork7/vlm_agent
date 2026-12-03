@@ -1,6 +1,6 @@
 # Pilot adoption and stop/go decision (#41)
 
-**Proposed template. Requires owner sign-off before enrollment, launch, resumption or continuation.** Fill names, scope, dates and evidence in an authorized pilot review. Thresholds below are draft decision rules. Freeze them before the baseline starts.
+**Proposed, unsigned template.** Owner roles are listed below. Names and signatures are blank. Fill names, scope, dates and evidence in an authorized pilot review. Owner sign-off is required before enrollment, launch, resumption or continuation. Freeze the approved thresholds before the baseline starts.
 
 ## Scope and measurement
 

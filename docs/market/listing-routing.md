@@ -1,6 +1,6 @@
 # Listing-owner routing exercise (#34)
 
-**Synthetic tabletop.** Agents, listings, schedules and deadlines are fictional. The referenced Agent Bots spec links one Property Agent to each bot. Property Finder publishes responsiveness criteria and RabetCRM advertises timed reassignments. These sources give context for the exercise. [Agent Bots spec](https://github.com/dork7/vlm_agent/blob/3c1cd7f187f4117f079182638f40bed5c906a318/.scratch/realestate-agent-bots/spec.md) · [SuperAgent criteria](https://www.propertyfinder.ae/partnerhub/super-agent/) · [RabetCRM UAE guide](https://rabetcrm.com/en/brochure/ae)
+**Synthetic tabletop.** Agents, listings, schedules and deadlines are fictional. The roster outcomes are scripted expectations. Replay and buyer validation are pending. The referenced Agent Bots spec links one Property Agent to each bot. Property Finder publishes responsiveness criteria and RabetCRM advertises timed reassignments. These sources give context for the exercise. [Agent Bots spec](https://github.com/dork7/vlm_agent/blob/3c1cd7f187f4117f079182638f40bed5c906a318/.scratch/realestate-agent-bots/spec.md) · [SuperAgent criteria](https://www.propertyfinder.ae/partnerhub/super-agent/) · [RabetCRM UAE guide](https://rabetcrm.com/en/brochure/ae)
 
 | Roster and input (Dubai time) | Listing owner | Named fallback and unavailable agent | Office queue | Owner routing with timed escalation |
 | --- | --- | --- | --- | --- |

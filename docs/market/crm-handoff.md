@@ -1,6 +1,6 @@
 # CRM handoff contract (#29)
 
-**Synthetic proposal, v1.** Exercise the same viewing handoff through a restricted CSV queue and a simulated CRM adapter. All identifiers below are fictional. Read-only review of public documentation, 2026-12-03.
+**Provisional v1 choice: operator-acknowledged CSV.** The restricted CSV queue and simulated CRM adapter below are synthetic designs. All identifiers are fictional. Evidence is limited to a read-only review of public documentation on 2026-12-03 and the fixtures below.
 
 | Representative system | Evidence | Destination details to verify |
 | --- | --- | --- |
@@ -8,7 +8,7 @@
 | PropSpace | Broker plans advertise lead management, assignment, pooling and portal publishing. [Broker plans](https://www.propspace.com/pricing) | Supported lead import schema, writable fields, public write interface and sandbox access are unknown. |
 | RabetCRM | Vendor describes lead routing and viewing tracking. [UAE product guide](https://rabetcrm.com/en/brochure/ae) · [Viewing tracking](https://rabetcrm.com/en/features/viewing-tracking) | Supported import schema, writable viewing object, API/webhook behavior and sandbox access are unknown. |
 
-Compare the CSV with a **HubSpot developer test account** as a documented sandbox candidate. Vendor docs describe test accounts and a batch upsert by a unique property. A disposable deal per synthetic viewing would require a test pipeline, a unique `vlm_viewing_ref` property and provisioned custom fields. Actual tenant permission, field limits, object and owner mapping, and account access are pending. [Developer test accounts](https://developers.hubspot.com/developer-platform-basics) · [Object upsert reference](https://developers.hubspot.com/docs/api-reference/legacy/crm/objects/objects/batch/upsert-objects)
+A **HubSpot developer test account** is an untested sandbox candidate outside the required representative set of Close, PropSpace and RabetCRM. An allowed sandbox comparison has yet to be run. Vendor docs describe test accounts and a batch upsert by a unique property. A disposable deal per synthetic viewing would require a test pipeline, a unique `vlm_viewing_ref` property and provisioned custom fields. Actual tenant permission, field limits, object and owner mapping, and account access are pending. [Developer test accounts](https://developers.hubspot.com/developer-platform-basics) · [Object upsert reference](https://developers.hubspot.com/docs/api-reference/legacy/crm/objects/objects/batch/upsert-objects)
 
 | Meaning | Canonical CSV / JSON key | Validation and proposed test-account mapping |
 | --- | --- | --- |
@@ -59,4 +59,4 @@ Synthetic adapter request and receipt. These describe an internal fixture, with 
 
 Run the first row, a same-revision replay, a conflicting payload at the same revision, a stale requested revision, a row missing consent and a simulated lost receipt after a write. Expect one record, an unchanged replay receipt, manual review for the conflict, no regression on stale input, zero writes for missing consent, and a lookup by unique viewing key before retrying the uncertain write. A transport acknowledgement or batch success alone is insufficient: reconcile the specific record and revision before closing the handoff. Any concurrent writes or uncertain ordering need a single writer or verified revision protection.
 
-Start with operator-acknowledged CSV if it preserves all six fields and fits the desk's turnaround. Evaluate the test-account API only after owner approval and isolated access. Advance only if both lanes produce zero duplicate or unauthorized records, stale events never regress a viewing, and API trials reduce median operator time versus CSV across the same fixture runs. Confirm the chosen brokerage's real CRM system of record, permitted integration, reversible test writes and audit owner before proposing live use.
+Validate that the provisional CSV choice preserves all six fields and fits the desk's turnaround. Evaluate a test-account API only after owner approval and isolated access. Advance only if both lanes produce zero duplicate or unauthorized records, stale events never regress a viewing, and API trials reduce median operator time versus CSV across the same fixture runs. Confirm the chosen brokerage's real CRM system of record, permitted integration, reversible test writes and audit owner before proposing live use.

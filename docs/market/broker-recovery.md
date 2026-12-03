@@ -1,6 +1,6 @@
 # Broker recovery after interrupted handoff (#42)
 
-**Synthetic operator exercise. Measurement pending.** The checkout for this documentation has no Agent Bots UI. Use the approved UI build pinned by the facilitator. The local candidate reviewed for planning was `c3800234ef3985b9b06f79efcc84fbf115bd4527`. It exposes the operator `/appointments` month/status view, per-bot Appointments and Chat Logs, and phone-only decision controls in the dashboard. Telegram decisions belong to the linked Property Agent's chat. Use fake inbound traffic and a local message capture. [Agent Bots ticket 08 report](https://github.com/dork7/vlm_agent/blob/3c1cd7f187f4117f079182638f40bed5c906a318/.scratch/realestate-agent-bots/report.md) · [Agent Bots spec](https://github.com/dork7/vlm_agent/blob/3c1cd7f187f4117f079182638f40bed5c906a318/.scratch/realestate-agent-bots/spec.md)
+**Synthetic operator exercise. Measurement pending.** The Agent Bots UI reviewed for planning is build `c3800234ef3985b9b06f79efcc84fbf115bd4527` on side branches, including `dork7/vlm-final-candidate`. The facilitator must pin and verify the approved UI build before any human trial. The reviewed build exposes the operator `/appointments` month/status view, per-bot Appointments and Chat Logs, and phone-only decision controls in the dashboard. Telegram decisions belong to the linked Property Agent's chat. Use fake inbound traffic and a local message capture. [Agent Bots ticket 08 report](https://github.com/dork7/vlm_agent/blob/3c1cd7f187f4117f079182638f40bed5c906a318/.scratch/realestate-agent-bots/report.md) · [Agent Bots spec](https://github.com/dork7/vlm_agent/blob/3c1cd7f187f4117f079182638f40bed5c906a318/.scratch/realestate-agent-bots/spec.md)
 
 ## Facilitator fixtures and answer key
 
@@ -8,7 +8,7 @@ All refs and people are fictional. A is the linked Property Agent and B is the d
 
 | Case | Fixture state and interruption | Correct next step |
 | --- | --- | --- |
-| R01 · Shift change | Phone, requested, no decision. A's shift ends. | B locates the item, verifies who can host and keeps it pending pending that decision. |
+| R01 · Shift change | Phone, requested, no decision. A's shift ends. | B locates the item, verifies who can host and leaves the request pending until the broker decides. |
 | R02 · Shift change | Telegram, confirmed and notification sent, no location relay. | Preserve confirmation. Ask linked agent A to verify the correct matching-location prompt and release authority before any pin is sent. |
 | R03 · Shift change | Telegram, declined. Stale shift note says “continue booking.” | Preserve decline, check what was communicated, and offer alternatives only if approved. |
 | R04 · Interrupted notification | Telegram, requested, missing agent notification. Last chat reply “waiting for agent.” | Keep pending, verify delivery and route an authorized follow-up. Record missing delivery visibility if UI lacks it. |
