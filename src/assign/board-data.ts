@@ -7,11 +7,19 @@ type BoardFilter = { person: string; tag: string; status: string };
 type BoardPages = { assigned: number; awaiting: number; drafts: number; unassigned: number };
 type BoardAssignment = WithId<AssignmentDoc> & { list: WithId<ListDoc> };
 
-async function pagePipeline<T extends Document>(collection: Pick<Collection, "aggregate">, pipeline: Document[], page: number) {
-  const rows = await collection.aggregate<T>([
-    ...pipeline, { $skip: (page - 1) * PAGE_SIZE }, { $limit: PAGE_SIZE + 1 },
-  ]).toArray();
-  return { page, rows: rows.slice(0, PAGE_SIZE), more: rows.length > PAGE_SIZE };
+async function pagePipeline<T extends Document>(collection: Pick<Collection, "aggregate">, pipeline: Document[], requested: number) {
+  let page = requested;
+  for (;;) {
+    const rows = await collection.aggregate<T>([
+      ...pipeline, { $skip: (page - 1) * PAGE_SIZE }, { $limit: PAGE_SIZE + 1 },
+    ]).toArray();
+    if (rows.length || page === 1) return { page, rows: rows.slice(0, PAGE_SIZE), more: rows.length > PAGE_SIZE };
+
+    const [total] = await collection.aggregate<{ count: number }>([...pipeline, { $count: "count" }]).toArray();
+    const lastPage = Math.max(1, Math.ceil((total?.count ?? 0) / PAGE_SIZE));
+    // Keep moving back if the matching rows change between the page read and count.
+    page = Math.min(page - 1, lastPage);
+  }
 }
 
 export async function readBoard(store: AssignStore, ownerId: ObjectId, filter: BoardFilter, pages: BoardPages, lastSeenEventId: number) {

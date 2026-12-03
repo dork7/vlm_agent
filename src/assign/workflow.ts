@@ -449,8 +449,8 @@ export function registerWorkflow(app: FastifyInstance, ctx: AssignContext) {
     const filtered = Boolean(query.person || query.tag || query.status);
     const shown = (task: TaskDoc) => (!query.tag || task.tags.includes(query.tag)) && (!query.status || task.status === query.status);
     const pageQuery = Object.fromEntries(Object.entries({
-      ...query, assignedPage: String(pages.assigned), awaitingPage: String(pages.awaiting),
-      draftPage: String(pages.drafts), unassignedPage: String(pages.unassigned),
+      ...query, assignedPage: String(board.assigned.page), awaitingPage: String(board.awaiting.page),
+      draftPage: String(board.drafts.page), unassignedPage: String(board.unassigned.page),
     }).filter(([, value]) => value));
     const nav = (label: string, param: string, window: { page: number; more: boolean }) =>
       pageNav(label, "/assign", pageQuery, param, window.page, window.more);
