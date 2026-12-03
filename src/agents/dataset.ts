@@ -148,13 +148,25 @@ export function datasetRevision(dataset: DatasetDoc): string {
   return dataset.publicationId?.toHexString() ?? dataset.importedAt.toISOString();
 }
 
-/** A property mutation and a refresh of its Dataset must never commit against different mappings. */
+function isStandaloneTransactionRejection(error: unknown): boolean {
+  if (!(error instanceof MongoServerError)) return false;
+  // The driver wraps code 20 on write commands and preserves the server error in originalError.
+  const original: unknown = error.originalError;
+  const serverError = error.code === undefined && original instanceof MongoServerError ? original : error;
+  return serverError.code === 20 &&
+    serverError.codeName === "IllegalOperation" &&
+    serverError.message === "Transaction numbers are only allowed on a replica set member or mongos";
+}
+
+/** Guard a single Listing mutation against concurrent publication on transaction-capable servers. */
 export async function writeWorkspaceInventory<T>(
   store: AgentsStore,
   dataset: WithId<DatasetDoc>,
   write: (session?: ClientSession) => Promise<T>,
 ): Promise<T | null> {
   const marker = new ObjectId();
+  // Once the marker succeeds on any attempt, the transaction has been accepted and the write may have run.
+  let markerAccepted = false;
   try {
     return await inventoryTransaction(store, async (session) => {
       const result = await store.datasets.updateOne(
@@ -162,10 +174,11 @@ export async function writeWorkspaceInventory<T>(
         { $set: { workspaceWriteId: marker } },
         { session },
       );
+      markerAccepted = true;
       return result.matchedCount ? write(session) : null;
     });
   } catch (error) {
-    if (error instanceof MongoServerError && error.code === 20) return write();
+    if (!markerAccepted && isStandaloneTransactionRejection(error)) return write();
     throw error;
   }
 }
@@ -232,8 +245,9 @@ export async function importDataset(input: ImportInput): Promise<WithId<DatasetD
       return { ...doc, _id };
     });
   } catch (error) {
-    if (error instanceof MongoServerError && error.code === 20) {
-      throw new DatasetError("Dataset publication needs a MongoDB replica set or Atlas. The current Dataset is still available.", 503);
+    if (isStandaloneTransactionRejection(error)) {
+      const message = "Dataset publication needs a MongoDB replica set or Atlas.";
+      throw new DatasetError(existing ? `${message} The current Dataset is still available.` : message, 503);
     }
     throw error;
   }

@@ -1,8 +1,17 @@
 import { describe, expect, it, vi } from 'vitest';
-import { ObjectId } from 'mongodb';
+import { MongoNetworkError, MongoServerError, ObjectId } from 'mongodb';
 import { useMemoryMongo } from '../fakes/memory-mongo.ts';
 import { createAgentsStore, fixtureDir, fixtureDataset, mapping, csv } from './helpers.ts';
 import { availableListing, getListing, importDataset, parseDatasetText, searchListings, writeWorkspaceInventory } from '../../src/agents/dataset.ts';
+
+const transactionRejection = "Transaction numbers are only allowed on a replica set member or mongos";
+
+function wrappedServerError(originalError: MongoServerError): MongoServerError {
+  return new MongoServerError({
+    message: "This MongoDB deployment does not support retryable writes. Please add retryWrites=false to your connection string.",
+    originalError,
+  });
+}
 
 function barrier() {
   let resolve!: () => void;
@@ -12,6 +21,21 @@ function barrier() {
 
 describe('Dataset import and search', () => {
   const database = useMemoryMongo({ replicaSet: true });
+
+  it("propagates a transaction rejection from the property write without replaying it", async () => {
+    const store = createAgentsStore(database().db);
+    const dataset = { _id: new ObjectId(), name: "Workspace", sourceFile: "workspace.csv", mapping,
+      fields: Object.values(mapping), rowCount: 0, importedAt: new Date(), missingImages: [] };
+    await store.datasets.insertOne(dataset);
+    const failure = wrappedServerError(new MongoServerError({
+      code: 20, codeName: "IllegalOperation", message: transactionRejection,
+    }));
+    const write = vi.fn(async () => { throw failure; });
+
+    await expect(writeWorkspaceInventory(store, dataset, write)).rejects.toBe(failure);
+    expect(write).toHaveBeenCalledTimes(1);
+  });
+
   it('imports CSV, normalizes unit types, reports missing images, and keeps exact price/payment', async () => {
     const f = await fixtureDir();
     try {
@@ -252,6 +276,34 @@ describe('Dataset import and search', () => {
 describe("Dataset publication on a standalone server", () => {
   const database = useMemoryMongo();
 
+  it.each([
+    ["an unrelated illegal operation", new MongoServerError({ code: 20, codeName: "IllegalOperation", message: "Another illegal operation" })],
+    ["a wrapped unrelated illegal operation", wrappedServerError(new MongoServerError({
+      code: 20, codeName: "IllegalOperation", message: "Another illegal operation",
+    }))],
+    ["a wrapped transaction rejection with another code name", wrappedServerError(new MongoServerError({
+      code: 20, codeName: "OtherOperation", message: transactionRejection,
+    }))],
+    ["a wrapped transaction rejection without a code name", wrappedServerError(new MongoServerError({
+      code: 20, message: transactionRejection,
+    }))],
+    ["a validation error", new MongoServerError({ code: 121, message: "Document failed validation" })],
+    ["a duplicate key", new MongoServerError({ code: 11000, message: "Duplicate key" })],
+    ["a network error", new MongoNetworkError("Connection lost")],
+  ] as const)("propagates %s without attempting an untransactional property write", async (_label, failure) => {
+    const store = createAgentsStore(database().db);
+    const dataset = { _id: new ObjectId(), name: "Legacy", sourceFile: "legacy.csv", mapping,
+      fields: Object.values(mapping), rowCount: 0, importedAt: new Date(), missingImages: [] };
+    const update = vi.spyOn(store.datasets, "updateOne").mockRejectedValueOnce(failure);
+    const write = vi.fn(async () => true);
+    try {
+      await expect(writeWorkspaceInventory(store, dataset, write)).rejects.toBe(failure);
+      expect(write).not.toHaveBeenCalled();
+    } finally {
+      update.mockRestore();
+    }
+  });
+
   it("keeps legacy stock readable and refuses an unsafe import", async () => {
     const fixture = await fixtureDir();
     try {
@@ -265,8 +317,12 @@ describe("Dataset publication on a standalone server", () => {
       const old = await searchListings(store, datasetId, {});
       expect(old).toMatchObject([{ location: "Legacy Stock" }]);
       await fixture.write("replacement.csv", "area,type,rent,photos,terms\nNew Stock,1BHK,6200,,monthly");
-      await expect(importDataset({ store, datasetDir: fixture.dir, sourceFile: "replacement.csv", datasetId }))
-        .rejects.toMatchObject({ status: 503 });
+      const input = { store, datasetDir: fixture.dir, sourceFile: "replacement.csv" };
+      const publicationError = { status: 503, message: expect.stringContaining("needs a MongoDB replica set or Atlas") };
+      await expect(importDataset({ ...input, datasetId })).rejects.toMatchObject(publicationError);
+      await expect(importDataset(input)).rejects.toMatchObject(publicationError);
+      expect(await store.datasets.countDocuments()).toBe(1);
+      expect(await store.rows.countDocuments()).toBe(1);
       expect(await searchListings(store, datasetId, {})).toEqual(old);
     } finally {
       await fixture.cleanup();
