@@ -16,13 +16,15 @@ import { loadLiveKitConfig } from "./voice/config.ts";
 import { loadAssignConfig } from "./assign/config.ts";
 import { consoleMailer, resendMailer } from "./assign/mailer.ts";
 import { createAgents } from "./agents/index.ts";
+import { loadPilot, preparePilot } from "./agents/pilot.ts";
 import { dashboardCredentialsRequired } from "./dashboard/auth.ts";
 import { loadPropertyVoiceApi } from "./properties/voice-config.ts";
 
 async function main() {
-  let config, livekit, propertyVoice;
+  let config, livekit, propertyVoice, pilot;
   try {
     config = loadConfig(process.env);
+    pilot = loadPilot(process.env);
     livekit = loadLiveKitConfig(process.env);
     propertyVoice = loadPropertyVoiceApi(process.env);
   } catch (error) {
@@ -38,15 +40,17 @@ async function main() {
     process.exit(1);
   }
 
-  const database = await connectDatabase(config.mongo.uri, config.mongo.dbName);
+  const database = await connectDatabase(config.mongo.uri, pilot?.databaseName ?? config.mongo.dbName);
   const assignConfig = loadAssignConfig(process.env);
   if (assignConfig?.noLogin) console.warn("Task assignment is running in local no-login preview mode.");
-  const requireCredentials = config.dashboardRequireLogin || dashboardCredentialsRequired(config.host);
+  const requireCredentials = pilot !== undefined || config.dashboardRequireLogin || dashboardCredentialsRequired(config.host);
   if (requireCredentials) {
     const admins = await database.users.find({ isAdmin: true }).toArray();
-    if ((!admins.length && config.firstAdmin.password === DEFAULT_ADMIN.password) ||
+    if ((!pilot && !admins.length && config.firstAdmin.password === DEFAULT_ADMIN.password) ||
         admins.some((admin) => verifyPassword(admin, DEFAULT_ADMIN.password))) {
-      console.error("Set a strong ADMIN_PASSWORD for a new database, or change the existing default admin password in local preview before exposing the dashboard.");
+      console.error(pilot
+        ? "Replace the default password on every administrator in the pilot database before startup."
+        : "Set a strong ADMIN_PASSWORD for a new database, or change the existing default admin password in local preview before exposing the dashboard.");
       await database.close();
       process.exit(1);
     }
@@ -56,7 +60,15 @@ async function main() {
         "Set ADMIN_PASSWORD, or change the password on the local Users page.",
     );
   }
-  await ensureFirstAdmin(database, { ...config.firstAdmin, timezone: config.defaultTimezone });
+  try {
+    if (pilot) await preparePilot(pilot, database);
+    else await ensureFirstAdmin(database, { ...config.firstAdmin, timezone: config.defaultTimezone });
+  } catch (error) {
+    await database.close();
+    if (!(error instanceof ConfigError)) throw error;
+    console.error(error.message);
+    process.exit(1);
+  }
   // Before the first Reminder check, so Tasks saved before Reminders existed don't all get one at once.
   const backfill = await backfillReminderMarkers(database, config.defaultTimezone, new Date());
   if (backfill.markedReminded + backfill.leftToRemind > 0) {
@@ -84,7 +96,7 @@ async function main() {
     database,
     openRouter: config.openRouter,
     defaultTimezone: config.defaultTimezone,
-    datasetDir: process.env.DATASET_DIR?.trim() || "./dataset",
+    datasetDir: pilot?.datasetDir ?? (process.env.DATASET_DIR?.trim() || "./dataset"),
   });
   const bot = createTelegramBot(config.telegram.botToken, core);
   try {
@@ -96,6 +108,7 @@ async function main() {
   }
   const { mode } = config.telegram;
   const server = buildServer({
+    ...(pilot ? { pilot } : {}),
     ...(propertyVoice ? { propertyVoice: { config: propertyVoice, store: agents.store, defaultTimezone: config.defaultTimezone } } : {}),
     inventory: { items: loadSeedItems(), apiKey: config.inventory.apiKey },
     dashboard: {

@@ -1,5 +1,5 @@
-import { access } from "node:fs/promises";
-import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { constants } from "node:fs";
+import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { basename, extname, join, resolve, sep } from "node:path";
 import { MongoServerError, ObjectId, type AnyBulkWriteOperation, type ClientSession, type WithId } from "mongodb";
 import { createHash } from "node:crypto";
@@ -110,6 +110,18 @@ export function insideFolder(root: string, relative: string): string | null {
   return absolute === resolve(root) || absolute.startsWith(resolve(root) + sep) ? absolute : null;
 }
 
+/** Resolve a readable Dataset file while keeping links inside the Dataset directory. */
+export async function existingDatasetFile(root: string, relative: string): Promise<string | null> {
+  const path = insideFolder(root, relative);
+  if (!path) return null;
+  try {
+    const [directory, file] = await Promise.all([realpath(root), realpath(path)]);
+    return insideFolder(directory, file) && (await stat(file)).isFile() ? file : null;
+  } catch {
+    return null;
+  }
+}
+
 export type ImportInput = {
   store: AgentsStore;
   datasetDir: string;
@@ -187,8 +199,9 @@ export async function importDataset(input: ImportInput): Promise<WithId<DatasetD
   const { store, datasetDir, sourceFile, now = () => new Date() } = input;
   const existing = input.datasetId ? await store.datasets.findOne({ _id: input.datasetId }) : null;
   if (input.datasetId && !existing) throw new DatasetError("That Dataset does not exist.");
-  const path = insideFolder(datasetDir, sourceFile);
-  if (!path) throw new DatasetError("That file is outside the dataset folder.");
+  if (!insideFolder(datasetDir, sourceFile)) throw new DatasetError("That file is outside the dataset folder.");
+  const path = await existingDatasetFile(datasetDir, sourceFile);
+  if (!path) throw new DatasetError(`Could not read ${sourceFile} in the dataset folder.`);
   let text: string;
   try { text = await readFile(path, "utf8"); } catch { throw new DatasetError(`Could not read ${sourceFile} in the dataset folder.`); }
   const { fields, records } = parseDatasetText(text, sourceFile);
@@ -261,8 +274,7 @@ async function findMissingImages(datasetDir: string, rows: WithId<DatasetRowDoc>
     for (const image of row.images) {
       let exists = checks.get(image);
       if (exists === undefined) {
-        const path = insideFolder(datasetDir, image.startsWith("images/") ? image : join("images", image));
-        exists = !!path && await access(path).then(() => true, () => false);
+        exists = !!(await existingDatasetFile(datasetDir, image.startsWith("images/") ? image : join("images", image)));
         checks.set(image, exists);
       }
       if (!exists) missing.push({ row: row.index, path: image });
@@ -330,7 +342,15 @@ export async function saveUpload(datasetDir: string, filename: string, content: 
   const name = basename(filename).replace(/[^\w.\- ]/g, "_");
   if (![".csv", ".json"].includes(extname(name).toLowerCase())) throw new DatasetError("Datasets must be .csv or .json files.");
   await mkdir(datasetDir, { recursive: true });
-  await writeFile(join(datasetDir, name), content, "utf8");
+  try {
+    await writeFile(join(datasetDir, name), content, {
+      encoding: "utf8",
+      flag: constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW,
+    });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ELOOP") throw new DatasetError("Choose a file name without a symbolic link.");
+    throw error;
+  }
   return name;
 }
 

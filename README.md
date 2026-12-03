@@ -25,6 +25,8 @@ Startup fails with a message naming any missing required environment variable. W
 
 The dashboard at http://127.0.0.1:3000/tasks opens as the first admin in loopback preview. A non-loopback `HOST` requires HTTP Basic login. Set `DASHBOARD_REQUIRE_LOGIN=true` when exposing a loopback listener through a reverse proxy. Use HTTPS and change the default admin password before exposing it. Talk, Agents, Properties and Appointments require explicit credentials even on loopback.
 
+For an Agents pilot with a named operator allowlist and isolated MongoDB and Dataset storage, follow the [pilot setup](docs/worklog/agents-pilot-access.md).
+
 ## Task Assignment pilot
 
 New Owners on the hosted pilot sign in at `/assign/login` after an administrator adds their email to the comma-separated `ASSIGN_ALLOWED_EMAILS` setting and redeploys the service. The first successful magic-link login creates the account. An empty allowlist closes new signup. Existing Owners retain access, so review accounts already in the pilot database before launch. Removing an email from the allowlist only withdraws approval to create a new account.

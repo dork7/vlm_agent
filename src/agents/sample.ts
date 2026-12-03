@@ -1,6 +1,5 @@
-import { access, readFile } from "node:fs/promises";
-import { join } from "node:path";
-import { DatasetError, importDataset } from "./dataset.ts";
+import { readFile } from "node:fs/promises";
+import { DatasetError, existingDatasetFile, importDataset } from "./dataset.ts";
 import { DEFAULT_PERSONA, type AgentsStore } from "./types.ts";
 
 export const SAMPLE_FILE = "sample-listings.csv";
@@ -14,8 +13,9 @@ const PLACEHOLDER_TOKEN = "000000:replace-me-in-the-console";
  */
 export async function seedSampleData(store: AgentsStore, datasetDir: string, env: NodeJS.ProcessEnv = process.env): Promise<void> {
   if ((await store.bots.estimatedDocumentCount()) > 0) return;
-  if (!(await access(join(datasetDir, SAMPLE_FILE)).then(() => true, () => false))) return;
-  const guide = await readFile(join(datasetDir, "sample-guide.md"), "utf8").catch(() => "");
+  if (!(await existingDatasetFile(datasetDir, SAMPLE_FILE))) return;
+  const guidePath = await existingDatasetFile(datasetDir, "sample-guide.md");
+  const guide = guidePath ? await readFile(guidePath, "utf8").catch(() => "") : "";
   try {
     const dataset = await importDataset({ store, datasetDir, sourceFile: SAMPLE_FILE, name: "Sample listings" });
     const at = new Date();
