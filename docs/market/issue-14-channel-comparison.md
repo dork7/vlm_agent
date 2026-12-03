@@ -4,7 +4,7 @@
 
 ## Controlled inquiry
 
-Use synthetic customer `channel-demo-01` and listing fixture ID `sample-listings:3` in both journeys. The ID points to the third data row of the shipped sample CSV, Marina Promenade, Dubai Marina, 2BHK. The CSV has no ID column. Use the imported listing's generated ID if setting up the fixture in a seeded environment. [Shipped sample dataset](https://github.com/dork7/vlm_agent/blob/c3800234ef3985b9b06f79efcc84fbf115bd4527/dataset/sample-listings.csv)
+Use synthetic customer `channel-demo-01` and listing fixture ID `sample-listings:3` in both journeys. The ID points to the third data row of the shipped sample CSV, Marina Promenade, Dubai Marina, 2BHK. The CSV has no ID column. Use the imported listing's generated ID if setting up the fixture in a seeded environment. [Shipped sample dataset](https://github.com/dork7/vlm_agent/blob/3c1cd7f187f4117f079182638f40bed5c906a318/dataset/sample-listings.csv)
 
 > “I’m interested in the two-bedroom Marina listing. Is it available, and could I view it tomorrow at 6 pm?”
 
