@@ -13,3 +13,9 @@ Manual archive continues to hide a Listing. `LISTING_MAX_AGE_DAYS` takes a posit
 The text Agent and SIP property tools check eligibility for search and new viewing requests. The text Agent also checks the cards again before returning them. When a search finds no current match, customers get an offer to consult a Property Agent. Current alternatives may appear with a label. The offer does not create a follow-up record or promise a match or callback. Existing Appointments remain accessible and an exact booking replay retains its original outcome.
 
 Synthetic MongoDB tests exercise the inclusive cutoff, an offset timestamp, stale and withdrawn rows, missing and invalid dates, expiry during response composition, and SIP idempotency. All three new workflow tests failed against `origin/main`: refresh preserved the active status on an edited row, an expired card was returned, and SIP search returned both ineligible rows. All three passed with the patch. Verification used local fixtures and synthetic data.
+
+## Review follow-up (2026-12-04)
+
+- README now documents `LISTING_MAX_AGE_DAYS`: what happens when it is unset, how the opt-in limit works, and which `updated_at` formats count.
+- The SIP API still returns `unavailable_property_or_time` for a Listing that is not current. No existing code covers stale Listings, and this one already covered missing Listings before #18. The `followUp` field marks the freshness case.
+- No change to the timestamps. The voice API reads `now()` once per request. The text Agent's final recheck runs later than the search on purpose, so it catches Listings that expire while the reply is being written. Reading the time again can only drop cards, never add them.

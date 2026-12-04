@@ -72,6 +72,15 @@ On standalone MongoDB, the workspace can add, edit, archive or restore one Listi
 
 Dataset imports and re-imports require a transaction-capable MongoDB deployment, such as Atlas or a local replica set. Publication commits the mapped Dataset and its Listings together. An interrupted transaction leaves the previous inventory available. If another import publishes first, reload the Dataset and retry with the intended file. A standalone database can serve existing Listings and Appointments and returns a configuration error for imports. [MongoDB transaction requirements](https://www.mongodb.com/docs/manual/core/transactions-production-consideration/)
 
+### Listing freshness
+
+Customer search and new viewing requests, on Telegram and by phone, read two raw source columns: `status` and `updated_at`. Existing Appointments are not affected.
+
+- **`LISTING_MAX_AGE_DAYS` unset (default):** No age check applies. Rows with status `withdrawn` or `stale` are hidden, along with archived and source-withdrawn rows. Exports without these columns behave as before.
+- **`LISTING_MAX_AGE_DAYS=<positive whole number>` (opt-in):** A Listing qualifies only when `status` is `active` and `updated_at` falls between now minus that many 24-hour days (inclusive) and now. The timestamp must look like `2026-12-01T09:30:00Z` or `2026-12-01T13:30:00.000+04:00`: an ISO 8601 date and time to the second, optional milliseconds, and `Z` or a `±HH:MM` offset. Rows with a missing, date-only, offset-less or future timestamp do not qualify.
+
+When nothing current matches, the customer is offered a Property Agent availability check. The phone API returns `422 unavailable_property_or_time` with a `followUp` message for a viewing on a Listing that is not current. On re-import, the incoming `status` and `updated_at` replace older values on Listings edited in the workspace.
+
 Open **Appointments** for the monthly schedule in your dashboard timezone. It includes existing Telegram requests and new phone requests, with channel and status on each entry. Confirm or decline phone requests in the calendar. Telegram requests continue through the linked Property Agent's buttons and location relay.
 
 ### Inbound phone setup
