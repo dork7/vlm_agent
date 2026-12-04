@@ -1,4 +1,5 @@
-import { argon2Sync, createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { promisify } from "node:util";
+import { argon2, createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
 export const randomToken = (bytes = 32) => randomBytes(bytes).toString("base64url");
 export const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -22,15 +23,20 @@ export function verifyJwt(token: string, secret: string, now: Date): { sub: stri
       ? { sub: p.sub, exp: p.exp, ...(typeof p.sid === "string" ? { sid: p.sid } : {}) } : null;
   } catch { return null; }
 }
-export function hashPassword(password: string): string {
+const derive = promisify(argon2);
+const PASSWORD_PARAMS = { parallelism: 1, tagLength: 32, memory: 19456, passes: 2 };
+export const MAX_PASSWORD = 128;
+export async function hashPassword(password: string): Promise<string> {
   const salt = randomBytes(16);
-  const key = argon2Sync("argon2id", { message: password, nonce: salt, parallelism: 1, tagLength: 32, memory: 19456, passes: 2 });
+  const key = await derive("argon2id", { ...PASSWORD_PARAMS, message: password, nonce: salt });
   return `argon2id:${salt.toString("base64url")}:${key.toString("base64url")}`;
 }
-export function verifyPassword(password: string, stored: string): boolean {
+export async function verifyPassword(password: string, stored: string): Promise<boolean> {
   const [algorithm, encodedSalt, encodedKey] = stored.split(":");
   if (algorithm !== "argon2id" || !encodedSalt || !encodedKey) return false;
   const key = Buffer.from(encodedKey, "base64url");
-  const actual = argon2Sync("argon2id", { message: password, nonce: Buffer.from(encodedSalt, "base64url"), parallelism: 1, tagLength: key.length, memory: 19456, passes: 2 });
+  const salt = Buffer.from(encodedSalt, "base64url");
+  if (key.length !== 32 || salt.length !== 16) return false;
+  const actual = await derive("argon2id", { ...PASSWORD_PARAMS, message: password, nonce: salt });
   return timingSafeEqual(key, actual);
 }

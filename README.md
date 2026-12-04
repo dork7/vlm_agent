@@ -25,6 +25,17 @@ Startup fails with a message naming any missing required environment variable. W
 
 The dashboard at http://127.0.0.1:3000/tasks opens as the first admin in loopback preview. A non-loopback `HOST` requires HTTP Basic login. Set `DASHBOARD_REQUIRE_LOGIN=true` when exposing a loopback listener through a reverse proxy. Use HTTPS and change the default admin password before exposing it. Talk, Agents, Properties and Appointments require explicit credentials even on loopback.
 
+## Task Assignment pilot
+
+New Owners on the hosted pilot sign in at `/assign/login` after an administrator adds their email to the comma-separated `ASSIGN_ALLOWED_EMAILS` setting and redeploys the service. The first successful magic-link login creates the account. An empty allowlist closes new signup. Existing Owners retain access, so review accounts already in the pilot database before launch. Removing an email from the allowlist only withdraws approval to create a new account.
+
+1. On the hosted service set `NODE_ENV=production`, `PUBLIC_URL` to the external HTTPS origin, and `ASSIGN_JWT_SECRET` to an independent secret of at least 32 characters. Set `SIGNUP_MODE=allowlist` or leave it unset. Replace any old `SIGNUP_MODE=open` setting before deploying. Supply `RESEND_API_KEY` and `MAIL_FROM` with a verified sender, and configure `ASSIGN_TRUST_PROXY` for the actual ingress if the app sits behind a trusted proxy.
+2. After deploying, use designated test addresses to verify that an approved address receives a usable link and a new, unapproved address receives the same page without mail or an account. Check that two clients behind hosted ingress use separate throttle buckets.
+
+Loopback development defaults to open signup when the public origin and bind address are both loopback and `NODE_ENV` is outside production. For the optional no-login preview, set `ASSIGN_NO_LOGIN=true` and open the exact loopback `PUBLIC_URL`.
+
+Per-Owner caps on Tasks, Lists and People are deferred while the pilot gathers usage data. Each week, the pilot operator uses read-only MongoDB access to count live rows by `ownerId` in `ta_tasks`, `ta_lists` and `ta_people`. Filter on `deletedAt: { $exists: false }` and split Tasks by `kind` to distinguish Templates from List copies. Record the distributions, highest Owner counts and total collection storage trends without exporting email addresses or task content. Use those trends to revisit caps after the pilot. The per-List task limit, pagination and retention still apply.
+
 ## Voice page (optional)
 
 A User can talk with a voice assistant on the dashboard's **Voice** page. It runs on LiveKit and models on this machine: whisper.cpp hears, and an OpenAI-compatible server such as LocalAI thinks (`VOICE_LLM_MODEL`) and speaks (`VOICE_TTS_MODEL`). What is said there is not saved as Notes or Tasks (ADR 0009).

@@ -8,15 +8,19 @@ import { openAssignStore } from "../../src/assign/store.ts";
 import type { Mail } from "../../src/assign/mailer.ts";
 import { Writable } from "node:stream";
 import { purgeOld } from "../../src/assign/housekeeping.ts";
+import { addTasks } from "../../src/assign/mutations.ts";
+import { PAGE_SIZE } from "../../src/assign/pagination.ts";
 import { createRateLimiter } from "../../src/assign/rate-limit.ts";
 
 describe("Task assignment workflow", () => {
   let mongo: MongoMemoryServer, client: MongoClient, db: Db, app: ReturnType<typeof Fastify>, serverAddress: string | undefined;
   const mail: string[] = [];
+  let clock: Date;
   beforeAll(async () => { mongo = await MongoMemoryServer.create(); client = await MongoClient.connect(mongo.getUri()); });
   beforeEach(async () => {
+    clock = new Date();
     mail.length = 0; serverAddress = undefined; db = client.db(`workflow_${crypto.randomUUID()}`); app = Fastify({ logger: false });
-    await app.register(assignRoutes, { db, config: loadAssignConfig({ PUBLIC_URL: "http://assign.test", RESEND_API_KEY: "re_fixture", MAIL_FROM: "test@assign.test", ASSIGN_JWT_SECRET: "x".repeat(32) })!, mailer: { send: async (m: Mail) => { mail.push(m.text); } } });
+    await app.register(assignRoutes, { db, config: loadAssignConfig({ PUBLIC_URL: "http://127.0.0.1", ASSIGN_JWT_SECRET: "x".repeat(32) })!, mailer: { send: async (m: Mail) => { mail.push(m.text); } }, now: () => clock });
     await app.ready();
   });
   afterEach(async () => { await app.close(); });
@@ -136,6 +140,7 @@ describe("Task assignment workflow", () => {
     await Promise.all([app.inject({ method: "POST", url: `${url}/view`, headers: { "user-agent": "Mozilla/5.0 Chrome" } }), app.inject({ method: "POST", url: `${url}/view`, headers: { "user-agent": "Mozilla/5.0 Chrome" } })]);
     expect((await store.assignments.findOne({ _id: assignment._id }))!.viewCount).toBe(2);
     expect(await store.events.countDocuments({ kind: "assignment.opened" })).toBe(1);
+    expect((await store.views.find({ assignmentId: assignment._id }).toArray()).map((row) => row.occurrences)).toEqual([2]);
     await owner.post(`/assign/lists/${list._id}/remove`, { taskId: task._id.toHexString() });
     const stale = await postForm(`${url}/tasks/${task._id}/status`, "status=done");
     expect(stale.statusCode).toBe(404);
@@ -180,24 +185,29 @@ describe("Task assignment workflow", () => {
     expect((await store.assignments.findOne({ _id: assignment._id }))!.viewCount).toBe(0);
     expect(await store.views.countDocuments({ assignmentId: assignment._id, counted: false })).toBe(2);
   });
-  it("replays later events and resets an unknown event ID", async () => {
+  it("replays scoped opaque IDs, accepts legacy cursors and resets out-of-scope cursors", async () => {
     const owner = browser(); await owner.login("owner@example.com");
+    const other = browser(); await other.login("other@example.com");
     await owner.post("/assign/tasks", { title: "First" });
     const store = await openAssignStore(db);
-    const first = (await store.events.findOne({ kind: "task.create" }))!.seq;
+    const first = (await store.events.findOne({ kind: "task.create" }))!;
+    await other.post("/assign/tasks", { title: "Other account task" });
     await owner.post("/assign/tasks", { title: "Second" });
-    const second = (await store.events.find({ kind: "task.create" }).sort({ seq: -1 }).limit(1).next())!.seq;
+    const second = (await store.events.findOne({ ownerId: first.ownerId, kind: "task.create", seq: { $gt: first.seq } }))!;
+    const foreign = (await store.events.findOne({ ownerId: { $ne: first.ownerId }, kind: "task.create" }))!;
     const read = async (lastId: string) => {
       const stream = await openStream("/assign/events", { cookie: owner.cookie(), "last-event-id": lastId });
       try { return await stream.readUntil("data:", 3); } finally { stream.close(); }
     };
-    const replay = await read(String(first));
-    expect(replay).toContain(`id: ${second}`);
-    expect(replay).not.toContain(`id: ${first}`);
+    const replay = await read(first.cursor!);
+    expect(replay).toContain(`id: ${second.cursor}`);
+    expect(replay).not.toMatch(/"seq"|id: \d/);
+    expect(replay).not.toContain(foreign.cursor);
+    expect(await read(String(first.seq))).toContain(`id: ${second.cursor}`);
+    expect(await read(foreign.cursor!)).toContain("event: reset");
     expect(await read("999999")).toContain("event: reset");
-    const account = (await store.owners.findOne({ email: "owner@example.com" }))!;
-    await store.events.insertMany(Array.from({ length: 501 }, (_, i) => ({ ownerId: account._id, seq: second + i + 1, kind: "bulk", createdAt: new Date() })));
-    expect(await read(String(first))).toContain("event: reset");
+    await store.events.insertMany(Array.from({ length: 501 }, (_, i) => ({ ownerId: first.ownerId, seq: second.seq + i + 1, kind: "task.edit", createdAt: new Date() })));
+    expect(await read(first.cursor!)).toContain("event: reset");
   });
   it("sends a live revoke to an open assignee stream", async () => {
     const owner = browser(); await owner.login("owner@example.com");
@@ -216,16 +226,21 @@ describe("Task assignment workflow", () => {
       expect((await stream.reader.read()).done).toBe(true);
     } finally { stream.close(); }
   });
-  it("purges only expired tokens and old views, twice safely", async () => {
+  it("purges only expired tokens, old views and old events, twice safely", async () => {
     const store = await openAssignStore(db), now = new Date("2026-11-12T00:00:00Z");
     const ownerId = new ObjectId(), assignmentId = new ObjectId();
     const view = (days: number) => ({ ownerId, assignmentId, viewedAt: new Date(now.getTime() - days * 86_400_000), userAgent: "Chrome", browser: "Chrome", deviceType: "desktop", counted: true });
     await store.views.insertMany([view(91), view(89)]);
+    await store.events.insertMany([
+      { ownerId, seq: 1, kind: "list.create", createdAt: view(91).viewedAt },
+      { ownerId, seq: 2, kind: "list.create", createdAt: view(89).viewedAt },
+    ]);
     await store.loginTokens.insertMany([{ email: "a@x.com", tokenHash: "old", expiresAt: new Date(now.getTime() - 1000) }, { email: "b@x.com", tokenHash: "new", expiresAt: new Date(now.getTime() + 1000) }]);
     await store.refreshTokens.insertMany([{ ownerId, tokenHash: "old", family: "1", expiresAt: new Date(now.getTime() - 1000) }, { ownerId, tokenHash: "new", family: "2", expiresAt: new Date(now.getTime() + 1000) }]);
     const ctx = { store, config: loadAssignConfig({ PUBLIC_URL: "http://assign.test", RESEND_API_KEY: "re_fixture", MAIL_FROM: "test@assign.test", ASSIGN_JWT_SECRET: "x".repeat(32) })!, mailer: { send: async () => {} }, now: () => now, limiter: createRateLimiter(() => now) };
     await purgeOld(ctx); await purgeOld(ctx);
     expect(await store.views.countDocuments()).toBe(1);
+    expect((await store.events.find().toArray()).map((event) => event.seq)).toEqual([2]);
     expect(await store.loginTokens.countDocuments()).toBe(1);
     expect(await store.refreshTokens.countDocuments()).toBe(1);
   });
@@ -243,7 +258,10 @@ describe("Task assignment workflow", () => {
     await owner.post(`/assign/tasks/${tasks[0]!._id}/status`, { status: "done" });
     expect(await store.events.countDocuments({ listId: list._id, kind: "list.complete" })).toBe(2);
     expect((await owner.get("/assign")).body).toMatch(/Activity \([1-9]/);
-    await owner.get("/assign/feed");
+    const crossSite = await app.inject({ url: "/assign/feed", headers: { cookie: owner.cookie(), "sec-fetch-site": "cross-site" } });
+    expect(crossSite.statusCode).toBe(200);
+    expect((await owner.get("/assign")).body).toMatch(/Activity \([1-9]/);
+    await owner.post("/assign/feed/read", { event: String((await store.events.findOne({}, { sort: { seq: -1 } }))!.seq) });
     expect((await owner.get("/assign")).body).toContain("Activity (0 unread)");
   });
   it("refuses a 51st Task in a List", async () => {
@@ -258,7 +276,7 @@ describe("Task assignment workflow", () => {
     expect((await owner.post(`/assign/lists/${list._id}/add`, { taskId: tasks[50]!._id.toHexString() })).statusCode).toBe(400);
     expect((await store.lists.findOne({ _id: list._id }))!.taskCount).toBe(50);
   });
-  it("normalizes tags, escapes text, and requires a blocked reason", async () => {
+  it("normalizes tags, escapes text, and validates a blocked Note", async () => {
     const owner = browser(); await owner.login("owner@example.com");
     const title = "<script>alert(1)</script>";
     expect((await owner.post("/assign/tasks", { title, tags: " Move,move, URGENT " })).statusCode).toBe(303);
@@ -277,7 +295,7 @@ describe("Task assignment workflow", () => {
     expect((await store.tasks.findOne({ _id: task._id }))!.note).toBe("Need paint");
     expect((await owner.post("/assign/tasks", { title: "x".repeat(201) })).statusCode).toBe(400);
     await owner.post(`/assign/tasks/${task._id}/status`, { status: "done" });
-    expect((await owner.get(`/assign/tasks/${task._id}`)).body).toContain('value="open">Reopen');
+    expect((await owner.get(`/assign/tasks/${task._id}`)).body).toMatch(/<button[^>]*value="open"[^>]*>Reopen<\/button>/);
     const missing = await owner.get("/assign/tasks/000000000000000000000000");
     expect(missing.statusCode).toBe(404);
     expect(missing.headers["content-type"]).toContain("text/html");
@@ -350,12 +368,23 @@ describe("Task assignment workflow", () => {
     const store = await openAssignStore(db), account = (await store.owners.findOne({ email: "migration@example.com" }))!;
     const now = new Date();
     const legacy = db.collection("ta_tasks");
-    await legacy.insertMany(["both", "reason", "note", "neither"].map((title, index) => ({ ownerId: account._id, title, tags: [], instruction: "", note: index === 0 || index === 2 ? "old note" : "", ...(index < 2 ? { blockedReason: "old reason" } : {}), status: "open", createdAt: now, updatedAt: now })));
+    await legacy.insertMany(["both", "reason", "note", "neither"].map((title, index) => ({ ownerId: account._id, title, tags: [], instruction: "", note: index === 0 || index === 2 ? "old note" : "", ...(index < 2 ? { blockedReason: "old reason" } : {}), status: index < 2 ? "blocked" : "open", createdAt: now, updatedAt: now })));
+    const basic = { ownerId: account._id, tags: [], instruction: "", createdAt: now, updatedAt: now };
+    await legacy.insertMany([
+      { ...basic, title: "non-blocked", status: "open", note: "preserve", blockedReason: "obsolete" },
+      { ...basic, title: "length", status: "blocked", note: "N".repeat(1999), blockedReason: "long reason" },
+      { ...basic, title: "nullable", status: "blocked", note: null, blockedReason: "only reason" },
+    ]);
+    await db.collection("ta_migrations").deleteMany({});
     await openAssignStore(db); await openAssignStore(db);
     expect((await store.tasks.findOne({ title: "both" }))!.note).toBe("old reason\n\nold note");
     expect((await store.tasks.findOne({ title: "reason" }))!.note).toBe("old reason");
     expect((await store.tasks.findOne({ title: "note" }))!.note).toBe("old note");
     expect((await store.tasks.findOne({ title: "neither" }))!.note).toBe("");
+    expect((await store.tasks.findOne({ title: "non-blocked" }))!.note).toBe("preserve");
+    expect((await store.tasks.findOne({ title: "length" }))!.note).toHaveLength(2000);
+    expect((await store.tasks.findOne({ title: "nullable" }))!.note).toBe("only reason");
+    expect(await legacy.countDocuments({ blockedReason: { $exists: true } })).toBe(0);
     const task = (await store.tasks.findOne({ title: "neither" }))!;
     await store.tasks.updateOne({ _id: task._id }, { $set: { kind: "copy" } });
     expect((await owner.post(`/assign/tasks/${task._id}/status`, { status: "blocked" })).statusCode).toBe(303);
@@ -366,6 +395,7 @@ describe("Task assignment workflow", () => {
     const store = await openAssignStore(db), account = (await store.owners.findOne({ email: "kind@example.com" }))!;
     const now = new Date(), listId = new ObjectId();
     await db.collection("ta_tasks").insertMany([{ title: "listed", listId }, { title: "free" }].map(t => ({ ownerId: account._id, tags: [], instruction: "", note: "", status: "open", createdAt: now, updatedAt: now, ...t })));
+    await db.collection("ta_migrations").deleteMany({});
     await openAssignStore(db); await openAssignStore(db);
     const listed = (await store.tasks.findOne({ title: "listed" }))!, free = (await store.tasks.findOne({ title: "free" }))!;
     expect(listed.kind).toBe("copy"); expect(listed.listId).toEqual(listId);
@@ -455,7 +485,7 @@ describe("Task assignment workflow", () => {
       expect(panel).toMatch(/aria-labelledby=/);
       expect(panel).toMatch(/Sent[\s\S]*?Zed[\s\S]*?value="1" max="2"[\s\S]*?2 tasks/);
       expect(panel).toMatch(/Drafty[\s\S]*?Not shared[\s\S]*?value="0" max="1"[\s\S]*?1 task\b/);
-      expect(html).toContain("new EventSource");
+      expect(html).toContain('src="/assign/assets/live.js"');
     });
   });
   it("creates and assigns selected Tasks, then tags additions and shows removals", async () => {
@@ -482,7 +512,7 @@ describe("Task assignment workflow", () => {
     const first = await owner.post(`/assign/lists/${list._id}/link`);
     expect(first.statusCode).toBe(200);
     const url = (first.json() as { url: string }).url;
-    expect(url).toMatch(/^http:\/\/assign\.test\/l\/[A-Za-z0-9]{10}$/);
+    expect(url).toMatch(/^http:\/\/127\.0\.0\.1\/l\/[A-Za-z0-9]{10}$/);
     const again = await owner.post(`/assign/lists/${list._id}/link`);
     expect((again.json() as { url: string }).url).toBe(url);
     expect(await store.assignments.countDocuments({ listId: list._id })).toBe(1);
@@ -571,7 +601,7 @@ describe("Task assignment workflow", () => {
     await owner.post(`/assign/tasks/${(await copyFor(store, task))._id}/status`, { status: "done" });
     expect((await owner.get("/assign/tasks")).body).not.toContain("Overdue");
     const invalid = await owner.post("/assign/tasks", { title: "Bad", deadlineDate: "2020-99-99" });
-    expect(invalid.statusCode).toBe(400); expect(invalid.body).toContain("data-reopen"); expect(invalid.body).toContain("Bad");
+    expect(invalid.statusCode).toBe(400); expect(invalid.body).toContain('aria-invalid="true"'); expect(invalid.body).toContain("Bad");
   });
 
   describe("Add Task dialog and Deadline", () => {
@@ -606,11 +636,14 @@ describe("Task assignment workflow", () => {
       }
       expect(await store.tasks.countDocuments({ title: "Nope" })).toBe(0);
     });
-    it("reopens the dialog with the entered input and the error", async () => {
+    it("keeps invalid input and names the failing field in the quick-add form", async () => {
       const owner = browser(); await owner.login("reopen@example.com");
       const res = await owner.post("/assign/tasks", { title: "Keep me", tags: "a, b", instruction: "Do it", deadlineDate: "2099-02-30" });
       expect(res.statusCode).toBe(400);
-      expect(res.body).toContain("data-reopen"); expect(res.body).toContain("Invalid Deadline");
+      expect(res.body).toContain("<title>Error: Tasks");
+      expect(res.body).toContain('aria-invalid="true" aria-describedby="form-error" autofocus');
+      expect(res.body).toContain("Enter a valid deadline date");
+      expect(res.body.match(/role="alert" id="form-error"/g)).toHaveLength(1);
       for (const kept of ['value="Keep me"', 'value="a, b"', ">Do it</textarea>", 'value="2099-02-30"']) expect(res.body).toContain(kept);
     });
     it("shows the Deadline as one instant to Assignee and Owner, Overdue only while not Done", async () => {
@@ -619,6 +652,16 @@ describe("Task assignment workflow", () => {
       for (const body of [(await app.inject({ method: "GET", url: link })).body, await ownerRow()]) expect(body).toContain("Overdue");
       await owner.post(`/assign/tasks/${task._id}/status`, { status: "done" });
       for (const body of [(await app.inject({ method: "GET", url: link })).body, await ownerRow()]) expect(body).not.toContain("Overdue");
+    });
+    it("marks an unfinished Task overdue when the clock crosses its deadline", async () => {
+      clock = new Date("2099-03-04T09:29:59Z");
+      const { task, link } = await dueTask({ deadlineDate: "2099-03-04", deadlineTime: "09:30", timezoneOffset: "0" });
+      const before = await app.inject(link);
+      expect(before.body).not.toContain("badge overdue");
+      clock = new Date("2099-03-04T09:30:01Z");
+      const after = await app.inject(link);
+      const row = after.body.match(new RegExp(`<article id="task-${task._id}"[\\s\\S]*?</article>`))?.[0];
+      expect(row).toContain("badge overdue");
     });
     it("marks an Overdue Task in the collapsed summary and the board row, never a Done one", async () => {
       const { owner, task, link, ownerRow } = await dueTask();
@@ -632,7 +675,7 @@ describe("Task assignment workflow", () => {
     it("shows one Note box that Blocked posts along with, with no hidden second Note", async () => {
       const { link } = await dueTask();
       const body = (await app.inject({ method: "GET", url: link })).body;
-      expect(body).toContain('<button name="status" value="blocked">Blocked</button>');
+      expect(body).toMatch(/<button name="status" value="blocked" aria-label="Block [^"]+">Blocked<\/button>/);
       expect(body).not.toContain("<div data-block-note");
       expect(body.match(/>Note<\/label>/g)).toHaveLength(1);
     });
@@ -650,7 +693,12 @@ describe("Task assignment workflow", () => {
       const after = (await store.tasks.findOne({ _id: task._id }))!;
       expect(after.deadline!.toISOString()).toBe("2099-05-06T08:00:00.000Z"); expect(after.title).toBe("Due");
       expect((await app.inject({ method: "GET", url: link })).body).not.toMatch(/name="deadline/);
-      await owner.post(`/assign/tasks/${task._id}/edit`, base);
+      await owner.post(`/assign/tasks/${task._id}/edit`, { ...base, title: "Renamed" });
+      expect((await store.tasks.findOne({ _id: task._id }))!.deadline!.toISOString()).toBe("2099-05-06T08:00:00.000Z");
+      await owner.post(`/assign/tasks/${task._id}/edit`, { ...base, clearDeadline: "1", deadlineDate: "2099-05-06", deadlineTime: "08:00" });
+      expect((await store.tasks.findOne({ _id: task._id }))!.deadline).toBeUndefined();
+      await owner.post(`/assign/tasks/${task._id}/edit`, { ...base, deadlineDate: "2099-05-06", deadlineTime: "08:00" });
+      await owner.post(`/assign/tasks/${task._id}/edit`, { ...base, deadlineDate: "", deadlineTime: "" });
       expect((await store.tasks.findOne({ _id: task._id }))!.deadline).toBeUndefined();
     });
   });
@@ -707,7 +755,7 @@ describe("Task assignment workflow", () => {
       expect(mine.text()).toContain("New Task added: Extra A");
       expect(ownerStream.text()).toContain("New Task added: Extra A");
       const stored = (await store.events.findOne({ kind: "list.add", listId: list._id }))!;
-      expect(mine.text()).toContain(`id: ${stored.seq}\n`);
+      expect(mine.text()).toContain(`id: ${stored.cursor}\n`);
       await new Promise(r => setTimeout(r, 200));
       for (const stream of [sibling, theirs, otherOwner]) expect(stream.text()).not.toContain("New Task added");
       expect(await store.events.countDocuments({ kind: "list.add" })).toBe(1);
@@ -748,7 +796,7 @@ describe("Task assignment workflow", () => {
     it("lets Blocked be posted as a plain form submit", async () => {
       const scene = await assigned();
       const page = await scene.assigneePage();
-      expect(page).toContain('<button name="status" value="blocked">Blocked</button>');
+      expect(page).toMatch(/<button name="status" value="blocked" aria-label="Block [^"]+">Blocked<\/button>/);
       expect(page.match(/>Note<\/label>/g)).toHaveLength(1);
     });
     it("reopens a Done Task in one click, from the collapsed row, and clears the completed List", async () => {
@@ -771,7 +819,8 @@ describe("Task assignment workflow", () => {
         if (status === "done") await scene.assigneePost("done", "");
         const { summary, body } = rowParts(await scene.assigneePage());
         expect(summary).toContain("Pack books");
-        for (const hidden of ["badge", "Deadline", "Use small boxes", "move"]) expect(summary).not.toContain(hidden);
+        expect(summary).toContain(status === "blocked" ? "Blocked" : "Done");
+        for (const hidden of ["Deadline", "Use small boxes", "move"]) expect(summary).not.toContain(hidden);
         for (const shown of ["Use small boxes", "move", "Deadline"]) expect(body).toContain(shown);
       }
       expect(await scene.assigneePage()).toContain("Need paint");
@@ -784,7 +833,7 @@ describe("Task assignment workflow", () => {
       expect(tid).not.toBeNull();
       expect(html).toMatch(/<details class="list-row" id="list-([0-9a-f]{24})" data-drop-list="\1" data-add-url="\/assign\/lists\/\1\/add"/);
       expect(html).toContain("data-drop-templates");
-      expect(html).toMatch(/<li class="copy-item [a-z]+" draggable="true" data-drag-copy="[0-9a-f]{24}" data-remove-url="\/assign\/lists\/[0-9a-f]{24}\/remove"/);
+      expect(html).toMatch(/<li class="copy-item [a-z]+" id="task-[0-9a-f]{24}" draggable="true" data-drag-copy="[0-9a-f]{24}" data-remove-url="\/assign\/lists\/[0-9a-f]{24}\/remove"/);
       expect(html).toContain('name="taskIds"');
     });
     it("shows a Template as one row with checkbox, title and list count, keeping its details off the board", async () => {
@@ -793,7 +842,7 @@ describe("Task assignment workflow", () => {
       const html = await scene.ownerPage();
       const loose = html.slice(html.indexOf('<li class="tpl-row"', html.indexOf("Loose task") - 600));
       const row = loose.slice(0, loose.indexOf("</li>"));
-      expect(row).toMatch(/<input type="checkbox" name="taskIds"[^>]*>[\s\S]*Select Loose task/);
+      expect(row).toMatch(/<input aria-label="Select Loose task" type="checkbox" name="taskIds"/);
       expect(row).toContain("Loose task"); expect(row).toContain("in 0 lists");
       expect(html).not.toContain("Secret detail");
     });
@@ -1163,7 +1212,7 @@ describe("Task assignment workflow", () => {
       expect(html).toMatch(/<form[^>]*action="\/assign\/tasks"[^>]*>[\s\S]*?<input[^>]*name="title"/);
       const templates = section(html, "templates-panel");
       expect(templates).toContain("Quick one");
-      expect(templates).toMatch(/<input type="checkbox" name="taskIds" value="[0-9a-f]{24}" form="select-tasks">/);
+      expect(templates).toMatch(/<input aria-label="Select Quick one" type="checkbox" name="taskIds" value="[0-9a-f]{24}" form="select-tasks">/);
       expect(templates).toContain("in 0 lists");
     });
     it("lists only Templates on the left and counts the Lists each one is in", async () => {
@@ -1229,7 +1278,7 @@ describe("Task assignment workflow", () => {
     const made = await owner.post("/assign/lists", { name: "", taskIds: both, link: "1" });
     expect(made.statusCode).toBe(200);
     const body = made.json() as { url: string; listId: string };
-    expect(body.url).toMatch(/^http:\/\/assign\.test\/l\/[A-Za-z0-9]{10}$/);
+    expect(body.url).toMatch(/^http:\/\/127\.0\.0\.1\/l\/[A-Za-z0-9]{10}$/);
     const first = (await store.lists.findOne({ _id: new ObjectId(body.listId) }))!;
     expect(first.name).toBe("List 1"); expect(first.taskCount).toBe(2);
     expect(await store.tasks.countDocuments({ listId: first._id, kind: "copy" })).toBe(2);
@@ -1250,12 +1299,207 @@ describe("Task assignment workflow", () => {
   });
   it("shows the select-and-share bar with Create list & copy link, Add to existing and Clear", async () => {
     const { owner } = await seedTasks("bar3@example.com", ["Mop"]);
+    const empty = (await owner.get("/assign/tasks")).body;
+    expect(empty).toContain("No Lists yet. Create one first.");
+    expect(empty).toContain('role="status" aria-live="polite"');
+    await owner.post("/assign/lists", { name: "Existing List" });
     const page = (await owner.get("/assign/tasks")).body;
     expect(page).toContain("Create list &amp; copy link"); expect(page).toContain("Add to existing"); expect(page).toContain("Clear");
     expect(page).toContain("Create list &amp; copy link button");
     expect(page).not.toContain("tap Add to List");
   });
   describe("review fixes", () => {
+    it("pages Templates, List cards, Board sections and People without crossing Owner scope", async () => {
+      const owner = browser(); await owner.login("paged@example.com");
+      const outsider = browser(); await outsider.login("outsider@example.com");
+      await outsider.post("/assign/tasks", { title: "Other Tenant Only", tags: "crew" });
+      const store = await openAssignStore(db);
+      const account = (await store.owners.findOne({ email: "paged@example.com" }))!;
+      const ownerId = account._id;
+      const padding = (number: number) => String(number).padStart(3, "0");
+      const at = new Date("2026-01-01T00:00:00Z");
+      const total = PAGE_SIZE + 3;
+      const names = Array.from({ length: total }, (_, i) => padding(i + 1));
+      const people = names.map(name => ({ _id: new ObjectId(), ownerId, name: `Worker ${name}`, nameLower: `worker ${name}` }));
+      const drafts = names.map(name => ({ _id: new ObjectId(), ownerId, name: `Draft ${name}`, status: "draft" as const, createdAt: at, taskCount: 0 }));
+      const assigned = names.map(name => ({ _id: new ObjectId(), ownerId, name: `Assigned ${name}`, status: "active" as const, createdAt: at, taskCount: 1 }));
+      await store.tasks.insertMany(names.map(name => ({ ownerId, title: `Template ${name}`, kind: "template", status: "open",
+        tags: ["crew"], instruction: "", note: "", createdAt: at, updatedAt: at })));
+      await store.lists.insertMany([...drafts, ...assigned]);
+      await store.people.insertMany(people);
+      await store.assignments.insertMany(assigned.map((list, index) => ({ ownerId, listId: list._id, personId: people[index]!._id,
+        active: true, code: `J${String(index).padStart(9, "0")}`, viewCount: 0 })));
+      await store.tasks.insertMany(assigned.map((list, index) => ({ ownerId, listId: list._id, title: `Copy ${names[index]}`,
+        kind: "copy", status: "done", tags: ["crew"], instruction: "", note: "", createdAt: at, updatedAt: at })));
+
+      const first = (await owner.get("/assign/tasks?tag=CREW")).body;
+      expect(first).toContain(`Template ${padding(total)}`);
+      expect(first).not.toContain("Template 001");
+      expect(first).not.toContain("Other Tenant Only");
+      expect(first).toContain('aria-label="Templates pagination"');
+      const second = (await owner.get("/assign/tasks?tag=crew&templatePage=2&listPage=2")).body;
+      expect(second).toContain("Template 001");
+      expect(second).not.toContain(`Template ${padding(total)}`);
+      expect(second).toContain(`Draft ${padding(total)}`);
+      expect(second).toContain("tag=crew&amp;");
+      const focused = (await owner.get(`/assign/tasks?list=${assigned.at(-1)!._id}`)).body;
+      expect(focused).toMatch(new RegExp(`id="list-${assigned.at(-1)!._id}" open`));
+
+      const board = (await owner.get("/assign?tag=crew&status=done&assignedPage=2")).body;
+      expect(board).toContain(`Assigned ${padding(total)}`);
+      expect(board).toContain(`Copy ${padding(total)}`);
+      expect(board).not.toContain("Assigned 001");
+      expect(board).toContain("tag=crew&amp;status=done");
+      const loose = (await owner.get("/assign?tag=crew&unassignedPage=2")).body;
+      expect(loose).toContain("Template 001");
+      expect(loose).not.toContain(`Template ${padding(total)}`);
+      const peoplePage = (await owner.get("/assign/people?page=2")).body;
+      expect(peoplePage).toContain(`Worker ${padding(total)}`);
+      expect(peoplePage).not.toContain("Worker 001");
+      expect((await owner.get(`/assign?person=${people.at(-1)!._id}`)).body).toContain(`Assigned ${padding(total)}`);
+    });
+
+    it("retries an interrupted removal from the persisted Task tombstone", async () => {
+      const { owner, store, tid } = await seedTasks("recover-removal@example.com", ["Interrupted"]);
+      const created = await owner.post("/assign/lists", { name: "Repair", taskIds: await tid("Interrupted"), link: "1" });
+      const { listId } = created.json() as { listId: string };
+      const list = (await store.lists.findOne({ _id: new ObjectId(listId) }))!;
+      const task = (await store.tasks.findOne({ listId: list._id }))!;
+      await store.tasks.updateOne({ _id: task._id }, { $set: { deleteReason: "removed", deletedAt: clock } });
+      expect((await store.lists.findOne({ _id: list._id }))?.taskCount).toBe(1);
+
+      const path = `/assign/lists/${listId}/remove`;
+      expect((await owner.post(path, { taskId: String(task._id) })).statusCode).toBe(303);
+      expect((await owner.post(`/assign/tasks/${task._id}/delete`)).statusCode).toBe(303);
+      const repaired = await store.lists.findOne({ _id: list._id });
+      expect(repaired?.taskCount).toBe(0);
+      expect(repaired?.removedTasks).toEqual([{ taskId: task._id, title: task.title, removedAt: clock }]);
+      expect(await store.events.countDocuments({ listId: list._id, taskId: task._id, kind: "list.remove" })).toBe(1);
+    });
+
+    it("compensates a Task addition when the List update succeeds but acknowledgement fails", async () => {
+      const { owner, store, tid } = await seedTasks("recover-insert@example.com", ["Original", "Candidate"]);
+      const created = await owner.post("/assign/lists", { name: "Recover Add", taskIds: await tid("Original"), link: "1" });
+      const { listId } = created.json() as { listId: string };
+      const list = (await store.lists.findOne({ _id: new ObjectId(listId) }))!;
+      const copy = (await store.tasks.findOne({ listId: list._id }))!;
+      await owner.post(`/assign/tasks/${copy._id}/status`, { status: "done" });
+      const completedAt = (await store.lists.findOne({ _id: list._id }))?.completedAt;
+      const config = loadAssignConfig({ PUBLIC_URL: "http://assign.test", RESEND_API_KEY: "re_fixture", MAIL_FROM: "test@assign.test", ASSIGN_JWT_SECRET: "x".repeat(32) })!;
+      const ctx = { store, config, now: () => clock, mailer: { send: async () => {} }, limiter: createRateLimiter(() => clock) };
+      const update = store.lists.updateOne.bind(store.lists);
+      const fail = vi.spyOn(store.lists, "updateOne").mockImplementationOnce(async (...args) => {
+        await update(...args);
+        throw new Error("fixture lost acknowledgement");
+      });
+      try {
+        await expect(addTasks(ctx, list.ownerId, list, [new ObjectId(await tid("Candidate"))])).rejects.toThrow("fixture lost acknowledgement");
+      } finally {
+        fail.mockRestore();
+      }
+      expect(await store.tasks.find({ listId: list._id }).project({ title: 1 }).toArray()).toEqual([{ _id: copy._id, title: "Original" }]);
+      expect(await store.lists.findOne({ _id: list._id })).toMatchObject({ taskCount: 1, completedAt });
+      await store.lists.updateOne({ _id: list._id }, { $set: { taskCount: 0 } });
+      const retry = await owner.post(`/assign/lists/${list._id}/add`, { taskId: await tid("Original") });
+      expect(retry.statusCode).toBe(303);
+      expect(await store.lists.findOne({ _id: list._id })).toMatchObject({ taskCount: 1, completedAt });
+    });
+
+    it("keeps edit and List inputs with specific validation feedback", async () => {
+      const { owner, tid } = await seedTasks("form-feedback@example.com", ["Original"]);
+      const taskId = await tid("Original");
+      const edit = await owner.post(`/assign/tasks/${taskId}/edit`, {
+        title: "Keep this title", tags: "a,b,c,d,e,f", instruction: "Keep this note",
+      });
+      expect(edit.statusCode).toBe(400);
+      expect(edit.body).toContain("Enter up to 5 tags, with at most 30 characters per tag.");
+      expect(edit.body).toContain('value="Keep this title"');
+      expect(edit.body).toContain('value="a,b,c,d,e,f" aria-invalid="true"');
+      const list = await owner.post("/assign/lists", { name: "x".repeat(81), person: "Jordan Example" });
+      expect(list.statusCode).toBe(400);
+      expect(list.body).toContain("Enter a List name of 1 to 80 characters.");
+      expect(list.body).toContain('value="Jordan Example"');
+    });
+
+    it("confirms the current link before replacing it", async () => {
+      const { owner, store } = await seedTasks("confirm-assignment@example.com", []);
+      await owner.post("/assign/lists", { name: "Site handover", person: "Jordan" });
+      const list = (await store.lists.findOne({ name: "Site handover" }))!;
+      const previous = (await store.assignments.findOne({ listId: list._id, active: true }))!;
+      const url = `/assign/lists/${list._id}/assign`;
+      const confirm = await owner.get(url);
+      expect(confirm.body).toContain("The current link will stop working.");
+      expect(confirm.body).toContain(`name="previousLink" value="${previous._id}"`);
+      expect((await owner.post(url, { person: "Taylor", previousLink: String(previous._id) })).statusCode).toBe(303);
+      expect((await owner.post(url, { person: "Morgan", previousLink: String(previous._id) })).statusCode).toBe(409);
+      expect(await store.assignments.countDocuments({ listId: list._id, active: true })).toBe(1);
+      expect(await store.people.countDocuments({ name: "Morgan" })).toBe(0);
+    });
+
+    it("applies overlapping add, remove and delete submissions once", async () => {
+      const { owner, store, tid } = await seedTasks("parallel-writes@example.com", ["Base", "Extra"]);
+      const made: { listId: string } = (await owner.post("/assign/lists", { name: "Parallel", taskIds: await tid("Base"), link: "1" })).json();
+      const listId = new ObjectId(made.listId);
+      const extra = await tid("Extra");
+      const add = () => owner.post(`/assign/lists/${listId}/add`, { taskIds: extra });
+      expect((await Promise.all([add(), add()])).map((response) => response.statusCode)).toEqual([303, 303]);
+      const copy = (await store.tasks.findOne({ listId, templateId: new ObjectId(extra) }))!;
+      expect(await store.events.countDocuments({ listId, kind: "list.add" })).toBe(1);
+      expect((await store.lists.findOne({ _id: listId }))?.taskCount).toBe(2);
+
+      const remove = () => owner.post(`/assign/lists/${listId}/remove`, { taskId: String(copy._id) });
+      const erase = () => owner.post(`/assign/tasks/${copy._id}/delete`);
+      expect((await Promise.all([remove(), erase(), remove()])).every((response) => response.statusCode === 303)).toBe(true);
+      const list = (await store.lists.findOne({ _id: listId }))!;
+      expect(list.taskCount).toBe(await store.tasks.countDocuments({ listId, deletedAt: { $exists: false } }));
+      expect(list.taskCount).toBe(1);
+      expect(list.removedTasks).toMatchObject([{ taskId: copy._id }]);
+      expect(await store.events.countDocuments({ listId, kind: "list.remove" })).toBe(1);
+      expect((await store.tasks.findOne({ _id: copy._id }))?.addedToListAt).toBeUndefined();
+      expect((await remove()).statusCode).toBe(303);
+      expect(await store.events.countDocuments({ listId, kind: "list.remove" })).toBe(1);
+    });
+
+    it("uses the submitted status precondition and accepts Done with an existing long Note", async () => {
+      const { owner, store, tid } = await seedTasks("status-race@example.com", ["Race"]);
+      await owner.post("/assign/lists", { name: "Race List", taskIds: await tid("Race"), person: "Pat" });
+      const copy = (await store.tasks.findOne({ kind: "copy", title: "Race" }))!;
+      const path = `/assign/tasks/${copy._id}/status`;
+      const responses = await Promise.all([
+        owner.post(path, { status: "done", previousStatus: "open" }),
+        owner.post(path, { status: "blocked", previousStatus: "open", note: "Line\r\n".repeat(399) }),
+      ]);
+      expect(responses.map((response) => response.statusCode).sort()).toEqual([303, 400]);
+      expect(await store.events.countDocuments({ taskId: copy._id, kind: "task.status" })).toBe(1);
+      await store.tasks.updateOne({ _id: copy._id }, { $set: { status: "blocked", note: "n".repeat(2020) } });
+      const done = await owner.post(path, { status: "done", previousStatus: "blocked", returnTo: "1" });
+      expect(done.headers.location).toContain(`#task-${copy._id}`);
+      expect((await store.tasks.findOne({ _id: copy._id }))?.note).toHaveLength(2020);
+      const event = await store.events.findOne({ taskId: copy._id, kind: "task.status", fromValue: "blocked" });
+      expect(event?.toValue).toBe("done");
+    });
+
+    it("closes the signed-out Owner stream and keeps a replacement link open during replay", async () => {
+      const { owner, store, tid } = await seedTasks("replace-link@example.com", ["Task"]);
+      await owner.post("/assign/lists", { name: "Replace", taskIds: await tid("Task"), person: "Pat" });
+      const list = (await store.lists.findOne({ name: "Replace" }))!;
+      const original = await activeCode(store, list._id);
+      const last = (await store.events.findOne({ listId: list._id, kind: "list.create" }))!.seq;
+      const before = await openStream(`/l/${original}/events`);
+      const ownerEvents = await openStream("/assign/events", { cookie: owner.cookie() });
+      try {
+        await owner.post(`/assign/lists/${list._id}/assign`, { person: "Sam" });
+        expect(await before.readUntil("event: revoked")).toContain("event: revoked");
+        const code = await activeCode(store, list._id);
+        const after = await openStream(`/l/${code}/events`, { "last-event-id": String(last) });
+        try {
+          expect(await after.readUntil("assignment.create")).not.toContain("event: revoked");
+          await owner.post("/assign/logout");
+          expect(await ownerEvents.readUntil("event: reauthenticate")).toContain("event: reauthenticate");
+          expect((await ownerEvents.reader.read()).done).toBe(true);
+        } finally { after.close(); }
+      } finally { before.close(); ownerEvents.close(); }
+    });
     it("Board lists only never-used Templates as unassigned and counts copies", async () => {
       const { owner, tid } = await seedTasks("rf1@example.com", ["Mop", "Dust"]);
       let board = (await owner.get("/assign")).body; expect(board).toContain("Mop"); expect(board).toContain("Dust");
