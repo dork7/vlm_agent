@@ -173,6 +173,9 @@ describe("property workspace and voice handoff", () => {
     expect((await voiceSearch("Authored Harbour")).json()).toMatchObject({ properties: [{ id: String(harbour._id), location: "Authored Harbour" }] });
     const page = await app.inject({ url: `/properties?dataset=${dataset._id}&q=Manual+Harbour`, headers: operator });
     expect(page.body).toContain("Manual Harbour");
+    // Narrow screens: filter cells and selects may shrink below their intrinsic width instead of overflowing (#50).
+    expect(page.body).toContain(".workspace form.property-filters > div, .workspace form.property-filters select { min-width: 0; }");
+    expect(page.body).toMatch(/@media \(max-width: 600px\)[\s\S]*form\.property-filters > :first-child \{ grid-column: 1 \/ -1; \}/);
     for (const url of ["/agents", "/agents/bots/new", `/agents/datasets/${dataset._id}`]) {
       expect((await app.inject({ url, headers: operator })).body).toContain('href="/voice"');
     }
@@ -368,6 +371,9 @@ describe("property workspace and voice handoff", () => {
       expect(botCalendar.body).toContain("Synthetic Caller (Phone)");
       expect(botCalendar.body).toContain("Phone requests are managed in");
       expect(botCalendar.body).not.toContain("customers cannot book");
+      const botPage = await app.inject({ url: `/agents/bots/${botId}`, headers: operator });
+      expect(botPage.body).toContain("Telegram viewing requests require a linked Property Agent.");
+      expect(botPage.body).not.toContain("customers cannot book");
       expect((await post(`/appointments/${a.id}/status`, { status: "declined" })).statusCode).toBe(409);
       expect((await app.inject({ url: "/appointments?month=2026-12", headers: operator })).body).not.toContain("Synthetic Caller");
     } finally {
