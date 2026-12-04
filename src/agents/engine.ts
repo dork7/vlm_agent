@@ -3,7 +3,7 @@ import type { Tool } from "../llm/openrouter.ts";
 import { instantToWallClock, todayIn, formatInstant } from "../time.ts";
 import { parseViewingTime } from "./appointments.ts";
 import { currentListing, getListing, listingFollowUp, listingFreshness, searchListings, toListing } from "./dataset.ts";
-import { checkListingQuotes } from "./quotes.ts";
+import { asksPaymentTerms, checkListingQuotes, formatListingRent } from "./quotes.ts";
 import type { AgentChatMessage, AgentLlm } from "./llm.ts";
 import { ACTIVE_APPOINTMENT_STATES, DELIVERY_KINDS, type AgentBotDoc, type AgentsStore, type AppointmentDoc, type DatasetDoc, type Listing } from "./types.ts";
 
@@ -24,8 +24,6 @@ export type ChatReply = { text: string; listings: Listing[] };
 
 const MAX_HISTORY = 20;
 const MAX_ROUNDS = 6;
-
-const asksPaymentTerms = (text: string) => /\b(?:payment\s+terms?|how\s+(?:do|can)\s+i\s+pay|payment\s+options?)\b/i.test(text);
 
 export class EngineError extends Error {}
 
@@ -104,12 +102,13 @@ export function createEngine(options: EngineOptions) {
       const shown = m.listingIds.flatMap((id) => {
         const l = listings.get(String(id));
         if (!l) return [];
-        return [`id ${l.id}: ${l.location}, ${l.unitType}, ${l.priceText}, ${l.payment}`];
+        return [`id ${l.id}: ${l.location}, ${l.unitType}, ${formatListingRent(l.priceText)}, ${l.payment}`];
       });
       const text = shown.length === m.listingIds.length ? m.text : "[One or more Listings shown in this turn are no longer current.]";
       return { role: "assistant", content: shown.length ? `${text}\n[Listings shown with this reply: ${shown.join(" | ")}]` : text };
     });
-    return { messages, listings };
+    const lastCards = recent.findLast((message) => message.role === "bot" && message.listingIds.length)?.listingIds;
+    return { messages, listings, lastCardId: lastCards?.length === 1 ? String(lastCards[0]) : undefined };
   }
 
   const forLlm = (l: Listing) => ({ id: l.id, location: l.location, unit_type: l.unitType, price: l.priceText, payment: l.payment, details: Object.fromEntries(Object.entries(l.data).filter(([k]) => !/image|photo|picture/i.test(k))) });
@@ -125,7 +124,10 @@ export function createEngine(options: EngineOptions) {
       sort: args.sort === "price_desc" ? ("price_desc" as const) : ("price_asc" as const),
     };
     const window = freshness();
-    const find = async (f: typeof filters) => (await searchListings(store, bot.datasetId!, { ...f, limit: limit + skip.size }, window)).filter((l) => !skip.has(l.id)).slice(0, limit);
+    const find = async (f: typeof filters) => (await searchListings(store, bot.datasetId!, { ...f, limit: limit + skip.size }, window))
+      .filter((l) => !skip.has(l.id))
+      .slice(0, limit)
+      .map((listing) => ({ ...listing, priceText: formatListingRent(listing.priceText) }));
     const exact = await find(filters);
     if (exact.length) return { exactMatch: true, listings: exact, result: { count: exact.length, listings: exact.map(forLlm) } };
     const alternatives: Listing[] = [];
@@ -155,12 +157,11 @@ export function createEngine(options: EngineOptions) {
     const alreadyRequested = (appointment: AppointmentDoc) => ({ ok: true, status: appointment.state, note: "This request already exists." });
     const replay = replayKey && await store.appointments.findOne(replayKey);
     if (replay) return alreadyRequested(replay);
-    if (bot.propertyAgent.telegramId === null) return { ok: false, error: "Viewings cannot be booked yet: no Property Agent is linked to this bot. Tell the customer booking is unavailable right now." };
-    if (!bot.datasetId) return { ok: false, error: "No Dataset is connected." };
+    if (bot.propertyAgent.telegramId === null || !bot.datasetId) return { ok: false, error: "Viewing requests are unavailable right now." };
     const listing = listingId && await getListing(store, bot.datasetId, id, freshness());
     if (!listing) return { ok: false, error: listingFollowUp, unavailableListing: true };
     if (!(at instanceof Date)) return { ok: false, error: at.error };
-    if (at.getTime() <= now().getTime()) return { ok: false, error: "That time is in the past. Ask the customer for a future date and time." };
+    if (at.getTime() <= now().getTime()) return { ok: false, error: "That time is in the past. Please choose a future date and time." };
     const customer = { channel: input.channel, chatId: input.chatId, name: input.customerName ?? null };
     const activeKey = { ...customerKey, listingId, scheduledFor: at, state: { $in: ACTIVE_APPOINTMENT_STATES } };
     const appointmentId = new ObjectId();
@@ -178,7 +179,7 @@ export function createEngine(options: EngineOptions) {
         if (!saved) throw new Error("Appointment upsert returned no record.");
         if (!saved._id.equals(appointmentId)) return alreadyRequested(saved);
         try { await hooks?.appointmentRequested?.(saved, bot); } catch { /* delivery is tracked by the channel */ }
-        return { ok: true, status: "requested", note: `Request sent for ${formatInstant(at, defaultTimezone)}. It is waiting for the Property Agent to confirm; tell the customer so.` };
+        return { ok: true, status: "requested", note: `Your viewing request for ${formatInstant(at, defaultTimezone)} is waiting for the Property Agent to confirm.` };
       } catch (error) {
         if (!(error && typeof error === "object" && "code" in error && error.code === 11000)) throw error;
         const won = replayKey && await store.appointments.findOne(replayKey);
@@ -210,6 +211,7 @@ export function createEngine(options: EngineOptions) {
       const askedAt = now();
       let shown: Listing[] = [];
       let text: string | null = null;
+      const viewingResults: string[] = [];
       let exactMatch: boolean | undefined;
       let unavailableViewing = false;
       let requestedViewing = false;
@@ -233,6 +235,7 @@ export function createEngine(options: EngineOptions) {
             result = found.result;
           } else if (call.name === "book_appointment" && bot.datasetId) {
             const booking = await book(bot, input, args);
+            viewingResults.push(booking.note ?? booking.error);
             unavailableViewing ||= booking.unavailableListing === true;
             requestedViewing ||= booking.ok;
             result = booking;
@@ -250,13 +253,22 @@ export function createEngine(options: EngineOptions) {
         if (shown.length && !remaining.length) exactMatch = false;
         shown = remaining;
       }
-      const { valid, selected } = checkListingQuotes(text ?? "", input.text, [...context.listings.values()], locations, unitTypes);
-      if (!requestedViewing && (exactMatch === false || unavailableViewing)) {
+      const { valid, selected } = checkListingQuotes(text ?? "", input.text, [...context.listings.values()], locations, unitTypes, context.lastCardId);
+      const needsCurrentListing = !requestedViewing && (exactMatch === false || unavailableViewing);
+      const usePaymentAnswer = !valid || (viewingResults.length === 0 && shown.length < 2);
+      if (needsCurrentListing) {
         text = `${listingFollowUp}${shown.length ? " The cards show other current options." : ""}`;
-      } else if (!valid || (selected && asksPaymentTerms(input.text) && !selected.payment)) {
-        text = selected && !selected.payment
-          ? `The payment terms are not specified for this ${selected.unitType} in ${selected.location}. Please confirm them with the Property Agent.`
-          : "Sorry, I can only quote the price and payment terms shown for a specific listing. Tell me which listing you mean and I'll check it.";
+      } else if (usePaymentAnswer && selected && asksPaymentTerms(input.text)) {
+        const label = `${selected.unitType} in ${selected.location}`;
+        const rent = formatListingRent(selected.priceText);
+        text = selected.payment.trim()
+          ? `For this ${label}:${rent ? `\nRent: ${rent}` : ""}\nPayment terms: ${selected.payment}`
+          : `The payment terms are not specified for this ${label}. Please confirm them with the Property Agent.`;
+      } else if (!valid) {
+        text = "Sorry, I can only quote the price and payment terms shown for a specific listing. Tell me which listing you mean and I'll check it.";
+      }
+      if (!needsCurrentListing && !valid && viewingResults.length > 0) {
+        text = [...new Set(viewingResults), text].join("\n\n");
       }
       const finalText = (text ?? "").trim() || "Sorry, I couldn't work that out. Could you say it another way?";
       await store.messages.insertMany([

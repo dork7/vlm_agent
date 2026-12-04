@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { checkListingQuotes } from '../../src/agents/quotes.ts';
+import { asksPaymentTerms, checkListingQuotes } from '../../src/agents/quotes.ts';
 import type { Listing } from '../../src/agents/types.ts';
 
 const marina: Listing = {
@@ -20,6 +20,30 @@ const units = ['2BHK', 'studio', '1BHK'];
 const valid = (listing: Listing, text: string) => checkListingQuotes(text, 'What does this Listing cost?', [listing], areas, units).valid;
 
 describe('Listing quote grounding', () => {
+  it.each([
+    ['Can I pay a visit to the Downtown studio?', false],
+    ['How can I pay a visit to the Downtown studio?', false],
+    ['Can I pay in four cheques?', true],
+    ['Can I pay monthly?', true],
+    ['How can I pay?', true],
+  ])('detects a payment question in %s', (question, expected) => {
+    expect(asksPaymentTerms(question)).toBe(expected);
+  });
+
+  it('requires a unique listing before quoting between otherwise identical listings', () => {
+    const other = { ...marina, id: 'other-marina', price: 9900, priceText: 'AED 9,900 / month' };
+    const listings = [marina, other];
+    expect(checkListingQuotes('The Marina 2BHK is AED 9,900 per month.', 'What is the Marina 2BHK rent?', listings, areas, units).valid).toBe(false);
+  });
+
+  it('keeps a shortened area name tied to the matching Dubai listing', () => {
+    const listings = [{ ...marina, location: 'Dubai Marina', unitType: 'studio' }, { ...downtown, location: 'Downtown Dubai' }];
+    const locations = listings.map(({ location }) => location);
+    const question = 'How much is the Marina studio?';
+    expect(checkListingQuotes('The Downtown Dubai studio is AED 4,000 per month.', question, listings, locations, units).valid).toBe(false);
+    expect(checkListingQuotes('The Dubai Marina studio is AED 9,800 per month.', question, listings, locations, units).valid).toBe(true);
+  });
+
   it.each([
     'Ejari fee AED 4,000', 'Broker fee AED 4,000', 'Agent fee AED 4,000', 'Commission is AED 4,000',
     'Chiller fee AED 4,000', 'AED 4,000 agency fee', '4,000 agency fee', 'AED 4,000 service charge',
