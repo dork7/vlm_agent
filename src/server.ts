@@ -7,21 +7,33 @@ import { agentsRoutes, type AgentsOptions } from "./agents/http.ts";
 import { propertyVoiceRoutes } from "./properties/voice-api.ts";
 import type { AgentsStore } from "./agents/types.ts";
 import type { PropertyVoiceApiConfig } from "./properties/voice-config.ts";
+import type { Pilot } from "./agents/pilot.ts";
 
 export function buildServer(options: {
   logger?: boolean;
   inventory: InventoryApiOptions;
   /** Present in webhook mode: the route a Channel posts its updates to. */
   webhook?: { path: string; handler: RouteHandlerMethod };
-  /** The Users' web dashboard, opening as the first admin without a login. */
+  /** The Users' web dashboard. */
   dashboard?: DashboardOptions;
   /** The realtime talking agent's local TTS and AI deps. */
   realtime?: RealtimeOptions;
   assign?: AssignOptions;
   /** The Agent Bots console, under /agents. */
   agents?: AgentsOptions;
+  pilot?: Pilot;
   propertyVoice?: { config: PropertyVoiceApiConfig; store: AgentsStore; defaultTimezone: string; now?: () => Date };
 }): FastifyInstance {
+  const { pilot } = options;
+  if (pilot && (
+    (options.dashboard && options.dashboard.database.db.databaseName !== pilot.databaseName) ||
+    (options.realtime && options.realtime.database.db.databaseName !== pilot.databaseName) ||
+    (options.agents && (options.agents.database.db.databaseName !== pilot.databaseName ||
+      options.agents.store.db !== options.agents.database.db || options.agents.datasetDir !== pilot.datasetDir)) ||
+    (options.propertyVoice && options.propertyVoice.store.db.databaseName !== pilot.databaseName)
+  )) {
+    throw new Error("Pilot routes must use the configured pilot database and Dataset directory.");
+  }
   const proxy = options.assign?.config.trustProxy ?? false;
   const trustProxy = typeof proxy === "number" ? (_address: string, hop: number) => hop < proxy : proxy;
   const server = Fastify({ trustProxy, logger: options.logger === false ? false : {
@@ -31,10 +43,10 @@ export function buildServer(options: {
   server.get("/health", async () => ({ status: "ok" }));
   server.register(inventoryRoutes, { prefix: "/inventory", ...options.inventory });
   if (options.webhook) server.post(options.webhook.path, options.webhook.handler);
-  if (options.dashboard) server.register(dashboardRoutes, options.dashboard);
-  if (options.realtime) server.register(realtimePlugin, options.realtime);
+  if (options.dashboard) server.register(dashboardRoutes, { ...options.dashboard, ...(pilot ? { pilot } : {}) });
+  if (options.realtime) server.register(realtimePlugin, { ...options.realtime, ...(pilot ? { pilot } : {}) });
   if (options.assign) server.register(assignRoutes, options.assign);
-  if (options.agents) server.register(agentsRoutes, { prefix: "/agents", ...options.agents, voicePage: options.dashboard?.voice !== undefined });
+  if (options.agents) server.register(agentsRoutes, { prefix: "/agents", ...options.agents, ...(pilot ? { pilot } : {}), voicePage: options.dashboard?.voice !== undefined });
   if (options.propertyVoice) server.register(propertyVoiceRoutes, options.propertyVoice);
   return server;
 }

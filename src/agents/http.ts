@@ -9,11 +9,12 @@ import { authenticate, challenge, crossOrigin } from "../dashboard/auth.ts";
 import { badRequest, field, notFound, parseId, type Form } from "../dashboard/http.ts";
 import type { Database, UserDoc } from "../db.ts";
 import { formatInstant } from "../time.ts";
-import { DatasetError, guessMapping, importDataset, insideFolder, parseDatasetText, saveUpload } from "./dataset.ts";
+import { DatasetError, existingDatasetFile, guessMapping, importDataset, parseDatasetText, saveUpload } from "./dataset.ts";
 import { activeListingIds } from "./appointments.ts";
 import type { Engine } from "./engine.ts";
 import type { BotManager } from "./telegram.ts";
 import { canRetryNotice, deliveryStatus, reconcileDelivery } from "./delivery.ts";
+import { isPilotOperator, type Pilot } from "./pilot.ts";
 import { APPOINTMENT_STATES, DEFAULT_PERSONA, DELIVERY_KINDS, FIELD_ROLES, type AgentBotDoc, type AgentsStore, type DeliveryKind, type FieldMapping } from "./types.ts";
 
 const VIEWS = fileURLToPath(new URL("./views/", import.meta.url));
@@ -30,6 +31,7 @@ export type AgentsOptions = {
   datasetDir: string;
   defaultTimezone: string;
   voicePage?: boolean;
+  pilot?: Pilot;
   now?: () => Date;
 };
 
@@ -59,13 +61,15 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
     if (request.method === "POST" && crossOrigin(request)) return reply.code(403).send("Open the console to submit this request.");
     const user = await authenticate(database, request.headers.authorization);
     if (!user) return challenge(reply);
-    if (!user.isAdmin) return reply.code(403).send("Only property workspace operators can access this page.");
+    if (options.pilot ? !isPilotOperator(user, options.pilot) : !user.isAdmin) {
+      return reply.code(403).send("Only property workspace operators can access this page.");
+    }
     request.user = user;
   });
 
   const page = async (reply: FastifyReply, view: string, data: Record<string, unknown>, code = 200) => {
     const html = await ejs.renderFile(`${VIEWS}${view}.ejs`, {
-      activeSection: "agents", viewer: reply.request.user, voicePage: options.voicePage === true, agentsPage: true,
+      activeSection: "agents", viewer: reply.request.user, voicePage: options.voicePage === true, agentsPage: true, pilot: options.pilot !== undefined,
       shown: (d: Date) => formatInstant(d, defaultTimezone), mask: maskToken, errors: [] as string[], ...data,
     });
     return reply.code(code).type("text/html; charset=utf-8").send(html);
@@ -78,7 +82,13 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
   const statusOf = (bot: AgentBotDoc & { _id: ObjectId }) => manager?.status(bot._id) ?? { state: bot.enabled ? "running" : "stopped" as const };
 
   async function datasetFiles() {
-    try { return (await readdir(datasetDir)).filter((f) => [".csv", ".json"].includes(extname(f).toLowerCase())).sort(); } catch { return []; }
+    try {
+      const names = (await readdir(datasetDir)).filter((name) => [".csv", ".json"].includes(extname(name).toLowerCase()));
+      const files = await Promise.all(names.map((name) => existingDatasetFile(datasetDir, name)));
+      return names.filter((_name, index) => files[index]).sort();
+    } catch {
+      return [];
+    }
   }
 
   // ---- Bots ----
@@ -318,7 +328,9 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
     let fields = dataset.fields;
     let fileError = "";
     try {
-      const parsed = parseDatasetText(await readFile(insideFolder(datasetDir, dataset.sourceFile) ?? "", "utf8"), dataset.sourceFile);
+      const path = await existingDatasetFile(datasetDir, dataset.sourceFile);
+      if (!path) throw new DatasetError("The source file could not be read.");
+      const parsed = parseDatasetText(await readFile(path, "utf8"), dataset.sourceFile);
       preview = parsed.records.slice(0, 10);
       fields = parsed.fields;
     } catch (error) {
@@ -377,10 +389,13 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
   app.get<{ Params: { "*": string } }>("/files/*", async (request, reply) => {
     const relative = request.params["*"];
     const type = IMAGE_TYPES[extname(relative).toLowerCase()];
-    const path = insideFolder(datasetDir, relative);
-    if (!type || !path || !relative.startsWith("images/")) return notFound(reply);
+    if (!type || !relative.startsWith("images/")) return notFound(reply);
+    const path = await existingDatasetFile(datasetDir, relative);
+    if (!path) return notFound(reply);
     try {
-      return reply.type(type).header("cache-control", "private, max-age=300").send(await readFile(path));
+      // Pilot access can be revoked at any time, so pilot image responses are never cached.
+      const cacheControl = options.pilot ? "private, no-store" : "private, max-age=300";
+      return reply.type(type).header("cache-control", cacheControl).send(await readFile(path));
     } catch {
       return notFound(reply);
     }
