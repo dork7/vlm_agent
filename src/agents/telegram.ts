@@ -1,10 +1,9 @@
-import { access } from "node:fs/promises";
 import { Bot, GrammyError, InlineKeyboard, InputFile, type Context } from "grammy";
 import type { Api } from "grammy";
 import { ObjectId } from "mongodb";
 import { formatInstant } from "../time.ts";
 import { transitionAppointment } from "./appointments.ts";
-import { insideFolder } from "./dataset.ts";
+import { existingDatasetFile } from "./dataset.ts";
 import { canRetryNotice, finishDelivery, startDelivery } from "./delivery.ts";
 import type { Engine } from "./engine.ts";
 import type { AgentBotDoc, AgentsStore, AppointmentDoc, DeliveryKind, Listing } from "./types.ts";
@@ -37,8 +36,8 @@ export async function sendListingCards(api: Pick<Api, "sendMessage" | "sendPhoto
     const caption = cardCaption(listing);
     const files: string[] = [];
     for (const image of listing.images.slice(0, 10)) {
-      const path = insideFolder(datasetDir, image);
-      if (path && (await access(path).then(() => true, () => false))) files.push(path);
+      const path = await existingDatasetFile(datasetDir, image);
+      if (path) files.push(path);
     }
     try {
       if (files.length === 0) await api.sendMessage(chatId, caption);
