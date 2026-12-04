@@ -6,18 +6,39 @@
       <h1><%= id ? "Edit property" : "Add property" %></h1>
       <p>Dataset <strong><%= dataset.name %></strong></p>
     </div>
-    <a class="action" href="/properties?dataset=<%= dataset._id %>">Back to properties</a>
   </header>
-  <form class="panel workspace-editor" method="post">
-    <% if (error) { %><p class="workspace-error" role="alert"><%= error %></p><% } %>
+  <form class="panel workspace-editor" method="post" data-pending="Saving property…">
+    <% const labels = new Map([[dataset.mapping.location, "Location"], [dataset.mapping.unit_type, "Unit type"],
+      [dataset.mapping.price, "Rent"], [dataset.mapping.payment, "Payment terms"], [dataset.mapping.images, "Image paths"]]);
+      if (titleField && !labels.has(titleField)) labels.set(titleField, "Property name");
+      const hints = new Map([[dataset.mapping.price, "Include the currency and rental period, for example AED 9,500 / month."],
+        [dataset.mapping.images, "Use paths relative to the image folder. Separate multiple paths with a vertical bar (|)."]]);
+      const order = [titleField, dataset.mapping.location, dataset.mapping.unit_type, dataset.mapping.price, dataset.mapping.payment];
+      const mainFields = [...new Set(order.filter((name) => name && dataset.fields.includes(name)))];
+      const extra = dataset.fields.filter((name) => !mainFields.includes(name));
+      const labelFor = (name) => labels.get(name) ?? name.replace(/[_-]+/g, " ").replace(/^./, (character) => character.toUpperCase());
+    %>
+    <% if (Object.keys(errors).length) { %>
+      <div class="workspace-error" role="alert" tabindex="-1" data-workspace-focus>
+        <h2>Check the highlighted fields</h2>
+        <ul><% for (const [name, error] of Object.entries(errors)) { %><li><a href="#property-field-<%= dataset.fields.indexOf(name) %>"><%= labelFor(name) %></a> · <%= error %></li><% } %></ul>
+      </div>
+    <% } %>
     <input type="hidden" name="dataset" value="<%= dataset._id %>">
     <input type="hidden" name="revision" value="<%= dataset.importedAt.toISOString() %>">
-    <% for (const [index, name] of dataset.fields.entries()) {
-      const required = name === dataset.mapping.location || name === dataset.mapping.unit_type;
-      const maximum = name === dataset.mapping.location ? 200 : name === dataset.mapping.unit_type ? 100 : 1200;
-    %>
-      <label for="property-field-<%= index %>"><%= name.replace(/_/g, " ") %><% if (!required) { %> <small>(optional)</small><% } %></label>
-      <input id="property-field-<%= index %>" name="field<%= index %>" value="<%= values[name] ?? "" %>" maxlength="<%= maximum %>" <%= required ? "required" : "" %>>
+    <h2>Listing details</h2>
+    <% const renderField = (name) => { %>
+      <%- include("property-field", { name, index: dataset.fields.indexOf(name), label: labelFor(name),
+        value: values[name], error: Object.hasOwn(errors, name) ? errors[name] : "", hint: hints.get(name),
+        required: name === dataset.mapping.location || name === dataset.mapping.unit_type,
+        maximum: name === dataset.mapping.location ? 200 : name === dataset.mapping.unit_type ? 100 : 1200 }) %>
+    <% }; %>
+    <div class="editor-fields"><% for (const name of mainFields) renderField(name); %></div>
+    <% if (extra.length) { %>
+      <details class="editor-extra"<% if (extra.some((name) => Object.hasOwn(errors, name))) { %> open<% } %>>
+        <summary>Additional dataset fields</summary>
+        <div class="editor-fields"><% for (const name of extra) renderField(name); %></div>
+      </details>
     <% } %>
     <div class="workspace-actions">
       <button class="primary"><%= id ? "Save changes" : "Create property" %></button>

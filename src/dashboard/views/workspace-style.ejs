@@ -34,7 +34,7 @@
     font-weight: 600; letter-spacing: -.01em;
   }
   .workspace h1 { font-size: clamp(2.4rem, 6vw, 4.25rem); margin: 4px 0 12px; line-height: 1.07; }
-  .workspace h2 { font-size: 1.5rem; margin: 0; }
+  .workspace h2 { font-size: 1.5rem; margin: 0; padding: 0; border: 0; }
   .workspace h3 { margin: 0; font-size: 1.2rem; }
   .workspace .eyebrow { color: var(--workspace-muted); text-transform: uppercase; letter-spacing: .04em; font-size: .875rem; margin: 0; }
   .workspace p, .workspace small { color: var(--workspace-muted); }
@@ -54,40 +54,70 @@
   .workspace .panel { background: var(--workspace-panel); border: 1px solid var(--workspace-line); border-radius: 16px; padding: 20px; }
   .workspace .empty { padding: 32px 20px; }
   .workspace form { margin: 0; }
-  .workspace .dataset-picker { justify-content: flex-start; align-items: end; margin-bottom: 24px; }
+  .workspace form.property-filters {
+    display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1.3fr) minmax(0, 1fr) auto;
+    max-width: none; align-items: end; margin-bottom: 24px; gap: 12px;
+  }
+  .workspace .property-filters label, .workspace .schedule-filter label { margin: 0 0 5px; }
+  .workspace .results-heading h2, .workspace .agenda h2 { display: flex; align-items: center; gap: 10px; }
   .workspace .workspace-editor { max-width: 44rem; }
   .workspace label { display: block; font-weight: 600; margin-top: 12px; }
-  .workspace input, .workspace textarea, .workspace select {
+  .workspace input, .workspace textarea, .workspace select, .workspace form.property-filters input {
     width: 100%; min-height: 44px; background: var(--workspace-panel); color: var(--workspace-ink);
     border: 1px solid var(--workspace-control-line); border-radius: 8px; padding: 8px 12px; font: inherit;
   }
   .workspace textarea { resize: vertical; }
   .workspace-editor .workspace-actions { margin-top: 24px; }
+  .workspace .editor-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 16px; }
+  .workspace .editor-field input { margin-top: 4px; }
+  .workspace .editor-field .field-help { display: block; }
+  .workspace .editor-extra { border-top: 1px solid var(--workspace-line); margin-top: 20px; }
+  .workspace summary { padding: 12px 0; min-height: 44px; cursor: pointer; font-weight: 600; }
+  .workspace .field-error { font-weight: 600; margin: 6px 0; }
+  .workspace [aria-invalid="true"] { border: 2px solid #c04d49; }
   .workspace .workspace-error { border-left: 4px solid #b13c39; padding-left: 12px; }
+  .workspace .workspace-notice { border: 1px solid var(--workspace-control-line); border-left: 4px solid var(--workspace-ink); padding: 12px 16px; border-radius: 8px; background: var(--workspace-panel); color: var(--workspace-ink); }
+  .workspace #workspace-pending:not(.visually-hidden) { grid-column: 1 / -1; margin: 0; }
   .workspace .cards { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%, 280px),1fr)); gap: 16px; }
   .workspace .listing { display: flex; flex-direction: column; gap: 12px; overflow-wrap: anywhere; }
   .workspace .listing p { margin: 0; white-space: pre-wrap; }
   .workspace .listing .workspace-actions { margin-top: auto; }
-  .workspace .listing-band { width: 48px; height: 8px; border-radius: 4px; background: #40b9bc; }
-  .workspace .listing:nth-child(3n+2) .listing-band { background: #fcc009; }
-  .workspace .listing:nth-child(3n) .listing-band { background: #ef7b1a; }
+  .workspace .listing-meta { display: flex; flex-wrap: wrap; gap: 8px; }
+  .workspace .listing .listing-price { color: var(--workspace-ink); font-weight: 650; }
   .workspace .pill { display: inline-block; width: fit-content; font-size: .8rem; font-weight: 600; padding: 4px 9px; border: 1px solid var(--workspace-line); border-radius: 99px; }
-  .workspace .calendar-grid { display: grid; grid-template-columns: repeat(7, minmax(0,1fr)); gap: 4px; }
+  .workspace .calendar-grid { display: grid; grid-template-columns: repeat(7, minmax(46px,1fr)); gap: 4px; overflow-x: auto; padding: 4px; }
+  .workspace .schedule-filter { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; margin-bottom: 20px; }
+  .workspace .schedule-layout { display: grid; grid-template-columns: minmax(300px, 1fr) minmax(0, 1.35fr); align-items: start; gap: 20px; }
+  .workspace .icon-action { min-width: 44px; }
   .workspace .weekday { padding: 4px 0; text-align: center; font-size: .8rem; color: var(--workspace-muted); }
   .workspace .calendar-day { display: grid; align-content: center; text-align: center; min-height: 46px; border: 1px solid var(--workspace-line); border-radius: 8px; }
-  .workspace .calendar-day a { display: grid; place-items: center; min-height: 44px; color: var(--workspace-ink); }
-  .workspace .calendar-day[aria-current="date"] { outline: 2px solid var(--workspace-ink); outline-offset: -3px; font-weight: 700; }
-  .workspace .calendar-day small { line-height: 1.2; }
-  .workspace .agenda { margin-top: 28px; }
+  .workspace .calendar-day a, .workspace .calendar-day time { display: grid; place-items: center; min-height: 44px; color: var(--workspace-ink); }
+  .workspace .calendar-day a { border-radius: 7px; box-shadow: inset 0 0 0 1px var(--workspace-control-line); }
+  .workspace .calendar-day [aria-current="date"] { outline: 2px solid var(--workspace-ink); outline-offset: -3px; font-weight: 700; }
+  .workspace .calendar-day small { font-size: .7rem; line-height: 1.2; }
+  .workspace .agenda { min-width: 0; }
   .workspace .agenda ul { list-style: none; padding: 0; display: grid; gap: 8px; }
   .workspace .agenda li { padding: 14px 16px; overflow-wrap: anywhere; }
   .workspace .agenda li:target { outline: 2px solid #3d66ff; }
   .workspace .agenda h3 { margin-bottom: 8px; }
   .workspace .agenda p { margin: 8px 0; }
   .workspace .agenda form { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  .workspace .appointment { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 12px; }
+  .workspace .appointment-time { font-variant-numeric: tabular-nums; font-weight: 650; }
+  .workspace .appointment .pill[data-state="requested"] { border-color: var(--workspace-control-line); }
+  @media (max-width: 850px) {
+    .workspace .schedule-layout { grid-template-columns: minmax(0, 1fr); }
+    .workspace form.property-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
   @media (max-width: 600px) {
-    body:has(.workspace) main { padding-top: 32px; }
+    body:has(.workspace) main { padding-top: 24px; }
+    body:has(.workspace) .app-header nav { gap: 0 16px; }
+    body:has(.workspace) .app-header nav a { display: flex; align-items: center; min-height: 44px; padding-block: 8px; }
+    body:has(.workspace) .app-header .theme-toggle { min-height: 44px; }
+    .workspace .workspace-hero { padding-bottom: 16px; margin-bottom: 16px; }
     .workspace .calendar-grid { gap: 2px; }
     .workspace .calendar-panel { padding: 10px; }
+    .workspace .editor-fields { grid-template-columns: minmax(0, 1fr); }
+    .workspace form.property-filters > :first-child { grid-column: 1 / -1; }
   }
 </style>

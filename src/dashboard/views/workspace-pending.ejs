@@ -2,13 +2,23 @@
 <script>
   (() => {
     const pending = document.getElementById("workspace-pending");
-    pending.closest(".workspace").addEventListener("submit", (event) => {
+    const workspace = pending.closest(".workspace");
+    const month = workspace.querySelector("[data-calendar]");
+    if (month) {
+      const narrow = matchMedia("(max-width: 680px)");
+      const setCalendar = () => { month.open = !narrow.matches; };
+      setCalendar();
+      narrow.addEventListener("change", setCalendar);
+    }
+    workspace.querySelector("[data-workspace-focus]")?.focus();
+    workspace.addEventListener("submit", (event) => {
       if (pending.textContent) {
         event.preventDefault();
         return;
       }
-      pending.textContent = event.target.method === "get" ? "Loading properties…" : "Saving changes…";
+      pending.textContent = event.target.dataset.pending || "Saving changes…";
       pending.classList.remove("visually-hidden");
+      event.target.append(pending);
     });
     window.addEventListener("pageshow", () => {
       pending.textContent = "";

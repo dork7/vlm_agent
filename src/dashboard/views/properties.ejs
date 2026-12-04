@@ -4,12 +4,17 @@
     <div>
       <p class="eyebrow">Agent workspace</p>
       <h1>Properties</h1>
-      <p>Manage the listings customers can ask about when they call.</p>
+      <p>Manage the listings customers can ask about.</p>
     </div>
     <% if (dataset) { %><a class="action primary" href="/properties/new?dataset=<%= dataset._id %>">Add property</a><% } %>
   </header>
-  <% if (datasets.length) { %>
-    <form method="get" class="workspace-toolbar dataset-picker">
+  <% if (notice) { %><p id="workspace-notice" class="workspace-notice" role="status" tabindex="-1" data-workspace-focus><%= notice %></p><% } %>
+  <% if (dataset) { %>
+    <form method="get" action="/properties" class="panel property-filters" role="search" data-pending="Searching properties…">
+      <div>
+        <label for="workspace-search">Search properties</label>
+        <input id="workspace-search" name="q" type="search" placeholder="Name, location, or unit type" value="<%= search %>" maxlength="120">
+      </div>
       <div>
         <label for="workspace-dataset">Dataset</label>
         <select id="workspace-dataset" name="dataset">
@@ -18,32 +23,44 @@
           <% } %>
         </select>
       </div>
-      <button>Show dataset</button>
+      <div>
+        <label for="workspace-visibility">Visibility</label>
+        <select id="workspace-visibility" name="visibility">
+          <% for (const [value, label] of [["active", "Active"], ["archived", "Archived"], ["all", "All properties"]]) { %>
+            <option value="<%= value %>" <%= visibility === value ? "selected" : "" %>><%= label %></option>
+          <% } %>
+        </select>
+      </div>
+      <button>Apply filters</button>
     </form>
-    <div class="workspace-toolbar">
-      <h2><%= includeArchived ? "All properties" : "Active properties" %> · <%= total %></h2>
-      <a class="action" href="/properties?dataset=<%= dataset._id %><%= includeArchived ? "" : "&archived=1" %>"><%= includeArchived ? "Hide archived" : "Show archived" %></a>
+    <div class="workspace-toolbar results-heading">
+      <h2<% if (!notice && (search || visibility !== "active" || pageNumber > 1)) { %> tabindex="-1" data-workspace-focus<% } %>><%= visibility === "archived" ? "Archived properties" : visibility === "all" ? "All properties" : "Active properties" %> <span class="pill"><%= total %></span></h2>
+      <% if (search || visibility !== "active") { %><a class="action" href="/properties?dataset=<%= dataset._id %>">Clear filters</a><% } %>
     </div>
   <% } %>
   <% if (!properties.length) { %>
     <div class="panel empty">
-      <h3><%= !dataset ? "No mapped datasets" : pageNumber > 1 ? "No results on this page" : includeArchived ? "No properties yet" : "No active properties" %></h3>
-      <% if (!dataset) { %><a class="action" href="/agents/datasets/new">Import a dataset</a><% } %>
-      <% if (dataset && pageNumber === 1) { %><p>Add a listing to share its details with customers.</p><% } %>
+      <h2><%= !dataset ? "No mapped datasets" : pageNumber > 1 ? "No results on this page" : search ? "No matching properties" : visibility === "archived" ? "No archived properties" : "No active properties" %></h2>
+      <% if (!dataset) { %><p>Import listings and map their fields to use the property workspace.</p><a class="action primary" href="/agents/datasets/new">Import a dataset</a><% } %>
+      <% if (dataset && search) { %><p>Try a different name or location, or clear your search.</p><% } %>
+      <% if (dataset && !search && visibility === "active") { %><p>Add a property or choose All properties to see archived listings.</p><% } %>
     </div>
   <% } else { %>
     <ul class="cards">
-      <% for (const property of properties) { %>
+      <% for (const property of properties) { const label = property.title + ", " + property.unitType + ", reference " + property.ref; %>
         <li class="panel listing">
-          <span class="listing-band" aria-hidden="true"></span>
-          <span class="pill"><%= property.unitType %><%= property.archived ? " · Archived" : "" %></span>
-          <h3><%= property.location %></h3>
-          <% if (property.priceText) { %><p><strong><%= property.priceText %></strong></p><% } %>
+          <div class="listing-meta">
+            <span class="pill"><%= property.unitType %></span>
+            <% if (property.archived) { %><span class="pill">Archived</span><% } %>
+          </div>
+          <h3><%= property.title %></h3>
+          <% if (property.location !== property.title) { %><p><%= property.location %></p><% } %>
+          <% if (property.priceText) { %><p class="listing-price"><%= property.priceText %></p><% } %>
           <% if (property.payment) { %><p><%= property.payment %></p><% } %>
           <div class="workspace-actions">
-            <a class="action" href="/properties/<%= property.id %>" aria-label="Edit <%= property.location %>">Edit</a>
-            <form method="post" action="/properties/<%= property.id %>/visibility">
-              <button name="action" value="<%= property.archived ? "restore" : "archive" %>" aria-label="<%= property.archived ? "Restore" : "Archive" %> <%= property.location %>"><%= property.archived ? "Restore" : "Archive" %></button>
+            <a class="action" href="/properties/<%= property.id %>" aria-label="Edit <%= label %>">Edit</a>
+            <form method="post" action="/properties/<%= property.id %>/visibility" data-pending="<%= property.archived ? "Restoring property…" : "Archiving property…" %>">
+              <button name="action" value="<%= property.archived ? "restore" : "archive" %>" aria-label="<%= property.archived ? "Restore" : "Archive" %> <%= label %>"><%= property.archived ? "Restore" : "Archive" %></button>
             </form>
           </div>
         </li>
@@ -51,11 +68,12 @@
     </ul>
   <% } %>
   <% if (dataset && (pageNumber > 1 || total > pageNumber * pageSize)) { %>
-    <div class="workspace-actions" aria-label="Property pages">
-      <% const query = `/properties?dataset=${dataset._id}&archived=${includeArchived ? "1" : "0"}&page=`; %>
+    <nav class="workspace-actions" aria-label="Property pages">
+      <% const query = "/properties?" + new URLSearchParams({ dataset: String(dataset._id), visibility, q: search }).toString() + "&page="; %>
       <% if (pageNumber > 1) { %><a class="action" href="<%= query + (pageNumber - 1) %>">Previous page</a><% } %>
+      <span>Page <%= pageNumber %> of <%= Math.max(1, Math.ceil(total / pageSize)) %></span>
       <% if (total > pageNumber * pageSize && pageNumber < 10000) { %><a class="action" href="<%= query + (pageNumber + 1) %>">Next page</a><% } %>
-    </div>
+    </nav>
   <% } %>
   <%- include("workspace-pending") %>
 </section>

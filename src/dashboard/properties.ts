@@ -3,7 +3,7 @@ import type { UserDoc } from "../db.ts";
 import { parsePrice, sourceRowKey, splitImages, toListing } from "../agents/dataset.ts";
 import { normalizeUnitType } from "../agents/unit-type.ts";
 import { transitionAppointment } from "../agents/appointments.ts";
-import type { AgentsStore, DatasetDoc, DatasetRowDoc } from "../agents/types.ts";
+import { APPOINTMENT_STATES, type AgentsStore, type DatasetDoc, type DatasetRowDoc } from "../agents/types.ts";
 import type { WithId } from "mongodb";
 import { formatDay, instantToWallClock, todayIn, wallClockToInstant } from "../time.ts";
 import { field, notFound, parseId, render, type Form } from "./http.ts";
@@ -15,8 +15,8 @@ export const propertyRoutes: FastifyPluginAsync<{
 }> = async (app, { store, timezoneOf, now }) => {
   const page = (reply: FastifyReply, view: string, data: Record<string, unknown>) =>
     render(reply, view, { workspace: true, activeSection: view === "property" ? "properties" : view, ...data });
-  const editor = (reply: FastifyReply, dataset: WithId<DatasetDoc>, values: Record<string, string>, id: string | null, error?: string) =>
-    page(reply, "property", { dataset, values, id, error });
+  const editor = (reply: FastifyReply, dataset: WithId<DatasetDoc>, values: Record<string, string>, id: string | null, errors: Record<string, string> = {}) =>
+    page(reply, "property", { dataset, values, id, errors, titleField: titleFieldOf(dataset) });
   const problem = (reply: FastifyReply, error: string) => page(reply, "workspace-error", { error });
   const mappedDataset = async (value: string) => {
     const id = parseId(value);
@@ -32,21 +32,34 @@ export const propertyRoutes: FastifyPluginAsync<{
       : "The request was invalid or too large. Return to the workspace and try again.");
   });
 
-  app.get<{ Querystring: { archived?: string; dataset?: string; page?: string } }>("/properties", async (request, reply) => {
-    const includeArchived = request.query.archived === "1";
+  app.get<{ Querystring: { archived?: string; visibility?: string; q?: string; dataset?: string; page?: string; updated?: string } }>("/properties", async (request, reply) => {
+    const visibility = request.query.visibility === "archived" ? "archived"
+      : request.query.visibility === "all" || request.query.archived === "1" ? "all" : "active";
     const datasets = await store.datasets.find({ mapping: { $ne: null } }).sort({ name: 1, _id: 1 }).toArray();
     const dataset = request.query.dataset ? datasets.find((d) => d._id.toHexString() === request.query.dataset) : datasets[0];
     if (request.query.dataset && !dataset) return problem(reply.code(404), "That mapped dataset is unavailable.");
     const pageNumber = Number(request.query.page ?? 1);
     if (!Number.isSafeInteger(pageNumber) || pageNumber < 1 || pageNumber > 10_000) return problem(reply.code(400), "Choose a valid results page.");
-    const query = { datasetId: dataset?._id, ...(includeArchived ? {} : { archived: { $ne: true } }) };
+    const search = String(request.query.q ?? "").trim().slice(0, 120);
+    const term = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+    const titleField = dataset && titleFieldOf(dataset);
+    const query = { datasetId: dataset?._id,
+      ...(visibility === "all" ? {} : { archived: visibility === "archived" ? true : { $ne: true } }),
+      ...(search ? { $or: [{ location: term }, { unitType: term }, ...(titleField ? [{ [`data.${titleField}`]: term }] : [])] } : {}),
+    };
     const pageSize = 24;
     const [rows, total] = dataset ? await Promise.all([
       store.rows.find(query).sort({ index: 1, _id: 1 }).skip((pageNumber - 1) * pageSize).limit(pageSize).toArray(),
       store.rows.countDocuments(query),
     ]) : [[], 0] as const;
-    const properties = rows.map((row) => ({ ...toListing(row, dataset?.mapping ?? null), archived: row.archived }));
-    return page(reply, "properties", { properties, dataset, datasets, total, pageNumber, pageSize, includeArchived });
+    const properties = rows.map((row) => ({ ...toListing(row, dataset?.mapping ?? null),
+      title: titleField ? row.data[titleField]?.trim() || row.location : row.location,
+      archived: row.archived, ref: row._id.toHexString().slice(-6),
+    }));
+    const updated = request.query.updated;
+    const notice = updated === "created" ? "Property added." : updated === "saved" ? "Property saved."
+      : updated === "archived" ? "Property archived. It is hidden from customers." : updated === "restored" ? "Property restored." : "";
+    return page(reply, "properties", { properties, dataset, datasets, total, pageNumber, pageSize, visibility, search, notice });
   });
 
   app.get<{ Querystring: { dataset?: string } }>("/properties/new", async (request, reply) => {
@@ -80,12 +93,13 @@ export const propertyRoutes: FastifyPluginAsync<{
       const images = splitImages(data[mapping.images] ?? "");
       const invalidImage = images.some((path) => !/^[\w./ -]+\.(?:png|jpe?g|webp|gif)$/i.test(path) ||
         path.startsWith("/") || path.split("/").some((part) => part === ".." || part === "."));
-      if (!location || !unitType || location.length > 200 || unitType.length > 100 ||
-          (priceText && (price === null || price <= 0 || /^-/.test(priceText))) ||
-          Object.values(data).some((value) => value.length > 1200) || invalidImage) {
-        return editor(reply.code(400), dataset, data, id?.toHexString() ?? null,
-          "Enter a location and unit type. Optional rent must be positive and image paths must be relative to the dataset image folder.");
-      }
+      const errors = Object.fromEntries(Object.entries(data).filter(([, value]) => value.length > 1200)
+        .map(([name]) => [name, "Use no more than 1,200 characters."]));
+      if (!location || location.length > 200) errors[mapping.location] = "Enter a location with up to 200 characters.";
+      if (!unitType || unitType.length > 100) errors[mapping.unit_type] = "Enter a unit type with up to 100 characters.";
+      if (priceText && (price === null || price <= 0 || /-\s*\d/.test(priceText))) errors[mapping.price] = "Enter a positive rent, such as AED 9,500 / month.";
+      if (invalidImage) errors[mapping.images] = "Use paths relative to the image folder, such as marina/front.jpg.";
+      if (Object.keys(errors).length) return editor(reply.code(400), dataset, data, id?.toHexString() ?? null, errors);
 
       const details = { data, location, unitType, price, images, workspaceManaged: true } satisfies Partial<DatasetRowDoc>;
       if (property && id) {
@@ -97,7 +111,7 @@ export const propertyRoutes: FastifyPluginAsync<{
       } else {
         await store.rows.insertOne({ ...details, datasetId: dataset._id, index: 0 });
       }
-      return reply.redirect(`/properties?dataset=${dataset._id}`, 303);
+      return reply.redirect(`/properties?dataset=${dataset._id}&updated=${id ? "saved" : "created"}#workspace-notice`, 303);
     });
   }
 
@@ -112,10 +126,11 @@ export const propertyRoutes: FastifyPluginAsync<{
       $set: { archived: action === "archive", workspaceManaged: true, ...(sourceKey ? { sourceKey } : {}) },
     });
     if (!saved.matchedCount) return notFound(reply);
-    return reply.redirect(`/properties?dataset=${property.datasetId}&archived=1`, 303);
+    const visibility = action === "archive" ? "archived" : "active";
+    return reply.redirect(`/properties?dataset=${property.datasetId}&visibility=${visibility}&updated=${action === "archive" ? "archived" : "restored"}#workspace-notice`, 303);
   });
 
-  app.get<{ Querystring: { month?: string } }>("/appointments", async (request, reply) => {
+  app.get<{ Querystring: { month?: string; state?: string; updated?: string } }>("/appointments", async (request, reply) => {
     const timezone = timezoneOf(request.user);
     const today = todayIn(now(), timezone).date;
     const month = request.query.month ?? today.slice(0, 7);
@@ -130,13 +145,23 @@ export const propertyRoutes: FastifyPluginAsync<{
     const end = wallClockToInstant(`${nextMonth}-01`, "00:00", timezone);
     const appointments = await store.appointments.find({ scheduledFor: { $gte: start, $lt: end } })
       .sort({ scheduledFor: 1, _id: 1 }).toArray();
-    const entries = appointments.map((entry) => ({ ...entry, ...instantToWallClock(entry.scheduledFor, timezone) }));
+    const state = APPOINTMENT_STATES.find((item) => item === request.query.state);
+    const entries = appointments.filter((entry) => !state || entry.state === state)
+      .map((entry) => ({ ...entry, ...instantToWallClock(entry.scheduledFor, timezone) }));
+    const byDay = new Map<string, typeof entries>();
+    for (const entry of entries) {
+      const group = byDay.get(entry.date);
+      if (group) group.push(entry);
+      else byDay.set(entry.date, [entry]);
+    }
+    const notice = request.query.updated === "confirmed" ? "Appointment confirmed."
+      : request.query.updated === "declined" ? "Appointment declined." : "";
     const days = Array.from({ length: new Date(+adjacent(1) - 86400_000).getUTCDate() }, (_, i) => {
       const date = `${month}-${String(i + 1).padStart(2, "0")}`;
-      return { date, label: formatDay(date), number: i + 1, hasEntries: entries.some((entry) => entry.date === date) };
+      return { date, label: formatDay(date), number: i + 1, entries: byDay.get(date) ?? [] };
     });
     return page(reply, "appointments", {
-      today, timezone, month, nextMonth, previousMonth, entries, days, formatDay,
+      today, timezone, month, nextMonth, previousMonth, entries, days, notice, state, states: APPOINTMENT_STATES,
       label: first.toLocaleDateString("en-GB", { timeZone: "UTC", month: "long", year: "numeric" }),
       firstColumn: (first.getUTCDay() + 6) % 7 + 1,
     });
@@ -152,6 +177,10 @@ export const propertyRoutes: FastifyPluginAsync<{
     const result = await transitionAppointment(store, id, to, {}, now);
     if (!result.ok) return problem(reply.code(409), "This appointment has changed. Reopen the calendar for its current status.");
     const month = instantToWallClock(appointment.scheduledFor, timezoneOf(request.user)).date.slice(0, 7);
-    return reply.redirect(`/appointments?month=${month}#appointment-${id}`, 303);
+    return reply.redirect(`/appointments?month=${month}&updated=${to}#workspace-notice`, 303);
   });
 };
+
+function titleFieldOf(dataset: DatasetDoc) {
+  return dataset.fields.find((name) => /^(?:title|name|property[_ ]name|listing[_ ]title)$/i.test(name));
+}
