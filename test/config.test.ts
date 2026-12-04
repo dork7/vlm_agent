@@ -13,6 +13,13 @@ const completeEnv = {
 };
 
 describe("startup configuration", () => {
+  it("enables Listing freshness only with a positive whole number of days", () => {
+    expect(loadConfig(completeEnv).listingMaxAgeDays).toBeUndefined();
+    expect(loadConfig({ ...completeEnv, LISTING_MAX_AGE_DAYS: " 30 " }).listingMaxAgeDays).toBe(30);
+    for (const invalid of ["0", "-1", "1.5", "Infinity", "1e3", "9007199254740992"]) {
+      expect(() => loadConfig({ ...completeEnv, LISTING_MAX_AGE_DAYS: invalid })).toThrow("LISTING_MAX_AGE_DAYS");
+    }
+  });
   it("fails naming every missing required environment variable", () => {
     const { MONGODB_URI, INVENTORY_API_KEY, ...env } = completeEnv;
 

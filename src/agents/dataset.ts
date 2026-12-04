@@ -1,5 +1,5 @@
-import { access } from "node:fs/promises";
-import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { constants } from "node:fs";
+import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { basename, extname, join, resolve, sep } from "node:path";
 import { MongoServerError, ObjectId, type AnyBulkWriteOperation, type ClientSession, type WithId } from "mongodb";
 import { createHash } from "node:crypto";
@@ -16,8 +16,37 @@ import {
   type MissingImage,
 } from "./types.ts";
 
-/** Eligibility for customer search and new viewing requests. */
+/** Visibility stored by the workspace and source reconciliation. */
 export const availableListing = { archived: { $ne: true }, sourceRetired: { $ne: true } } as const;
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const sourceTimestamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
+const withdrawnStatus = /^\s*withdrawn\s*$/i;
+const staleStatus = /^\s*stale\s*$/i;
+export const listingFollowUp = "I couldn't verify a current match. A Property Agent can check availability for you.";
+
+export function listingFreshness(maxAgeDays: number | undefined, at: Date) {
+  // Bound the cutoff to the earliest instant representable by a JavaScript Date.
+  return maxAgeDays === undefined ? undefined : { at, cutoff: new Date(Math.max(-8.64e15, at.getTime() - maxAgeDays * DAY_MS)) };
+}
+
+type ListingFreshness = ReturnType<typeof listingFreshness>;
+
+/** Withdrawal takes precedence over age. With the pilot limit enabled, active rows become stale when outside the window. */
+export function currentListing(freshness?: ListingFreshness) {
+  if (!freshness) return { ...availableListing, "data.status": { $nin: [withdrawnStatus, staleStatus] } };
+  return {
+    ...availableListing,
+    "data.status": /^\s*active\s*$/i,
+    "data.updated_at": sourceTimestamp,
+    $expr: {
+      $let: {
+        vars: { updated: { $convert: { input: "$data.updated_at", to: "date", onError: null, onNull: null } } },
+        in: { $and: [{ $gte: ["$$updated", freshness.cutoff] }, { $lte: ["$$updated", freshness.at] }] },
+      },
+    },
+  };
+}
 
 export class DatasetError extends Error {
   constructor(message: string, readonly status = 400) {
@@ -110,6 +139,18 @@ export function insideFolder(root: string, relative: string): string | null {
   return absolute === resolve(root) || absolute.startsWith(resolve(root) + sep) ? absolute : null;
 }
 
+/** Resolve a readable Dataset file while keeping links inside the Dataset directory. */
+export async function existingDatasetFile(root: string, relative: string): Promise<string | null> {
+  const path = insideFolder(root, relative);
+  if (!path) return null;
+  try {
+    const [directory, file] = await Promise.all([realpath(root), realpath(path)]);
+    return insideFolder(directory, file) && (await stat(file)).isFile() ? file : null;
+  } catch {
+    return null;
+  }
+}
+
 export type ImportInput = {
   store: AgentsStore;
   datasetDir: string;
@@ -187,8 +228,9 @@ export async function importDataset(input: ImportInput): Promise<WithId<DatasetD
   const { store, datasetDir, sourceFile, now = () => new Date() } = input;
   const existing = input.datasetId ? await store.datasets.findOne({ _id: input.datasetId }) : null;
   if (input.datasetId && !existing) throw new DatasetError("That Dataset does not exist.");
-  const path = insideFolder(datasetDir, sourceFile);
-  if (!path) throw new DatasetError("That file is outside the dataset folder.");
+  if (!insideFolder(datasetDir, sourceFile)) throw new DatasetError("That file is outside the dataset folder.");
+  const path = await existingDatasetFile(datasetDir, sourceFile);
+  if (!path) throw new DatasetError(`Could not read ${sourceFile} in the dataset folder.`);
   let text: string;
   try { text = await readFile(path, "utf8"); } catch { throw new DatasetError(`Could not read ${sourceFile} in the dataset folder.`); }
   const { fields, records } = parseDatasetText(text, sourceFile);
@@ -261,8 +303,7 @@ async function findMissingImages(datasetDir: string, rows: WithId<DatasetRowDoc>
     for (const image of row.images) {
       let exists = checks.get(image);
       if (exists === undefined) {
-        const path = insideFolder(datasetDir, image.startsWith("images/") ? image : join("images", image));
-        exists = !!path && await access(path).then(() => true, () => false);
+        exists = !!(await existingDatasetFile(datasetDir, image.startsWith("images/") ? image : join("images", image)));
         checks.set(image, exists);
       }
       if (!exists) missing.push({ row: row.index, path: image });
@@ -307,7 +348,14 @@ function reconcileRows(
     const sourceReference = referenceField ? source[referenceField]!.trim() : "";
     const old = (sourceReference ? choose(byReference.get(sourceReference)) : undefined) ?? choose(byFingerprint.get(sourceKey));
     if (old) matched.add(String(old._id));
-    const data = old?.workspaceManaged ? old.data : source;
+    const data = old?.workspaceManaged ? { ...old.data } : source;
+    if (old?.workspaceManaged) {
+      // A workspace edit preserves listing details, while the new export supplies availability evidence.
+      for (const field of ["status", "updated_at"]) {
+        if (source[field] === undefined) delete data[field];
+        else data[field] = source[field];
+      }
+    }
     return {
       _id: old?._id ?? new ObjectId(), datasetId, index: index + 1, data,
       ...mappedListingData(data, mapping), sourceKey,
@@ -330,7 +378,15 @@ export async function saveUpload(datasetDir: string, filename: string, content: 
   const name = basename(filename).replace(/[^\w.\- ]/g, "_");
   if (![".csv", ".json"].includes(extname(name).toLowerCase())) throw new DatasetError("Datasets must be .csv or .json files.");
   await mkdir(datasetDir, { recursive: true });
-  await writeFile(join(datasetDir, name), content, "utf8");
+  try {
+    await writeFile(join(datasetDir, name), content, {
+      encoding: "utf8",
+      flag: constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW,
+    });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ELOOP") throw new DatasetError("Choose a file name without a symbolic link.");
+    throw error;
+  }
   return name;
 }
 
@@ -357,8 +413,8 @@ export type SearchFilters = {
 const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** Rows of one Dataset matching the filters. Location matches when every word of it appears in the row's location. */
-export async function searchListings(store: AgentsStore, datasetId: ObjectId, filters: SearchFilters): Promise<Listing[]> {
-  const query: Record<string, unknown> = { datasetId, ...availableListing };
+export async function searchListings(store: AgentsStore, datasetId: ObjectId, filters: SearchFilters, freshness?: ListingFreshness): Promise<Listing[]> {
+  const query: Record<string, unknown> = { datasetId, ...currentListing(freshness) };
   const and: Record<string, unknown>[] = [];
   for (const word of (filters.location ?? "").split(/[\s,]+/).filter((w) => w.length > 0)) {
     and.push({ location: { $regex: escapeRegExp(word), $options: "i" } });
@@ -391,12 +447,12 @@ export function toListing(row: DatasetRowDoc & { _id: ObjectId }, mapping: Field
   };
 }
 
-export async function getListing(store: AgentsStore, datasetId: ObjectId, id: string): Promise<Listing | null> {
+export async function getListing(store: AgentsStore, datasetId: ObjectId, id: string, freshness?: ListingFreshness): Promise<Listing | null> {
   if (!ObjectId.isValid(id) || id.length !== 24) return null;
   return readInventorySnapshot(store, async (session) => {
     const dataset = await store.datasets.findOne({ _id: datasetId }, { session });
     if (!dataset?.mapping) return null;
-    const row = await store.rows.findOne({ _id: new ObjectId(id), datasetId, ...availableListing }, { session });
+    const row = await store.rows.findOne({ _id: new ObjectId(id), datasetId, ...currentListing(freshness) }, { session });
     return row ? toListing(row, dataset.mapping) : null;
   });
 }

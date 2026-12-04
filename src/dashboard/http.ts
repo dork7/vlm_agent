@@ -55,6 +55,7 @@ export async function render(reply: FastifyReply, view: string, data: Record<str
     viewer: reply.request.user,
     voicePage: reply.server.voicePage === true,
     agentsPage: reply.server.agentsPage === true,
+    pilot: reply.server.pilotDashboard === true,
     ...data,
   });
   return reply.type("text/html; charset=utf-8").send(html);

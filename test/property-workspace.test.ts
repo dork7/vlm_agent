@@ -40,6 +40,7 @@ const room = "property-viewing-synthetic-call";
 const auth = (user: string) => ({ authorization: `Basic ${Buffer.from(`${user}:fixture-pass`).toString("base64")}` });
 const operator = auth("operator");
 const worker = { authorization: `Bearer ${secret}` };
+const followUp = "I couldn't verify a current match. A Property Agent can check availability for you.";
 
 describe("property workspace on standalone MongoDB", () => {
   const db = useMemoryMongo();
@@ -168,7 +169,7 @@ describe("property workspace and voice handoff", () => {
     expect(await store.rows.findOne({ _id: meadow._id })).toMatchObject({ location: "Meadow Tower", archived: true });
     const voiceSearch = (search: string) => app.inject({ method: "POST", url: PROPERTY_VOICE_PATH, headers: worker,
       payload: { room, action: "find_properties", search } });
-    expect((await voiceSearch("Old Marina")).json()).toEqual({ properties: [] });
+    expect((await voiceSearch("Old Marina")).json()).toEqual({ properties: [], followUp });
     expect((await voiceSearch("Authored Harbour")).json()).toMatchObject({ properties: [{ id: String(harbour._id), location: "Authored Harbour" }] });
     const page = await app.inject({ url: `/properties?dataset=${dataset._id}&q=Manual+Harbour`, headers: operator });
     expect(page.body).toContain("Manual Harbour");
@@ -183,7 +184,7 @@ describe("property workspace and voice handoff", () => {
     });
     await fixtures.write("remap.csv", "ref,title,area,type,rent,photos,terms\nREF-2,Meadow Tower,Old Downtown,2BHK,7000,,yearly");
     await importDataset({ store, datasetDir: fixtures.dir, sourceFile: "remap.csv", datasetId: dataset._id, now });
-    expect((await voiceSearch("Authored Harbour")).json()).toEqual({ properties: [] });
+    expect((await voiceSearch("Authored Harbour")).json()).toEqual({ properties: [], followUp });
     expect((await voiceSearch("Manual Harbour")).json()).toMatchObject({ properties: [{ id: String(manual._id) }] });
     expect((await app.inject({ method: "POST", url: PROPERTY_VOICE_PATH, headers: worker, payload: {
       room, action: "request_viewing", propertyId: String(harbour._id), customer: "New customer",
@@ -204,7 +205,7 @@ describe("property workspace and voice handoff", () => {
     expect((await voiceSearch("Authored Harbour")).json()).toMatchObject({ properties: [{ id: String(harbour._id) }] });
     await fixtures.write("remap.csv", "ref,title,area,type,rent,photos,terms\nREF-1,Harbour Court,Old Marina,studio,5000,,monthly\nREF-2,Meadow Tower,Old Downtown,2BHK,7000,,yearly");
     await importDataset({ store, datasetDir: fixtures.dir, sourceFile: "remap.csv", datasetId: dataset._id, now });
-    expect((await voiceSearch("Meadow Tower")).json()).toEqual({ properties: [] });
+    expect((await voiceSearch("Meadow Tower")).json()).toEqual({ properties: [], followUp });
     expect(await store.rows.findOne({ _id: meadow._id })).toMatchObject({ archived: true });
   });
 
@@ -246,6 +247,41 @@ describe("property workspace and voice handoff", () => {
     expect(archivedPage.body).toContain("Property archived. It is hidden from customers.");
     expect(archivedPage.body).toContain("Restore Marina");
     expect(archivedPage.body).not.toContain("Downtown");
+  });
+
+  it("applies the pilot freshness limit to SIP lookups and viewing requests", async () => {
+    const sourceFile = "voice-freshness.csv";
+    await fixtures.write(sourceFile, [
+      "area,type,rent,photos,terms,status,updated_at",
+      "Marina,studio,5000,,monthly,active,2026-12-31T08:00:00Z",
+      "Park,studio,4000,,monthly,active,2026-12-29T08:00:00Z",
+      "Creek,studio,3000,,monthly,withdrawn,2026-12-31T08:00:00Z",
+    ].join("\n"));
+    const dataset = await importDataset({ store, datasetDir: fixtures.dir, sourceFile, mapping, now });
+    const bot = await fixtureBot(store, dataset._id);
+    const [current, stale, withdrawn] = await store.rows.find({ datasetId: dataset._id }).sort({ index: 1 }).toArray();
+    const pilot = buildServer({ logger: false, inventory: { items: [], apiKey: "test" },
+      propertyVoice: { config: { botId: String(bot._id), secret }, store, defaultTimezone: "UTC", listingMaxAgeDays: 1, now },
+    });
+    const invoke = (payload: object) => pilot.inject({ method: "POST", url: PROPERTY_VOICE_PATH, headers: worker, payload: { room, ...payload } });
+    const book = (propertyId: ObjectId) => invoke({
+      action: "request_viewing", propertyId: String(propertyId), customer: "Synthetic Caller", startsAt: "2027-01-01T10:00:00Z",
+    });
+    try {
+      expect((await invoke({ action: "find_properties", search: "" })).json()).toMatchObject({ properties: [{ id: String(current!._id) }] });
+      expect((await invoke({ action: "find_properties", search: "Park" })).json()).toEqual({ properties: [], followUp });
+      for (const row of [stale!, withdrawn!]) {
+        const response = await book(row._id);
+        expect(response.statusCode).toBe(422);
+        expect(response.json()).toEqual({ error: "unavailable_property_or_time", followUp });
+      }
+      expect(await store.appointments.countDocuments({ botId: bot._id })).toBe(0);
+      const request = await book(current!._id);
+      expect(request.json()).toMatchObject({ status: "requested" });
+      await store.rows.updateOne({ _id: current!._id }, { $set: { "data.status": "withdrawn" } });
+      expect((await book(current!._id)).json()).toEqual(request.json());
+      expect(await store.appointments.countDocuments({ botId: bot._id })).toBe(1);
+    } finally { await pilot.close(); }
   });
 
   it("routes the mock SIP participant to registered tools and displays its requests with existing Telegram records", async () => {

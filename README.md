@@ -25,6 +25,16 @@ Startup fails with a message naming any missing required environment variable. W
 
 The dashboard at http://127.0.0.1:3000/tasks opens as the first admin in loopback preview. A non-loopback `HOST` requires HTTP Basic login. Set `DASHBOARD_REQUIRE_LOGIN=true` when exposing a loopback listener through a reverse proxy. Use HTTPS and change the default admin password before exposing it. Talk, Agents, Properties and Appointments require explicit credentials even on loopback.
 
+## Agents pilot
+
+An Agents pilot limits Agents, Properties, Appointments, Runs and Talk to named operators and isolates its MongoDB and Dataset storage. To set one up:
+
+1. Set `AGENTS_PILOT_ID`, `AGENTS_PILOT_DATASET_ROOT` (absolute physical path) and either leave `MONGODB_DB` unset or set it to `vlm_pilot_<id>`.
+2. Provision each operator offline as an admin User in the pilot database, then list their IDs in `AGENTS_PILOT_OPERATOR_IDS`.
+3. Restart and verify over HTTPS: anonymous requests get `401` and unlisted admins get `403`.
+
+Full steps, including provisioning and revocation, are in [Agents pilot setup](docs/agents-pilot-setup.md).
+
 ## Task Assignment pilot
 
 New Owners on the hosted pilot sign in at `/assign/login` after an administrator adds their email to the comma-separated `ASSIGN_ALLOWED_EMAILS` setting and redeploys the service. The first successful magic-link login creates the account. An empty allowlist closes new signup. Existing Owners retain access, so review accounts already in the pilot database before launch. Removing an email from the allowlist only withdraws approval to create a new account.
@@ -71,6 +81,15 @@ Map an optional **Stable Listing reference** in the Dataset to the brokerage col
 On standalone MongoDB, the workspace can add, edit, archive or restore one Listing at a time in an existing mapped Dataset. It retries the Listing write without a transaction only when the server rejects the transaction before accepting the Dataset marker update. On a replica set or Atlas, the Listing mutation and the Dataset revision check run in the same transaction.
 
 Dataset imports and re-imports require a transaction-capable MongoDB deployment, such as Atlas or a local replica set. Publication commits the mapped Dataset and its Listings together. An interrupted transaction leaves the previous inventory available. If another import publishes first, reload the Dataset and retry with the intended file. A standalone database can serve existing Listings and Appointments and returns a configuration error for imports. [MongoDB transaction requirements](https://www.mongodb.com/docs/manual/core/transactions-production-consideration/)
+
+### Listing freshness
+
+Customer search and new viewing requests, on Telegram and by phone, read two raw source columns: `status` and `updated_at`. Existing Appointments are not affected.
+
+- **`LISTING_MAX_AGE_DAYS` unset (default):** No age check applies. Rows with status `withdrawn` or `stale` are hidden, along with archived and source-withdrawn rows. Exports without these columns behave as before.
+- **`LISTING_MAX_AGE_DAYS=<positive whole number>` (opt-in):** A Listing qualifies only when `status` is `active` and `updated_at` falls between now minus that many 24-hour days (inclusive) and now. The timestamp must look like `2026-12-01T09:30:00Z` or `2026-12-01T13:30:00.000+04:00`: an ISO 8601 date and time to the second, optional milliseconds, and `Z` or a `±HH:MM` offset. Rows with a missing, date-only, offset-less or future timestamp do not qualify.
+
+When nothing current matches, the customer is offered a Property Agent availability check. The phone API returns `422 unavailable_property_or_time` with a `followUp` message for a viewing on a Listing that is not current. On re-import, the incoming `status` and `updated_at` replace older values on Listings edited in the workspace.
 
 Open **Appointments** for the monthly schedule in your dashboard timezone. It includes existing Telegram requests and new phone requests, with channel and status on each entry. Confirm or decline phone requests in the calendar. Telegram requests continue through the linked Property Agent's buttons and location relay.
 

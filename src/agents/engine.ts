@@ -2,7 +2,7 @@ import { ObjectId } from "mongodb";
 import type { Tool } from "../llm/openrouter.ts";
 import { instantToWallClock, todayIn, formatInstant } from "../time.ts";
 import { parseViewingTime } from "./appointments.ts";
-import { availableListing, getListing, searchListings, toListing } from "./dataset.ts";
+import { currentListing, getListing, listingFollowUp, listingFreshness, searchListings, toListing } from "./dataset.ts";
 import { asksPaymentTerms, checkListingQuotes, formatListingRent } from "./quotes.ts";
 import type { AgentChatMessage, AgentLlm } from "./llm.ts";
 import { ACTIVE_APPOINTMENT_STATES, DELIVERY_KINDS, type AgentBotDoc, type AgentsStore, type AppointmentDoc, type DatasetDoc, type Listing } from "./types.ts";
@@ -11,6 +11,7 @@ export type EngineOptions = {
   store: AgentsStore;
   llm: AgentLlm;
   defaultTimezone: string;
+  listingMaxAgeDays?: number;
   now?: () => Date;
   hooks?: {
     /** Called once a viewing request is saved, so the channel can tell the Property Agent. Failures are the hook's to handle. */
@@ -31,6 +32,7 @@ export type Engine = ReturnType<typeof createEngine>;
 /** The channel-neutral conversation engine: (bot, chat, text) in, reply text plus Listings out. It knows nothing of Telegram. */
 export function createEngine(options: EngineOptions) {
   const { store, llm, defaultTimezone, now = () => new Date(), hooks } = options;
+  const freshness = () => listingFreshness(options.listingMaxAgeDays, now());
 
   const searchTool: Tool = {
     type: "function",
@@ -82,7 +84,7 @@ export function createEngine(options: EngineOptions) {
         "- Never invent listings, prices, payment options or photos. Use search_listings and quote prices and payment options exactly as the tool returns them. If a listing has no payment terms, say they are not specified. Earlier results in the conversation may have been withdrawn. Only use active earlier results included in the conversation context. A numeric price with no currency in the mapped price column is in AED.",
         "- Listing photos and a price card are attached automatically for the listings your search returns, so do not paste image links; you may refer to them briefly.",
         "- If the location or unit type is missing, ask for it before searching.",
-        "- If nothing matches, say so and suggest the alternatives the tool returns or the available locations and unit types. Do not make a listing up.",
+        "- If nothing current matches, offer to have a Property Agent check availability without promising a match or a callback. Label any alternatives as such.",
         "- When the customer likes a listing, offer to schedule a viewing. Collect a date and time, then call book_appointment. If it fails, tell the customer why and ask again.",
         "- You cannot confirm, decline or share the exact location of a viewing; only the Property Agent can. After booking say the request is waiting for the Property Agent.",
         `- Today is ${today.weekday} ${today.date}, now ${clock.time}, timezone ${defaultTimezone}. Resolve words like "tomorrow" to a real date.`,
@@ -93,7 +95,7 @@ export function createEngine(options: EngineOptions) {
   async function history(bot: AgentBotDoc & { _id: ObjectId }, channel: string, chatId: string, dataset: DatasetDoc | null) {
     const recent = (await store.messages.find({ botId: bot._id, channel, chatId }).sort({ createdAt: -1, _id: -1 }).limit(MAX_HISTORY).toArray()).reverse();
     const ids = recent.flatMap((m) => m.listingIds);
-    const rows = ids.length && dataset ? await store.rows.find({ _id: { $in: ids }, datasetId: dataset._id, ...availableListing }).toArray() : [];
+    const rows = ids.length && dataset ? await store.rows.find({ _id: { $in: ids }, datasetId: dataset._id, ...currentListing(freshness()) }).toArray() : [];
     const listings = new Map(rows.map((row) => [String(row._id), toListing(row, dataset?.mapping ?? null)]));
     const messages = recent.map((m): AgentChatMessage => {
       if (m.role === "customer") return { role: "user", content: m.text };
@@ -102,7 +104,8 @@ export function createEngine(options: EngineOptions) {
         if (!l) return [];
         return [`id ${l.id}: ${l.location}, ${l.unitType}, ${formatListingRent(l.priceText)}, ${l.payment}`];
       });
-      return { role: "assistant", content: shown.length ? `${m.text}\n[Listings shown with this reply: ${shown.join(" | ")}]` : m.text };
+      const text = shown.length === m.listingIds.length ? m.text : "[One or more Listings shown in this turn are no longer current.]";
+      return { role: "assistant", content: shown.length ? `${text}\n[Listings shown with this reply: ${shown.join(" | ")}]` : text };
     });
     const lastCards = recent.findLast((message) => message.role === "bot" && message.listingIds.length)?.listingIds;
     return { messages, listings, lastCardId: lastCards?.length === 1 ? String(lastCards[0]) : undefined };
@@ -111,7 +114,7 @@ export function createEngine(options: EngineOptions) {
   const forLlm = (l: Listing) => ({ id: l.id, location: l.location, unit_type: l.unitType, price: l.priceText, payment: l.payment, details: Object.fromEntries(Object.entries(l.data).filter(([k]) => !/image|photo|picture/i.test(k))) });
 
   async function runSearch(bot: AgentBotDoc & { _id: ObjectId }, args: Record<string, unknown>) {
-    if (!bot.datasetId) return { listings: [] as Listing[], result: { error: "No Dataset is connected." } };
+    if (!bot.datasetId) return { exactMatch: false, listings: [] as Listing[], result: { error: "No Dataset is connected." } };
     const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
     const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
     const skip = new Set(Array.isArray(args.skip_ids) ? args.skip_ids.map(String) : []);
@@ -120,12 +123,13 @@ export function createEngine(options: EngineOptions) {
       location: str(args.location), unitType: str(args.unit_type), minPrice: num(args.min_price), maxPrice: num(args.max_price),
       sort: args.sort === "price_desc" ? ("price_desc" as const) : ("price_asc" as const),
     };
-    const find = async (f: typeof filters) => (await searchListings(store, bot.datasetId!, { ...f, limit: limit + skip.size }))
+    const window = freshness();
+    const find = async (f: typeof filters) => (await searchListings(store, bot.datasetId!, { ...f, limit: limit + skip.size }, window))
       .filter((l) => !skip.has(l.id))
       .slice(0, limit)
       .map((listing) => ({ ...listing, priceText: formatListingRent(listing.priceText) }));
     const exact = await find(filters);
-    if (exact.length) return { listings: exact, result: { count: exact.length, listings: exact.map(forLlm) } };
+    if (exact.length) return { exactMatch: true, listings: exact, result: { count: exact.length, listings: exact.map(forLlm) } };
     const alternatives: Listing[] = [];
     const relaxations = [{ ...filters, maxPrice: undefined, minPrice: undefined }, { ...filters, unitType: undefined }, { ...filters, location: undefined }];
     for (const relaxed of relaxations) {
@@ -135,8 +139,9 @@ export function createEngine(options: EngineOptions) {
     }
     const closest = alternatives.slice(0, limit);
     return {
+      exactMatch: false,
       listings: closest,
-      result: { count: 0, note: "Nothing matches exactly. Do not claim these match; offer them as the closest alternatives.", closest_alternatives: closest.map(forLlm) },
+      result: { count: 0, note: listingFollowUp, closest_alternatives: closest.map(forLlm) },
     };
   }
 
@@ -153,8 +158,8 @@ export function createEngine(options: EngineOptions) {
     const replay = replayKey && await store.appointments.findOne(replayKey);
     if (replay) return alreadyRequested(replay);
     if (bot.propertyAgent.telegramId === null || !bot.datasetId) return { ok: false, error: "Viewing requests are unavailable right now." };
-    const listing = listingId && await getListing(store, bot.datasetId, id);
-    if (!listing) return { ok: false, error: "Please choose an available listing to request a viewing." };
+    const listing = listingId && await getListing(store, bot.datasetId, id, freshness());
+    if (!listing) return { ok: false, error: listingFollowUp, unavailableListing: true };
     if (!(at instanceof Date)) return { ok: false, error: at.error };
     if (at.getTime() <= now().getTime()) return { ok: false, error: "That time is in the past. Please choose a future date and time." };
     const customer = { channel: input.channel, chatId: input.chatId, name: input.customerName ?? null };
@@ -191,8 +196,9 @@ export function createEngine(options: EngineOptions) {
       if (!bot) throw new EngineError("That Agent Bot does not exist.");
       const dataset = bot.datasetId ? await store.datasets.findOne({ _id: bot.datasetId }) : null;
       const searchable = dataset?.mapping && bot.datasetId;
+      const listingFilter = { datasetId: searchable || undefined, ...currentListing(freshness()) };
       const [locations, unitTypes] = searchable
-        ? await Promise.all([store.rows.distinct("location", { datasetId: bot.datasetId!, ...availableListing }), store.rows.distinct("unitType", { datasetId: bot.datasetId!, ...availableListing })])
+        ? await Promise.all([store.rows.distinct("location", listingFilter), store.rows.distinct("unitType", listingFilter)])
         : [[], []];
 
       const context = await history(bot, input.channel, input.chatId, dataset);
@@ -206,6 +212,9 @@ export function createEngine(options: EngineOptions) {
       let shown: Listing[] = [];
       let text: string | null = null;
       const viewingResults: string[] = [];
+      let exactMatch: boolean | undefined;
+      let unavailableViewing = false;
+      let requestedViewing = false;
 
       for (let round = 0; round < MAX_ROUNDS && text === null; round++) {
         const reply = await llm({ messages, tools, ...(bot.persona.model ? { model: bot.persona.model } : {}), temperature: bot.persona.temperature });
@@ -220,20 +229,36 @@ export function createEngine(options: EngineOptions) {
           let result: unknown;
           if (call.name === "search_listings" && searchable) {
             const found = await runSearch(bot, args);
+            exactMatch = found.exactMatch;
             shown = found.listings;
             for (const listing of shown) context.listings.set(listing.id, listing);
             result = found.result;
           } else if (call.name === "book_appointment" && bot.datasetId) {
-            const viewing = await book(bot, input, args);
-            viewingResults.push(viewing.note ?? viewing.error);
-            result = viewing;
+            const booking = await book(bot, input, args);
+            viewingResults.push(booking.note ?? booking.error);
+            unavailableViewing ||= booking.unavailableListing === true;
+            requestedViewing ||= booking.ok;
+            result = booking;
           } else result = { error: `Unknown tool ${call.name}.` };
           messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(result) });
         }
       }
+      // Listings can expire or be withdrawn while the model composes a reply.
+      const candidateIds = [...context.listings.keys()].map((id) => new ObjectId(id));
+      if (candidateIds.length && dataset) {
+        const currentIds = await store.rows.distinct("_id", { _id: { $in: candidateIds }, datasetId: dataset._id, ...currentListing(freshness()) });
+        const current = new Set(currentIds.map(String));
+        for (const id of context.listings.keys()) if (!current.has(id)) context.listings.delete(id);
+        const remaining = shown.filter(({ id }) => current.has(id));
+        if (shown.length && !remaining.length) exactMatch = false;
+        shown = remaining;
+      }
       const { valid, selected } = checkListingQuotes(text ?? "", input.text, [...context.listings.values()], locations, unitTypes, context.lastCardId);
+      const needsCurrentListing = !requestedViewing && (exactMatch === false || unavailableViewing);
       const usePaymentAnswer = !valid || (viewingResults.length === 0 && shown.length < 2);
-      if (usePaymentAnswer && selected && asksPaymentTerms(input.text)) {
+      if (needsCurrentListing) {
+        text = `${listingFollowUp}${shown.length ? " The cards show other current options." : ""}`;
+      } else if (usePaymentAnswer && selected && asksPaymentTerms(input.text)) {
         const label = `${selected.unitType} in ${selected.location}`;
         const rent = formatListingRent(selected.priceText);
         text = selected.payment.trim()
@@ -242,7 +267,7 @@ export function createEngine(options: EngineOptions) {
       } else if (!valid) {
         text = "Sorry, I can only quote the price and payment terms shown for a specific listing. Tell me which listing you mean and I'll check it.";
       }
-      if (!valid && viewingResults.length > 0) {
+      if (!needsCurrentListing && !valid && viewingResults.length > 0) {
         text = [...new Set(viewingResults), text].join("\n\n");
       }
       const finalText = (text ?? "").trim() || "Sorry, I couldn't work that out. Could you say it another way?";

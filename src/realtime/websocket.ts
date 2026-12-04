@@ -4,6 +4,7 @@ import fp from "fastify-plugin";
 import websocket, { type WebSocket } from "@fastify/websocket";
 import { createRealtimeAgent } from "./agent.ts";
 import { authenticate, challenge, crossOrigin } from "../dashboard/auth.ts";
+import { isPilotOperator, type Pilot } from "../agents/pilot.ts";
 import type { ObjectId } from "mongodb";
 
 /** One client's live voice session. */
@@ -29,11 +30,12 @@ export type RealtimeOptions = {
   defaultTimezone: string;
   /** The WebSocket path the browser connects to; the page itself is the dashboard's `GET /realtime`. */
   path?: string;
+  pilot?: Pilot;
 };
 
 /** Mounts the realtime talking agent's WebSocket on `GET <path>`. */
 export const realtimePlugin = fp<RealtimeOptions>(async (app, options) => {
-  const { path = "/realtime/ws", ...agentDeps } = options;
+  const { path = "/realtime/ws", pilot, ...agentDeps } = options;
   await app.register(websocket);
   const agent = createRealtimeAgent({
     ...agentDeps,
@@ -101,6 +103,7 @@ export const realtimePlugin = fp<RealtimeOptions>(async (app, options) => {
       if (crossOrigin(request)) return reply.code(403).send();
       const user = await authenticate(options.database, request.headers.authorization);
       if (!user?._id) return challenge(reply);
+      if (pilot && !isPilotOperator(user, pilot)) return reply.code(403).send();
       request.user = user;
     },
   }, (socket, request) => {

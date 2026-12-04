@@ -11,6 +11,7 @@ import { voiceRoutes } from "./voice.ts";
 import type { LiveKitConfig } from "../voice/config.ts";
 import { createAgentsStore } from "../agents/types.ts";
 import { propertyRoutes } from "./properties.ts";
+import { isPilotOperator, type Pilot } from "../agents/pilot.ts";
 
 export type DashboardOptions = {
   database: Database;
@@ -21,6 +22,7 @@ export type DashboardOptions = {
   /** The LiveKit server behind the Voice page; there is no Voice page when absent. */
   voice?: LiveKitConfig;
   requireCredentials?: boolean;
+  pilot?: Pilot;
 };
 
 declare module "fastify" {
@@ -31,6 +33,7 @@ declare module "fastify" {
   interface FastifyInstance {
     /** Whether the dashboard has a Voice page, for the nav. */
     voicePage: boolean;
+    pilotDashboard: boolean;
   }
 }
 
@@ -54,6 +57,7 @@ export const dashboardRoutes: FastifyPluginAsync<DashboardOptions> = async (app,
 
   app.decorateRequest("user", null as unknown as UserDoc);
   app.decorate("voicePage", options.voice !== undefined);
+  app.decorate("pilotDashboard", options.pilot !== undefined);
 
   // Plain HTML forms post URL-encoded fields.
   app.addContentTypeParser("application/x-www-form-urlencoded", { parseAs: "string" }, (_request, body, done) => {
@@ -67,7 +71,7 @@ export const dashboardRoutes: FastifyPluginAsync<DashboardOptions> = async (app,
     const header = request.headers.authorization;
     const route = request.routeOptions.url ?? "";
     const workspaceRoute = /^\/(?:properties|appointments)(?:\/|$)/.test(route);
-    const protectedRoute = options.requireCredentials || workspaceRoute || route === "/realtime";
+    const protectedRoute = options.pilot !== undefined || options.requireCredentials || workspaceRoute || route === "/realtime";
     if (protectedRoute) reply.header("cache-control", "private, no-store");
     const user = header === undefined && !protectedRoute
       ? await database.users.findOne({}, { sort: { isAdmin: -1, createdAt: 1, _id: 1 } })
@@ -77,7 +81,7 @@ export const dashboardRoutes: FastifyPluginAsync<DashboardOptions> = async (app,
       if (header !== undefined) return reply.code(401).type("text/plain").send("Invalid user credentials.");
       return reply.code(503).type("text/plain").send("No dashboard User is configured yet.");
     }
-    if (workspaceRoute && !user.isAdmin) {
+    if (options.pilot ? !isPilotOperator(user, options.pilot) : workspaceRoute && !user.isAdmin) {
       return reply.code(403).type("text/plain").send("Only property workspace operators can access this page.");
     }
     request.user = user;
@@ -206,7 +210,7 @@ export const dashboardRoutes: FastifyPluginAsync<DashboardOptions> = async (app,
   });
 
   // Child plugins share the current User; Users and Runs add their own admin-only check.
-  await app.register(usersPortalRoutes, { database, defaultTimezone });
+  if (!options.pilot) await app.register(usersPortalRoutes, { database, defaultTimezone });
   await app.register(runRoutes, { database, timezoneOf });
   await app.register(propertyRoutes, { store: createAgentsStore(database.db), timezoneOf, now });
   if (options.voice) await app.register(voiceRoutes, { livekit: options.voice });
