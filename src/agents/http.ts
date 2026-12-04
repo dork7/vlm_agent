@@ -393,7 +393,9 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
     const path = await existingDatasetFile(datasetDir, relative);
     if (!path) return notFound(reply);
     try {
-      return reply.type(type).send(await readFile(path));
+      // Pilot access can be revoked at any time, so pilot image responses are never cached.
+      const cacheControl = options.pilot ? "private, no-store" : "private, max-age=300";
+      return reply.type(type).header("cache-control", cacheControl).send(await readFile(path));
     } catch {
       return notFound(reply);
     }
