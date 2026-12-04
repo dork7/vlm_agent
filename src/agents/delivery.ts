@@ -1,9 +1,17 @@
 import type { Filter, ObjectId } from "mongodb";
-import type { AgentsStore, AppointmentDoc, DeliveryKind, DeliveryStatus } from "./types.ts";
+import type { AgentsStore, AppointmentDoc, AppointmentState, DeliveryKind, DeliveryStatus } from "./types.ts";
 
 // grammY's default API timeout is 500 seconds. Give the response and final DB write time to finish.
 const REVIEW_AFTER_MS = 15 * 60_000;
 const reviewCutoff = (at: Date) => new Date(at.getTime() - REVIEW_AFTER_MS);
+
+const DELIVERY_STATES: Record<DeliveryKind, AppointmentState[]> = {
+  agent: ["requested"],
+  decision: ["confirmed", "declined", "location-shared"],
+  locationPrompt: ["confirmed"],
+  location: ["confirmed"],
+  locationNotice: ["location-shared"],
+};
 
 export function deliveryStatus(delivery: DeliveryStatus | undefined, at: Date = new Date()): DeliveryStatus["status"] | undefined {
   return delivery?.status === "sending" && (!delivery.lastAttemptAt || delivery.lastAttemptAt <= reviewCutoff(at))
@@ -13,7 +21,11 @@ export function deliveryStatus(delivery: DeliveryStatus | undefined, at: Date = 
 
 export async function startDelivery(store: AgentsStore, id: ObjectId, kind: DeliveryKind, now: () => Date): Promise<number | undefined> {
   const path = "delivery." + kind;
-  const result = await store.appointments.findOneAndUpdate({ _id: id, [path + ".status"]: { $in: [null, "pending", "failed"] } }, {
+  const result = await store.appointments.findOneAndUpdate({
+    _id: id, "customer.channel": "telegram", state: { $in: DELIVERY_STATES[kind] },
+    ...(kind === "agent" ? { agentNotifiedAt: null } : {}),
+    [path + ".status"]: { $in: [null, "pending", "failed"] },
+  }, {
     $set: { [path + ".status"]: "sending", [path + ".lastAttemptAt"]: now(), [path + ".deliveredAt"]: null, [path + ".error"]: null },
     $inc: { [path + ".attempts"]: 1 },
   }, { returnDocument: "after" });
@@ -42,13 +54,9 @@ export async function finishDelivery(
 export function canRetryNotice(appointment: AppointmentDoc, kind: DeliveryKind): boolean {
   const status = appointment.delivery?.[kind]?.status;
   if (status !== "failed" && status !== "pending") return false;
-  switch (kind) {
-    case "agent": return appointment.state === "requested" && !appointment.agentNotifiedAt;
-    case "decision": return appointment.state !== "requested";
-    case "locationPrompt": return appointment.state === "confirmed";
-    case "locationNotice": return appointment.state === "location-shared";
-    case "location": return false; // The Property Agent supplies the pin again.
-  }
+  // The Property Agent supplies the pin again.
+  return kind !== "location" && DELIVERY_STATES[kind].includes(appointment.state)
+    && (kind !== "agent" || !appointment.agentNotifiedAt);
 }
 
 /** Records an operator's verified outcome without contacting Telegram. */

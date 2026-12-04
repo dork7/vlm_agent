@@ -343,10 +343,20 @@ function reconcileRows(
   function choose(rows: WithId<DatasetRowDoc>[] | undefined) {
     return rows?.find((row) => !matched.has(String(row._id)));
   }
+  function chooseReference(reference: string, fingerprint: string) {
+    const candidates = byReference.get(reference)?.filter((row) => !matched.has(String(row._id))) ?? [];
+    // Older fingerprint-only imports can leave several IDs for the same reference.
+    const mapped = previousReferenceField === referenceField ? candidates.filter((row) => row.sourceReference === reference) : [];
+    const eligible = mapped.length ? mapped : candidates;
+    const current = eligible.filter((row) => !row.sourceRetired && !row.archived);
+    const retainedSource = eligible.filter((row) => !row.sourceRetired);
+    const preferred = current.length ? current : retainedSource.length ? retainedSource : eligible;
+    return preferred.find((row) => (row.sourceKey ?? sourceRowKey(row.data)) === fingerprint) ?? preferred[0];
+  }
   const rows: WithId<DatasetRowDoc>[] = records.map((source, index) => {
     const sourceKey = sourceRowKey(source);
     const sourceReference = referenceField ? source[referenceField]!.trim() : "";
-    const old = (sourceReference ? choose(byReference.get(sourceReference)) : undefined) ?? choose(byFingerprint.get(sourceKey));
+    const old = (sourceReference ? chooseReference(sourceReference, sourceKey) : undefined) ?? choose(byFingerprint.get(sourceKey));
     if (old) matched.add(String(old._id));
     const data = old?.workspaceManaged ? { ...old.data } : source;
     if (old?.workspaceManaged) {

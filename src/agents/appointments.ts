@@ -29,7 +29,12 @@ export async function transitionAppointment(
 ): Promise<Transition> {
   const from = (Object.keys(TRANSITIONS) as AppointmentState[]).filter((s) => TRANSITIONS[s].includes(to));
   const moved = await store.appointments.findOneAndUpdate(
-    { _id: id, state: { $in: from } },
+    {
+      _id: id, state: { $in: from },
+      ...(to === "location-shared" ? {
+        $or: [{ "customer.channel": { $ne: "telegram" } }, { "delivery.location.status": "sent" }],
+      } : {}),
+    },
     { $set: { state: to, ...(to === "location-shared" ? { locationSharedAt: now() } : { decidedAt: now() }), ...extra } },
     { returnDocument: "after" },
   );
