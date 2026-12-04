@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { Bot } from 'grammy';
 import { useMemoryMongo } from '../fakes/memory-mongo.ts';
 import { createAgentsStore, fixtureBot, fixtureDir } from './helpers.ts';
-import { createBotManager, installHandlers, sendListingCards } from '../../src/agents/telegram.ts';
+import { createBotManager, installHandlers, notifyPropertyAgent, sendListingCards } from '../../src/agents/telegram.ts';
 import { reconcileDelivery } from '../../src/agents/delivery.ts';
 import type { AppointmentDoc, AgentsStore } from '../../src/agents/types.ts';
 import { ObjectId } from 'mongodb';
@@ -80,11 +80,14 @@ describe('Telegram adapter', () => {
       await tg.location(77, prompt1!);
       expect((await store.appointments.findOne({ _id: first }))?.state).toBe('confirmed');
       expect((await store.appointments.findOne({ _id: first }))?.delivery?.location).toMatchObject({ status: 'failed', attempts: 1 });
+      const agentAcknowledgements = () => tg.calls.filter((c) => c.method === 'sendMessage' && c.payload.chat_id === 77 && c.payload.text.startsWith('Location sent to the customer'));
+      expect(agentAcknowledgements()).toHaveLength(0);
       await tg.location(77, prompt1!);
       expect((await store.appointments.findOne({ _id: first }))?.state).toBe('location-shared');
       expect((await store.appointments.findOne({ _id: first }))?.delivery?.location).toMatchObject({ status: 'sent', attempts: 2 });
       expect((await store.appointments.findOne({ _id: second }))?.state).toBe('confirmed');
       expect(tg.calls.filter((c) => c.method === 'sendLocation').map((c) => c.payload.chat_id)).toEqual([101, 101]);
+      expect(agentAcknowledgements()).toHaveLength(1);
       expect(tg.calls.filter((c) => c.method === 'sendMessage' && c.payload.chat_id === 101).map((c) => c.payload.text)).toEqual([
         expect.stringContaining('is confirmed'), expect.stringContaining('That location is for'),
       ]);
@@ -211,6 +214,9 @@ describe('Telegram adapter', () => {
       expect((await store.appointments.findOne({ _id: appointmentId }))?.state).toBe('confirmed');
       expect((await store.appointments.findOne({ _id: appointmentId }))?.delivery?.decision).toMatchObject({ status: 'failed', attempts: 1 });
       const beforeRetry = tg.calls.filter((call) => call.method === 'sendMessage' && call.payload.chat_id === 909).length;
+      await tg.callback(77, appointmentId, 'yes');
+      await tg.callback(77, appointmentId, 'no');
+      expect(tg.calls.filter((call) => call.method === 'sendMessage' && call.payload.chat_id === 909)).toHaveLength(beforeRetry);
       const retryResults = await Promise.all([manager.retryNotification(doc._id, appointmentId, 'decision'), manager.retryNotification(doc._id, appointmentId, 'decision')]);
       expect(retryResults.sort()).toEqual(['sent', 'unavailable']);
       expect(tg.calls.filter((call) => call.method === 'sendMessage' && call.payload.chat_id === 909)).toHaveLength(beforeRetry + 1);
@@ -218,6 +224,23 @@ describe('Telegram adapter', () => {
       expect((await store.appointments.findOne({ _id: appointmentId }))?.state).toBe('confirmed');
       expect(await store.appointments.countDocuments({ botId: doc._id })).toBe(1);
       expect(await manager.retryNotification(doc._id, appointmentId, 'decision')).toBe('unavailable');
+    } finally { await f.cleanup(); }
+  });
+  it('does not claim an agent notice from a stale requested Appointment after a decision', async () => {
+    const f = await fixtureDir();
+    try {
+      const store = createAgentsStore(database().db), doc = await fixtureBot(store, null, 77);
+      const id = await appointment(store, doc._id, '909');
+      const tg = fakeTelegram();
+      installHandlers(tg.bot, { store, botId: doc._id, datasetDir: f.dir, timezone: 'UTC', now, engine: { handleMessage: async () => ({ text: '', listings: [] }) } });
+      const stale = (await store.appointments.findOne({ _id: id }))!;
+      await tg.callback(77, id, 'no');
+
+      expect(await notifyPropertyAgent(store, tg.bot.api, doc, stale, 'UTC', now)).toBe('unavailable');
+      expect(tg.calls.some((c) => c.method === 'sendMessage' && c.payload.chat_id === 77)).toBe(false);
+      expect(await store.appointments.findOne({ _id: id })).toMatchObject({
+        state: 'declined', delivery: { agent: { status: 'pending', attempts: 0 }, decision: { status: 'sent' } },
+      });
     } finally { await f.cleanup(); }
   });
   it('tracks and retries a failed Property Agent location prompt', async () => {

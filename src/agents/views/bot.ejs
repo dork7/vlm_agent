@@ -35,7 +35,7 @@
 <% } %>
 <h2>Property Agent</h2>
 <% if (bot.propertyAgent.telegramId === null) { %>
-  <p class="warn">No Property Agent is linked, so customers cannot book viewings.</p>
+  <p class="warn">Telegram viewing requests require a linked Property Agent. Phone viewing requests are managed in <a href="/appointments">Appointments</a>.</p>
 <% } else { %>
   <p>Linked: <%= bot.propertyAgent.name || 'Property Agent' %> (Telegram ID <%= bot.propertyAgent.telegramId %>).</p>
   <form class="inline" method="post" action="/agents/bots/<%= id %>/unlink"><button type="submit">Unlink</button></form>

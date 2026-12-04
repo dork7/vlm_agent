@@ -94,6 +94,36 @@ describe('Dataset import and search', () => {
       expect(await getListing(store, dataset._id, original.id)).toMatchObject({ id: original.id, price: 5500 });
     } finally { await f.cleanup(); }
   });
+  it('maps an existing brokerage reference to the current Listing instead of a retired import', async () => {
+    const f = await fixtureDir();
+    try {
+      const sourceFile = 'legacy.csv';
+      const store = createAgentsStore(database().db);
+      const writePrice = (price: number) => f.write(sourceFile, `ref,area,type,rent,photos,terms\nHOME-01,Marina,studio,${price},,monthly`);
+      await writePrice(5200);
+      const dataset = await importDataset({ store, datasetDir: f.dir, sourceFile, mapping });
+      const [earlier] = await searchListings(store, dataset._id, { location: 'Marina' });
+      const refresh = () => importDataset({ store, datasetDir: f.dir, sourceFile, datasetId: dataset._id });
+      await writePrice(5500);
+      await refresh();
+      const [current] = await searchListings(store, dataset._id, { location: 'Marina' });
+      expect(current!.id).not.toBe(earlier!.id);
+
+      await writePrice(5800);
+      await importDataset({ store, datasetDir: f.dir, sourceFile, datasetId: dataset._id, referenceField: 'ref' });
+      expect(await getListing(store, dataset._id, current!.id)).toMatchObject({ id: current!.id, price: 5800 });
+      expect(await getListing(store, dataset._id, earlier!.id)).toBeNull();
+      expect(await store.rows.findOne({ _id: new ObjectId(earlier!.id) })).toMatchObject({ sourceRetired: true, price: 5200 });
+
+      await f.write(sourceFile, 'ref,area,type,rent,photos,terms\nHOME-02,Downtown,studio,5100,,monthly');
+      await refresh();
+      expect(await getListing(store, dataset._id, current!.id)).toBeNull();
+      await writePrice(6100);
+      await refresh();
+      expect(await getListing(store, dataset._id, current!.id)).toMatchObject({ id: current!.id, price: 6100 });
+      expect(await getListing(store, dataset._id, earlier!.id)).toBeNull();
+    } finally { await f.cleanup(); }
+  });
   it('keeps old stock visible through a partial database failure and can retry the same source', async () => {
     const fixture = await fixtureDir();
     const store = createAgentsStore(database().db);

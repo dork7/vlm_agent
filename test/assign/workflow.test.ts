@@ -429,6 +429,25 @@ describe("Task assignment workflow", () => {
     expect((await owner.get(`/assign/tasks/${jammed._id}`)).body).toContain("Waiting for keys");
     expect(await store.tasks.countDocuments({ blockedReason: { $exists: true } })).toBe(0);
   });
+  it("redirects an Assignee status change to a focusable confirmation that page.js refocuses after fragment navigation", async () => {
+    const owner = browser(); await owner.login("guestfocus@example.com");
+    await owner.post("/assign/tasks", { title: "Keys" });
+    const store = await openAssignStore(db), template = (await store.tasks.findOne({ title: "Keys" }))!;
+    await owner.post("/assign/lists", { name: "Focus", taskIds: template._id.toHexString(), person: "Rami" });
+    const copy = await copyFor(store, template), assignment = (await store.assignments.findOne({ active: true }))!;
+    const link = `/l/${assignment.code}`;
+    for (const status of ["blocked", "done"]) {
+      const reply = await postForm(`${link}/tasks/${copy._id}/status`, `status=${status}&returnTo=1&note=Waiting`);
+      expect(reply.statusCode).toBe(303);
+      expect(reply.headers.location).toBe(`${link}?updated=${copy._id}&status=${status}#task-${copy._id}`);
+      const page = (await app.inject({ method: "GET", url: String(reply.headers.location).split("#")[0]! })).body;
+      expect(page).toContain(`<article id="task-${copy._id}" class="task-row" aria-labelledby="title-${copy._id}" tabindex="-1"><p role="status" class="notice" tabindex="-1" data-status-notice>`);
+    }
+    const script = (await app.inject({ method: "GET", url: "/assign/assets/page.js" })).body;
+    // The redirect's #task-<id> fragment can move focus to body or the Task after deferred scripts run (#55).
+    expect(script).toContain('addEventListener("pageshow"');
+    expect(script).toMatch(/active === document\.body \|\| active === fragment\) statusNotice\.focus\(\)/);
+  });
   describe("Create List from selection and the Lists sidebar", () => {
     it("creates a Draft List without a Person and records no first assignment", async () => {
       const { owner, store, id, tid } = await seedTasks("draft@example.com", ["A", "B"]);

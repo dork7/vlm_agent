@@ -162,7 +162,8 @@ describe('Agent engine', () => {
       expect((await transitionAppointment(store, appointment._id, 'confirmed')).ok).toBe(true);
       expect((await transitionAppointment(store, appointment._id, 'confirmed')).ok).toBe(false);
       expect((await transitionAppointment(store, appointment._id, 'declined')).ok).toBe(false);
-      expect((await transitionAppointment(store, appointment._id, 'location-shared')).ok).toBe(true);
+      expect(await transitionAppointment(store, appointment._id, 'location-shared')).toEqual({ ok: false, reason: 'invalid', current: 'confirmed' });
+      expect(await store.appointments.findOne({ _id: appointment._id })).toMatchObject({ state: 'confirmed', locationSharedAt: null });
     } finally { await f.cleanup(); }
   });
   it('does not pass through invented listing prices from an LLM reply', async () => {
