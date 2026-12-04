@@ -31,11 +31,20 @@ describe("Appointment storage compatibility", () => {
       ...sip, _id: new ObjectId(), customer: { channel: "telegram", chatId: "fixture-chat", name: "Telegram customer" },
       scheduledFor: new Date("2027-01-01T09:00:00Z"), state: "location-shared",
       agentNotifiedAt: createdAt, locationPromptMessageId: 1, decidedAt: createdAt, locationSharedAt: createdAt,
+      requestIds: ["fixture-request"],
     };
     await appointments.insertMany([owner, otherOwner, sip, telegram]);
 
+    const legacyReplayIndex = "appointment_inbound_request_unique";
+    await appointments.createIndex(
+      { botId: 1, "customer.channel": 1, "customer.chatId": 1, requestIds: 1 },
+      { name: legacyReplayIndex, unique: true, partialFilterExpression: { requestIds: { $type: "string" } } },
+    );
     await ensureAgentsIndexes(agents);
     await ensureAgentsIndexes(agents);
+
+    const activeBookingKey = { botId: 1, "customer.channel": 1, "customer.chatId": 1, listingId: 1, scheduledFor: 1 };
+    const inboundBookingKey = { ...activeBookingKey, requestIds: 1 };
     expect(await agents.appointments.indexes()).toEqual(expect.arrayContaining([
       expect.objectContaining({ key: { botId: 1, state: 1, createdAt: -1 } }),
       expect.objectContaining({ key: { scheduledFor: 1 } }),
@@ -43,7 +52,10 @@ describe("Appointment storage compatibility", () => {
         key: { botId: 1, listingId: 1, "customer.channel": 1, "customer.chatId": 1, scheduledFor: 1 },
         unique: true, partialFilterExpression: { "customer.channel": "sip" },
       }),
+      expect.objectContaining({ name: "active_appointment_unique", key: activeBookingKey, unique: true }),
+      expect.objectContaining({ name: "appointment_inbound_booking_unique", key: inboundBookingKey, unique: true }),
     ]));
+    expect(await agents.appointments.indexExists(legacyReplayIndex)).toBe(false);
 
     expect(await agents.appointments.find({ scheduledFor: { $gte: start, $lt: end } })
       .sort({ scheduledFor: 1, _id: 1 }).toArray()).toEqual([sip, telegram]);
@@ -51,11 +63,24 @@ describe("Appointment storage compatibility", () => {
       .sort({ createdAt: -1, _id: -1 }).toArray()).toEqual([telegram]);
     expect(await agents.appointments.findOne({ _id: owner._id, "customer.channel": "sip" })).toBeNull();
     await expect(agents.appointments.insertOne({ ...sip, _id: new ObjectId() })).rejects.toMatchObject({ code: 11000 });
+    await expect(agents.appointments.insertOne({ ...telegram, _id: new ObjectId(), requestIds: ["another-request"] }))
+      .rejects.toMatchObject({ code: 11000, keyPattern: activeBookingKey });
+    await expect(agents.appointments.insertOne({ ...telegram, _id: new ObjectId(), state: "declined" }))
+      .rejects.toMatchObject({ code: 11000, keyPattern: inboundBookingKey });
+    const anotherListing = { ...telegram, _id: new ObjectId(), listingId: new ObjectId() };
+    await agents.appointments.insertOne(anotherListing);
+    expect(await agents.appointments.findOne({ _id: anotherListing._id })).toEqual(anotherListing);
 
     const ownerMonthKey = { ownerId: 1, startsAt: 1 } as const;
     const ownerRequestKey = { ownerId: 1, sourceRoom: 1, propertyId: 1, startsAt: 1 } as const;
     // Bot rows all lack the four fields in the snapshot's unique owner index.
     await expect(appointments.createIndex(ownerRequestKey, { unique: true })).rejects.toMatchObject({ code: 11000 });
+    const legacySharedAppointments = db.collection("legacySharedAppointments");
+    await legacySharedAppointments.insertMany([owner, otherOwner]);
+    await legacySharedAppointments.createIndex(ownerRequestKey, { unique: true });
+    await legacySharedAppointments.insertOne(sip);
+    await expect(legacySharedAppointments.insertOne(telegram))
+      .rejects.toMatchObject({ code: 11000, keyPattern: ownerRequestKey });
 
     const ownerAppointments = db.collection<typeof owner>("ownerAppointments");
     await ownerAppointments.insertMany([owner, otherOwner]);
