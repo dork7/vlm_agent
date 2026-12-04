@@ -27,7 +27,7 @@ export type HandlerContext = {
 
 /** The caption of a Listing's card, straight from its Dataset row. */
 export function cardCaption(listing: Listing): string {
-  const lines = [`📍 ${listing.location}`, `🏠 ${listing.unitType}`, `💰 ${listing.priceText}`, `💳 ${listing.payment || "Payment terms: not specified"}`];
+  const lines = [`📍 ${listing.location}`, `🏠 ${listing.unitType}`, `💰 ${listing.priceText}`, `💳 ${listing.payment.trim() ? listing.payment : "Payment terms: not specified"}`];
   return lines.join("\n").slice(0, 1024);
 }
 

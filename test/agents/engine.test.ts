@@ -5,6 +5,7 @@ import { createAgentsStore, fixtureBot, fixtureDataset, fixtureDir } from './hel
 import { ensureAgentsIndexes } from '../../src/agents/types.ts';
 import { createEngine } from '../../src/agents/engine.ts';
 import { transitionAppointment } from '../../src/agents/appointments.ts';
+import { cardCaption } from '../../src/agents/telegram.ts';
 import type { AgentLlm, AgentLlmRequest } from '../../src/agents/llm.ts';
 
 const now = () => new Date('2026-11-28T10:00:00Z');
@@ -119,6 +120,35 @@ describe('Agent engine', () => {
       expect(reply.listings.find((listing) => listing.location === 'Downtown')?.payment).toBe('monthly');
     } finally { await f.cleanup(); }
   });
+  it.each([
+    ['customer budget', 'The Downtown studio is AED 4,321 per month.'],
+    ['different listing', 'The Marina 2BHK is AED 5,500 yearly.'],
+    ['assistant draft', 'The Downtown studio is AED 4,321 per month.'],
+  ])('keeps the selected listing and its card when the model quotes the %s', async (scenario, quote) => {
+    const f = await fixtureDir();
+    try {
+      const store = createAgentsStore(database().db);
+      const dataset = await fixtureDataset(store, f.dir);
+      const bot = await fixtureBot(store, dataset._id);
+      const payment = '4 cheques (AED 1,000 per cheque)';
+      await store.rows.updateOne({ datasetId: dataset._id, location: 'Downtown' }, {
+        $set: { 'data.rent': '4,000 / month', 'data.terms': payment },
+      });
+      const llm: AgentLlm = async ({ messages }) => messages.at(-1)?.role === 'tool'
+        ? { text: quote, toolCalls: [] }
+        : { text: scenario === 'assistant draft' ? quote : null, toolCalls: [call('search_listings', {})] };
+      const engine = createEngine({ store, llm, defaultTimezone: 'UTC', now });
+      const question = scenario === 'customer budget'
+        ? 'My budget is AED 4,321. What is the rent for the Downtown studio?'
+        : 'What is the rent for the Downtown studio?';
+      const reply = await engine.handleMessage({ botId: bot._id, channel: 'console', chatId: scenario, text: question });
+
+      expect(reply.text).toContain('I can only quote the price and payment terms shown');
+      const card = reply.listings.find(({ location }) => location === 'Downtown');
+      expect(card).toMatchObject({ priceText: 'AED 4,000 / month', payment });
+      expect(cardCaption(card!)).toContain(`💰 AED 4,000 / month\n💳 ${payment}`);
+    } finally { await f.cleanup(); }
+  });
   it('does not treat a matching price as valid for a fictional location', async () => {
     const f = await fixtureDir();
     try {
@@ -167,20 +197,27 @@ describe('Agent engine', () => {
       expect(reply.text).toBe('Downtown studio is 4,000 monthly.');
     } finally { await f.cleanup(); }
   });
-  it('states payment terms are unspecified instead of inventing them', async () => {
+  it.each([
+    ['What are the payment terms?', 'Downtown studio has monthly payments.', ''],
+    ['Can I pay in cheques for the Downtown studio?', 'Let me show you the options.', '  '],
+    ['What payment methods are accepted for the Downtown studio?', 'The landlord accepts cash.', 'Bank transfer only'],
+  ])('answers %s with the selected listing’s terms', async (question, modelReply, payment) => {
     const f = await fixtureDir();
     try {
       const store = createAgentsStore(database().db);
       const dataset = await fixtureDataset(store, f.dir);
       const bot = await fixtureBot(store, dataset._id);
-      await store.rows.updateOne({ datasetId: dataset._id, location: 'Downtown' }, { $set: { 'data.terms': '' } });
+      await store.rows.updateOne({ datasetId: dataset._id, location: 'Downtown' }, { $set: { 'data.terms': payment } });
       const engine = createEngine({ store, defaultTimezone: 'UTC', now, llm: async (request) => request.messages.some((message) => message.role === 'tool')
-        ? { text: 'Downtown studio has monthly payments.', toolCalls: [] }
+        ? { text: modelReply, toolCalls: [] }
         : { text: null, toolCalls: [call('search_listings', { location: 'Downtown', unit_type: 'studio' })] } });
 
-      const reply = await engine.handleMessage({ botId: bot._id, channel: 'console', chatId: 'missing-terms', text: 'What are the payment terms?' });
+      const reply = await engine.handleMessage({ botId: bot._id, channel: 'console', chatId: 'missing-terms', text: question });
 
-      expect(reply.text).toContain('payment terms are not specified');
+      const text = payment.trim() || 'payment terms are not specified';
+      expect(reply.text).toContain(text);
+      expect(reply.text).not.toBe(modelReply);
+      expect(cardCaption(reply.listings[0]!)).toContain(payment.trim() || 'Payment terms: not specified');
     } finally { await f.cleanup(); }
   });
   it('allows the exact AED price and supplied payment terms for the uniquely named listing', async () => {
@@ -267,7 +304,8 @@ describe('Agent engine', () => {
       const engine = createEngine({ store, defaultTimezone: 'UTC', now, llm: async (request) => scenario.includes('clarification') || request.messages.some((message) => message.role === 'tool')
         ? { text, toolCalls: [] }
         : { text: null, toolCalls: [call('search_listings', {})] } });
-      const reply = await engine.handleMessage({ botId: bot._id, channel: 'console', chatId: scenario, text: 'Show me listings.' });
+      const question = scenario === 'each cheque amount' ? 'How much is each cheque for the Downtown studio?' : 'Show me listings.';
+      const reply = await engine.handleMessage({ botId: bot._id, channel: 'console', chatId: scenario, text: question });
       expect(reply.text).toBe(allowed ? text : "Sorry, I can only quote the price and payment terms shown for a specific listing. Tell me which listing you mean and I'll check it.");
     } finally { await f.cleanup(); }
   });
@@ -470,6 +508,26 @@ describe('Agent engine', () => {
       expect(await send('What was the studio price?')).toEqual({ text: 'The Downtown studio is AED 4,000 monthly.', listings: [] });
       await store.rows.updateOne({ datasetId: dataset._id, location: 'Downtown' }, { $set: { archived: true } });
       expect((await send('Can you repeat the price?')).text).toContain('I can only quote');
+    } finally { await f.cleanup(); }
+  });
+  it('resolves a follow-up about the last card without borrowing a price from older cards', async () => {
+    const f = await fixtureDir();
+    try {
+      const store = createAgentsStore(database().db);
+      const dataset = await fixtureDataset(store, f.dir);
+      const bot = await fixtureBot(store, dataset._id);
+      const engine = createEngine({ store, defaultTimezone: 'UTC', now, llm: async ({ messages }) => {
+        const last = messages.at(-1);
+        if (last?.role === 'tool') return { text: 'Here is a listing.', toolCalls: [] };
+        const location = /^Show (Marina|Downtown)\.$/.exec(last?.content ?? '')?.[1];
+        if (location) return { text: null, toolCalls: [call('search_listings', { location })] };
+        return { text: last?.content === 'What does it cost?' ? 'AED 4,000 monthly.' : 'Marina 2BHK is AED 5,500 yearly.', toolCalls: [] };
+      } });
+      const send = (text: string) => engine.handleMessage({ botId: bot._id, channel: 'console', chatId: 'last-card', text });
+      expect((await send('Show Marina.')).listings[0]?.location).toBe('Marina');
+      expect((await send('Show Downtown.')).listings[0]?.location).toBe('Downtown');
+      expect((await send('What does it cost?')).text).toBe('AED 4,000 monthly.');
+      expect((await send('How much is that listing?')).text).toContain('I can only quote');
     } finally { await f.cleanup(); }
   });
   it('allows a new request after decline while retaining replay identity across decisions', async () => {

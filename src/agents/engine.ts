@@ -3,7 +3,7 @@ import type { Tool } from "../llm/openrouter.ts";
 import { instantToWallClock, todayIn, formatInstant } from "../time.ts";
 import { parseViewingTime } from "./appointments.ts";
 import { availableListing, getListing, searchListings, toListing } from "./dataset.ts";
-import { checkListingQuotes } from "./quotes.ts";
+import { asksPaymentTerms, checkListingQuotes, formatListingRent } from "./quotes.ts";
 import type { AgentChatMessage, AgentLlm } from "./llm.ts";
 import { ACTIVE_APPOINTMENT_STATES, DELIVERY_KINDS, type AgentBotDoc, type AgentsStore, type AppointmentDoc, type DatasetDoc, type Listing } from "./types.ts";
 
@@ -23,8 +23,6 @@ export type ChatReply = { text: string; listings: Listing[] };
 
 const MAX_HISTORY = 20;
 const MAX_ROUNDS = 6;
-
-const asksPaymentTerms = (text: string) => /\b(?:payment\s+terms?|how\s+(?:do|can)\s+i\s+pay|payment\s+options?)\b/i.test(text);
 
 export class EngineError extends Error {}
 
@@ -102,11 +100,12 @@ export function createEngine(options: EngineOptions) {
       const shown = m.listingIds.flatMap((id) => {
         const l = listings.get(String(id));
         if (!l) return [];
-        return [`id ${l.id}: ${l.location}, ${l.unitType}, ${l.priceText}, ${l.payment}`];
+        return [`id ${l.id}: ${l.location}, ${l.unitType}, ${formatListingRent(l.priceText)}, ${l.payment}`];
       });
       return { role: "assistant", content: shown.length ? `${m.text}\n[Listings shown with this reply: ${shown.join(" | ")}]` : m.text };
     });
-    return { messages, listings };
+    const lastCards = recent.findLast((message) => message.role === "bot" && message.listingIds.length)?.listingIds;
+    return { messages, listings, lastCardId: lastCards?.length === 1 ? String(lastCards[0]) : undefined };
   }
 
   const forLlm = (l: Listing) => ({ id: l.id, location: l.location, unit_type: l.unitType, price: l.priceText, payment: l.payment, details: Object.fromEntries(Object.entries(l.data).filter(([k]) => !/image|photo|picture/i.test(k))) });
@@ -121,7 +120,10 @@ export function createEngine(options: EngineOptions) {
       location: str(args.location), unitType: str(args.unit_type), minPrice: num(args.min_price), maxPrice: num(args.max_price),
       sort: args.sort === "price_desc" ? ("price_desc" as const) : ("price_asc" as const),
     };
-    const find = async (f: typeof filters) => (await searchListings(store, bot.datasetId!, { ...f, limit: limit + skip.size })).filter((l) => !skip.has(l.id)).slice(0, limit);
+    const find = async (f: typeof filters) => (await searchListings(store, bot.datasetId!, { ...f, limit: limit + skip.size }))
+      .filter((l) => !skip.has(l.id))
+      .slice(0, limit)
+      .map((listing) => ({ ...listing, priceText: formatListingRent(listing.priceText) }));
     const exact = await find(filters);
     if (exact.length) return { listings: exact, result: { count: exact.length, listings: exact.map(forLlm) } };
     const alternatives: Listing[] = [];
@@ -226,11 +228,15 @@ export function createEngine(options: EngineOptions) {
           messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(result) });
         }
       }
-      const { valid, selected } = checkListingQuotes(text ?? "", input.text, [...context.listings.values()], locations, unitTypes);
-      if (!valid || (selected && asksPaymentTerms(input.text) && !selected.payment)) {
-        text = selected && !selected.payment
-          ? `The payment terms are not specified for this ${selected.unitType} in ${selected.location}. Please confirm them with the Property Agent.`
-          : "Sorry, I can only quote the price and payment terms shown for a specific listing. Tell me which listing you mean and I'll check it.";
+      const { valid, selected } = checkListingQuotes(text ?? "", input.text, [...context.listings.values()], locations, unitTypes, context.lastCardId);
+      if (selected && asksPaymentTerms(input.text)) {
+        const label = `${selected.unitType} in ${selected.location}`;
+        const rent = formatListingRent(selected.priceText);
+        text = selected.payment.trim()
+          ? `For this ${label}:${rent ? `\nRent: ${rent}` : ""}\nPayment terms: ${selected.payment}`
+          : `The payment terms are not specified for this ${label}. Please confirm them with the Property Agent.`;
+      } else if (!valid) {
+        text = "Sorry, I can only quote the price and payment terms shown for a specific listing. Tell me which listing you mean and I'll check it.";
       }
       const finalText = (text ?? "").trim() || "Sorry, I couldn't work that out. Could you say it another way?";
       await store.messages.insertMany([

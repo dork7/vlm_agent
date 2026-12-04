@@ -56,8 +56,12 @@ const dateFormats = [new RegExp(String.raw`\b\d{1,2}\s+(?:${monthNames})(?:\s+\d
   /\b\d{4}-\d{1,2}-\d{1,2}\b/g, /\b\d{1,2}\/\d{1,2}\/\d{2,4}\b/g];
 const timeFormats = [/\b\d{1,2}:\d{2}\b/g, /\b\d{1,2}\s*(?:a\.?m\.?|p\.?m\.?)\b/gi];
 const phoneFormat = /(?:\+\d{1,3}[\s().-]*)?\b\d{2,4}(?:[\s().-]+\d{2,4}){2,4}\b/g;
-const numericPrice = new RegExp(String.raw`^\s*${amount}(?:\s*/\s*(?:${allPeriodWords}))?\s*$`, "i");
+const numericPrice = new RegExp(String.raw`^\s*${amount}(?:(?:\s*/\s*|\s+(?:(?:per|a)\s+)?)(?:${allPeriodWords}))?\s*$`, "i");
 const parseAmount = (value: string) => Number(value.replace(/[,k]/gi, "")) * (/k$/i.test(value) ? 1000 : 1);
+
+export const formatListingRent = (priceText: string) => numericPrice.test(priceText) ? `AED ${priceText.trim()}` : priceText;
+export const asksPaymentTerms = (text: string) => /\b(?:payment\s+(?:terms?|options?|plans?|schedules?|methods?)|(?:how\s+(?:do|can|should)\s+i|can\s+i)\s+pay|how\s+many\s+(?:cheques?|checks?|instal{1,2}ments?))\b/i.test(text);
+const asksForQuote = (text: string) => asksPaymentTerms(text) || /\b(?:rent|costs?|price|deposit|fees?|how\s+much)\b/i.test(text);
 
 function isDeposit(text: string, start: number, end: number) {
   return depositLabel.test(text.slice(0, start)) || afterDepositAmount.test(text.slice(end));
@@ -248,7 +252,7 @@ function paymentFacts(text: string) {
 }
 
 function claimsMatch(listing: Listing, quotes: ReturnType<typeof moneyFacts>, terms: string[]): boolean {
-  const price = moneyFacts(numericPrice.test(listing.priceText) ? "AED " + listing.priceText : listing.priceText);
+  const price = moneyFacts(formatListingRent(listing.priceText));
   const payment = moneyFacts(listing.payment);
   const suppliedTerms = paymentFacts(listing.payment);
   const priceTerms = paymentFacts(listing.priceText);
@@ -265,13 +269,17 @@ function claimsMatch(listing: Listing, quotes: ReturnType<typeof moneyFacts>, te
 }
 
 const normalize = (value: string) => value.toLowerCase().replace(/(\d)\s*-?\s*bhk\b/g, "$1bhk");
+const normalizeArea = (value: string) => {
+  const name = normalize(value.trim());
+  return name.replace(/^dubai\s+|\s+dubai$/g, "") || name;
+};
 const names = (values: string[]) => [...new Set(values.map((value) => normalize(value.trim())).filter(Boolean))].map((name) => {
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return { name, pattern: new RegExp("(?<![\\p{L}\\p{N}])" + escaped + "(?![\\p{L}\\p{N}])", "u") };
 });
 
-export function checkListingQuotes(reply: string, question: string, listings: Listing[], locations: string[], unitTypes: string[]) {
-  const areaNames = names(locations);
+export function checkListingQuotes(reply: string, question: string, listings: Listing[], locations: string[], unitTypes: string[], lastCardId?: string) {
+  const areaNames = names(locations.map(normalizeArea));
   const unitNames = names(unitTypes);
   const references = (text: string) => {
     const normalized = normalize(text);
@@ -280,11 +288,18 @@ export function checkListingQuotes(reply: string, question: string, listings: Li
       units: unitNames.filter(({ pattern }) => pattern.test(normalized)).map(({ name }) => name),
     };
   };
-  const matching = (areas: string[], units: string[]) => listings.filter((listing) =>
-    (!areas.length || areas.includes(normalize(listing.location))) && (!units.length || units.includes(normalize(listing.unitType))));
+  const matching = (candidates: Listing[], areas: string[], units: string[]) => candidates.filter((listing) =>
+    (!areas.length || areas.includes(normalizeArea(listing.location))) && (!units.length || units.includes(normalize(listing.unitType.trim()))));
   let { areas, units } = references(question);
-  let context = matching(areas, units);
-  let selected = context.length === 1 ? context[0] : undefined;
+  const named = areas.length > 0 || units.length > 0;
+  const previousCard = !named && lastCardId !== undefined && /\b(?:it|(?:this|that|the\s+(?:last|previous))\s+(?:one|listing|property|card))\b/i.test(question);
+  const questionListings = previousCard ? listings.filter(({ id }) => id === lastCardId) : matching(listings, areas, units);
+  // A quote for a named listing stays within the customer's selection. Broad searches
+  // and comparisons can still quote separately identified listings.
+  const scoped = (named || previousCard) && areas.length <= 1 && units.length <= 1 && asksForQuote(question);
+  const candidates = scoped ? questionListings : listings;
+  const requested = scoped && questionListings.length === 1 ? questionListings[0] : undefined;
+  let selected = questionListings.length === 1 ? questionListings[0] : undefined;
   // Keep the first dot in p.a. with the amount. Its final dot can close the sentence.
   const sentences = reply.match(/(?:\bp\.(?:a|y)(?=\.)|\bp\.(?:c\.)?m(?=\.)|[^.!?;\n]|\.(?=\d))+(?:[!?]|\.(?!\d))?/gi) ?? [];
   for (const sentence of sentences) {
@@ -306,8 +321,9 @@ export function checkListingQuotes(reply: string, question: string, listings: Li
       } else if (ref.units.length) {
         units = ref.units;
       }
-      context = matching(areas, units);
-      selected = context.length === 1 ? context[0] : undefined;
+      const context = matching(candidates, areas, units);
+      const subjectListing = context.length === 1 ? context[0] : undefined;
+      selected = requested ?? subjectListing;
       const safeClause = clause.replace(/\b\d{1,2}\s*p\.?m\.?\b/gi, "");
       const quotes = moneyFacts(clause);
       const terms = paymentFacts(safeClause);
@@ -331,7 +347,7 @@ export function checkListingQuotes(reply: string, question: string, listings: Li
         /^\s*(?:which\s+(?:payment|option)|(?:monthly|yearly|weekly|quarterly)\s+or\s+(?:monthly|yearly|weekly|quarterly)\b)/i.test(clause)
       );
       if (!quotes.length && !unqualified && (!terms.length || (preferenceQuestion && !terms.some((term) => /[%=]/.test(term))))) continue;
-      if (unboundCadence || unqualified || unidentified || ref.areas.length > 1 || !context.some((listing) => claimsMatch(listing, quotes, terms))) {
+      if (unboundCadence || unqualified || unidentified || ref.areas.length > 1 || !subjectListing || !claimsMatch(subjectListing, quotes, terms)) {
         return { valid: false, selected };
       }
     }

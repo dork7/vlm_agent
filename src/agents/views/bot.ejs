@@ -58,7 +58,7 @@
     var imgs = document.createElement("div"); imgs.className = "imgs";
     (l.images || []).forEach(function (src) { var i = document.createElement("img"); i.alt = ""; i.src = "/agents/files/" + src.split("/").map(encodeURIComponent).join("/"); i.onerror = function () { i.remove(); }; imgs.appendChild(i); });
     var t = document.createElement("div");
-    [["📍 ", l.location], ["🏠 ", l.unitType], ["💰 ", l.priceText], ["💳 ", l.payment]].forEach(function (p) { if (p[1]) { var d = document.createElement("div"); d.textContent = p[0] + p[1]; t.appendChild(d); } });
+    [["📍 ", l.location], ["🏠 ", l.unitType], ["💰 ", l.priceText], ["💳 ", l.payment.trim() ? l.payment : "Payment terms: not specified"]].forEach(function (p) { if (p[1]) { var d = document.createElement("div"); d.textContent = p[0] + p[1]; t.appendChild(d); } });
     c.appendChild(imgs); c.appendChild(t); box.appendChild(c);
   }
   document.getElementById("chat-form").addEventListener("submit", function (e) {
