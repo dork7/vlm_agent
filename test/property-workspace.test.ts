@@ -128,10 +128,31 @@ describe("property workspace and voice handoff", () => {
       scheduledFor: new Date("2027-01-01T08:00:00Z"), state: "confirmed", agentNotifiedAt: now(),
       locationPromptMessageId: null, createdAt: now(), decidedAt: now(), locationSharedAt: null,
     });
-    await store.rows.updateOne({ _id: harbour._id }, { $set: { archived: true } });
+    await fixtures.write("remap.csv", "ref,title,area,type,rent,photos,terms\nREF-2,Meadow Tower,Old Downtown,2BHK,7000,,yearly");
+    await importDataset({ store, datasetDir: fixtures.dir, sourceFile: "remap.csv", datasetId: dataset._id, now });
+    expect((await voiceSearch("Authored Harbour")).json()).toEqual({ properties: [] });
+    expect((await voiceSearch("Manual Harbour")).json()).toMatchObject({ properties: [{ id: String(manual._id) }] });
+    expect((await app.inject({ method: "POST", url: PROPERTY_VOICE_PATH, headers: worker, payload: {
+      room, action: "request_viewing", propertyId: String(harbour._id), customer: "New customer",
+      startsAt: "2027-01-02T08:00:00Z",
+    } })).statusCode).toBe(422);
+    expect(await store.appointments.countDocuments({ listingId: harbour._id })).toBe(1);
+    const withdrawn = await app.inject({ url: `/properties/${harbour._id}`, headers: operator });
+    expect(withdrawn.body).toContain("withdrawn from the source file");
+    expect((await post(`/properties/${harbour._id}/visibility`, { action: "restore" })).statusCode).toBe(409);
+    const archivedPage = await app.inject({ url: `/properties?dataset=${dataset._id}&q=Authored+Harbour&visibility=archived`, headers: operator });
+    expect(archivedPage.body).toContain("Withdrawn");
     const archive = await app.inject({ url: "/appointments?month=2027-01", headers: operator });
     expect(archive.body).toContain("Original Harbour snapshot");
     expect(archive.body).toContain("Archived or unavailable");
+
+    await fixtures.write("remap.csv", "ref,title,area,type,rent,photos,terms\nREF-1,Harbour Court,Old Marina,studio,5000,,monthly");
+    await importDataset({ store, datasetDir: fixtures.dir, sourceFile: "remap.csv", datasetId: dataset._id, now });
+    expect((await voiceSearch("Authored Harbour")).json()).toMatchObject({ properties: [{ id: String(harbour._id) }] });
+    await fixtures.write("remap.csv", "ref,title,area,type,rent,photos,terms\nREF-1,Harbour Court,Old Marina,studio,5000,,monthly\nREF-2,Meadow Tower,Old Downtown,2BHK,7000,,yearly");
+    await importDataset({ store, datasetDir: fixtures.dir, sourceFile: "remap.csv", datasetId: dataset._id, now });
+    expect((await voiceSearch("Meadow Tower")).json()).toEqual({ properties: [] });
+    expect(await store.rows.findOne({ _id: meadow._id })).toMatchObject({ archived: true });
   });
 
   it("creates, edits, archives and restores shared Dataset Listings", async () => {

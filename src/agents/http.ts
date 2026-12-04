@@ -228,7 +228,7 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
     const dataset = bot.datasetId ? await store.datasets.findOne({ _id: bot.datasetId }) : null;
     const listingLabel = (id: ObjectId) => {
       const row = rows.find((r) => r._id.equals(id));
-      return row ? `${row.location} · ${row.unitType} · ${dataset?.mapping ? row.data[dataset.mapping.price] : row.price}${row.archived ? " · Archived" : ""}` : "(listing unavailable)";
+      return row ? `${row.location} · ${row.unitType} · ${dataset?.mapping ? row.data[dataset.mapping.price] : row.price}${row.sourceRetired ? " · Withdrawn" : row.archived ? " · Archived" : ""}` : "(listing unavailable)";
     };
     return page(reply, "logs", { bot, messages, chats, chat, total, pageNumber, pages: Math.max(1, Math.ceil(total / PAGE_SIZE)), listingLabel });
   });
