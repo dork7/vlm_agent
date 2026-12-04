@@ -1,9 +1,10 @@
 import { readFile } from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
 import { useMemoryMongo } from '../fakes/memory-mongo.ts';
-import { createAgentsStore, fixtureBot, fixtureDataset, fixtureDir } from './helpers.ts';
+import { createAgentsStore, fixtureBot, fixtureDataset, fixtureDir, mapping } from './helpers.ts';
 import { ensureAgentsIndexes } from '../../src/agents/types.ts';
 import { createEngine } from '../../src/agents/engine.ts';
+import { importDataset } from '../../src/agents/dataset.ts';
 import { transitionAppointment } from '../../src/agents/appointments.ts';
 import type { AgentLlm, AgentLlmRequest } from '../../src/agents/llm.ts';
 
@@ -26,12 +27,86 @@ describe('Agent engine', () => {
       };
       const engine = createEngine({ store, llm, defaultTimezone: 'UTC', now });
       const reply = await engine.handleMessage({ botId: bot._id, channel: 'console', chatId: 'a', text: '2 bed in Nowhere' });
-      expect(reply.text).toMatch(/No exact match/);
+      expect(reply.text).toBe("I couldn't verify a current match. A Property Agent can check availability for you. The cards show other current options.");
       expect(reply.listings).toHaveLength(1);
       expect(reply.listings[0]?.location).toBe('Marina');
       const tool = seen[1]?.messages.find((m) => m.role === 'tool');
       expect(tool && JSON.parse(tool.content)).toMatchObject({ count: 0, closest_alternatives: [{ price: 'AED 5,500', payment: 'monthly|yearly' }] });
       expect(reply.listings.every((l) => l.data.area !== 'Nowhere')).toBe(true);
+    } finally { await f.cleanup(); }
+  });
+  it('excludes stale and withdrawn rows from customer cards and new viewings after refresh', async () => {
+    const f = await fixtureDir();
+    try {
+      const store = createAgentsStore(database().db);
+      const sourceFile = 'freshness.csv';
+      const updated = '2026-11-26T14:00:00+04:00'; // Exactly two days before the fixture clock.
+      const header = 'ref,area,type,rent,photos,terms,status,updated_at';
+      const marina = `M,Marina,studio,5000,,monthly,active,${updated}`;
+      const park = `P,Park,studio,4000,,monthly,active,${updated}`;
+      const creek = `C,Creek,studio,3000,,monthly,active,${updated}`;
+      await f.write(sourceFile, [header, marina, park, creek].join('\n'));
+      const dataset = await importDataset({ store, datasetDir: f.dir, sourceFile, mapping, referenceField: 'ref', now });
+      const bot = await fixtureBot(store, dataset._id, 77);
+      const [current, stale, withdrawn] = await store.rows.find({ datasetId: dataset._id }).sort({ index: 1 }).toArray();
+      await store.rows.updateMany({ _id: { $in: [stale!._id, withdrawn!._id] } }, { $set: { workspaceManaged: true, 'data.rent': '4250' } });
+      await f.write(sourceFile, [header, marina,
+        park.replace(updated, '2026-11-26T09:59:59.999Z'), creek.replace('active', 'withdrawn'),
+        'F,Future,studio,1000,,monthly,active,2026-11-29T08:00:00Z',
+        'I,Invalid,studio,1000,,monthly,active,2026-13-01T08:00:00Z',
+        'U,Undated,studio,1000,,monthly,active,',
+      ].join('\n'));
+      await importDataset({ store, datasetDir: f.dir, sourceFile, datasetId: dataset._id, now });
+      expect(await store.rows.findOne({ _id: withdrawn!._id })).toMatchObject({ data: { rent: '4250', status: 'withdrawn' } });
+
+      let action = call('search_listings', {});
+      const engine = createEngine({ store, defaultTimezone: 'UTC', listingMaxAgeDays: 2, now,
+        llm: async (request) => request.messages.some((message) => message.role === 'tool')
+          ? { text: 'A viewing is available.', toolCalls: [] }
+          : { text: null, toolCalls: [action] },
+      });
+      const send = (chatId: string) => engine.handleMessage({ botId: bot._id, channel: 'telegram', chatId, text: 'Find a studio.' });
+      expect((await send('search')).listings.map(({ id }) => id)).toEqual([String(current!._id)]);
+      action = call('search_listings', { location: 'Park' });
+      const noMatch = await send('no-match');
+      expect(noMatch.text).toBe("I couldn't verify a current match. A Property Agent can check availability for you. The cards show other current options.");
+      expect(noMatch.listings.map(({ id }) => id)).toEqual([String(current!._id)]);
+
+      for (const row of [stale!, withdrawn!]) {
+        action = call('book_appointment', { listing_id: String(row._id), date: '2026-12-01', time: '12:00' });
+        expect(await send(String(row._id))).toEqual({
+          text: "I couldn't verify a current match. A Property Agent can check availability for you.", listings: [],
+        });
+      }
+      expect(await store.appointments.countDocuments({ botId: bot._id })).toBe(0);
+      action = call('book_appointment', { listing_id: String(current!._id), date: '2026-12-01', time: '12:00' });
+      await send('booking');
+      expect(await store.appointments.findOne({ botId: bot._id })).toMatchObject({ listingId: current!._id, state: 'requested' });
+    } finally { await f.cleanup(); }
+  });
+
+  it('rechecks cards when a listing expires while the model is composing its reply', async () => {
+    const f = await fixtureDir();
+    try {
+      const store = createAgentsStore(database().db);
+      const dataset = await fixtureDataset(store, f.dir);
+      const bot = await fixtureBot(store, dataset._id);
+      await store.rows.updateOne({ datasetId: dataset._id, location: 'Marina' }, { $set: {
+        'data.status': 'active', 'data.updated_at': '2026-11-27T10:00:00Z',
+      } });
+      let clock = now();
+      const engine = createEngine({ store, defaultTimezone: 'UTC', listingMaxAgeDays: 1, now: () => clock,
+        llm: async (request) => {
+          const result = request.messages.find((message) => message.role === 'tool');
+          if (!result) return { text: null, toolCalls: [call('search_listings', { location: 'Marina' })] };
+          expect(JSON.parse(result.content)).toMatchObject({ count: 1 });
+          clock = new Date(clock.getTime() + 1);
+          return { text: 'Marina is available.', toolCalls: [] };
+        },
+      });
+      expect(await engine.handleMessage({ botId: bot._id, channel: 'console', chatId: 'expires', text: 'Show Marina.' })).toEqual({
+        text: "I couldn't verify a current match. A Property Agent can check availability for you.", listings: [],
+      });
     } finally { await f.cleanup(); }
   });
   it('isolates persistent history by bot and channel/chat and resets just one chat', async () => {
