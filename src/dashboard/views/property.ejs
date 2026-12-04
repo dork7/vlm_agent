@@ -1,9 +1,9 @@
-<%- include("header", { title: id ? "Edit property" : "Add property" }) %>
+<%- include("header", { title: retired ? "Archived property" : id ? "Edit property" : "Add property" }) %>
 <section class="workspace">
   <header class="workspace-hero">
     <div>
       <p class="eyebrow">Properties</p>
-      <h1><%= id ? "Edit property" : "Add property" %></h1>
+      <h1><%= retired ? "Archived property" : id ? "Edit property" : "Add property" %></h1>
       <p>Dataset <strong><%= dataset.name %></strong></p>
     </div>
   </header>
@@ -27,6 +27,8 @@
     <input type="hidden" name="dataset" value="<%= dataset._id %>">
     <input type="hidden" name="revision" value="<%= dataset.importedAt.toISOString() %>">
     <h2>Listing details</h2>
+    <% if (retired) { %><p>This Listing was withdrawn from the source file. Re-import it before editing.</p><% } %>
+    <fieldset <%= retired ? "disabled" : "" %> class="editor-fieldset">
     <% const renderField = (name) => { %>
       <%- include("property-field", { name, index: dataset.fields.indexOf(name), label: labelFor(name),
         value: values[name], error: Object.hasOwn(errors, name) ? errors[name] : "", hint: hints.get(name),
@@ -40,9 +42,10 @@
         <div class="editor-fields"><% for (const name of extra) renderField(name); %></div>
       </details>
     <% } %>
+    </fieldset>
     <div class="workspace-actions">
-      <button class="primary"><%= id ? "Save changes" : "Create property" %></button>
-      <a class="action" href="/properties?dataset=<%= dataset._id %>">Cancel</a>
+      <% if (!retired) { %><button class="primary"><%= id ? "Save changes" : "Create property" %></button><% } %>
+      <a class="action" href="/properties?dataset=<%= dataset._id %><%= retired ? "&visibility=archived" : "" %>"><%= retired ? "Back to archived properties" : "Cancel" %></a>
     </div>
   </form>
   <%- include("workspace-pending") %>

@@ -32,7 +32,7 @@ export function buildServer(options: {
   if (options.dashboard) server.register(dashboardRoutes, options.dashboard);
   if (options.realtime) server.register(realtimePlugin, options.realtime);
   if (options.assign) server.register(assignRoutes, options.assign);
-  if (options.agents) server.register(agentsRoutes, { prefix: "/agents", ...options.agents });
+  if (options.agents) server.register(agentsRoutes, { prefix: "/agents", ...options.agents, voicePage: options.dashboard?.voice !== undefined });
   if (options.propertyVoice) server.register(propertyVoiceRoutes, options.propertyVoice);
   return server;
 }

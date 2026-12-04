@@ -9,7 +9,8 @@ import { authenticate, challenge, crossOrigin } from "../dashboard/auth.ts";
 import { badRequest, field, notFound, parseId, type Form } from "../dashboard/http.ts";
 import type { Database, UserDoc } from "../db.ts";
 import { formatInstant } from "../time.ts";
-import { DatasetError, guessMapping, importDataset, insideFolder, parseDatasetText, saveUpload, validateMapping } from "./dataset.ts";
+import { DatasetError, guessMapping, importDataset, insideFolder, parseDatasetText, saveUpload } from "./dataset.ts";
+import { activeListingIds } from "./appointments.ts";
 import type { Engine } from "./engine.ts";
 import type { BotManager } from "./telegram.ts";
 import { APPOINTMENT_STATES, DEFAULT_PERSONA, FIELD_ROLES, type AgentBotDoc, type AgentsStore, type FieldMapping } from "./types.ts";
@@ -27,6 +28,7 @@ export type AgentsOptions = {
   manager?: BotManager;
   datasetDir: string;
   defaultTimezone: string;
+  voicePage?: boolean;
   now?: () => Date;
 };
 
@@ -62,7 +64,7 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
 
   const page = async (reply: FastifyReply, view: string, data: Record<string, unknown>, code = 200) => {
     const html = await ejs.renderFile(`${VIEWS}${view}.ejs`, {
-      activeSection: "agents", viewer: reply.request.user, voicePage: reply.server.voicePage === true, agentsPage: true,
+      activeSection: "agents", viewer: reply.request.user, voicePage: options.voicePage === true, agentsPage: true,
       shown: (d: Date) => formatInstant(d, defaultTimezone), mask: maskToken, errors: [] as string[], ...data,
     });
     return reply.code(code).type("text/html; charset=utf-8").send(html);
@@ -226,7 +228,7 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
     const dataset = bot.datasetId ? await store.datasets.findOne({ _id: bot.datasetId }) : null;
     const listingLabel = (id: ObjectId) => {
       const row = rows.find((r) => r._id.equals(id));
-      return row ? `${row.location} · ${row.unitType} · ${dataset?.mapping ? row.data[dataset.mapping.price] : row.price}` : "(listing removed)";
+      return row ? `${row.location} · ${row.unitType} · ${dataset?.mapping ? row.data[dataset.mapping.price] : row.price}${row.archived ? " · Archived" : ""}` : "(listing unavailable)";
     };
     return page(reply, "logs", { bot, messages, chats, chat, total, pageNumber, pages: Math.max(1, Math.ceil(total / PAGE_SIZE)), listingLabel });
   });
@@ -237,7 +239,7 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
     if (!bot) return notFound(reply);
     const state = (APPOINTMENT_STATES as readonly string[]).includes(request.query.state ?? "") ? request.query.state! : "";
     const appointments = await store.appointments.find({ botId: bot._id, ...(state ? { state: state as never } : {}) }).sort({ createdAt: -1, _id: -1 }).limit(200).toArray();
-    return page(reply, "appointments", { bot, appointments, state, states: APPOINTMENT_STATES });
+    return page(reply, "appointments", { bot, appointments, state, states: APPOINTMENT_STATES, availableListings: await activeListingIds(store, appointments) });
   });
 
   // ---- Datasets ----
@@ -263,7 +265,7 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
     }
   });
 
-  async function datasetPage(reply: FastifyReply, id: string, extra: { errors?: string[]; selected?: Partial<FieldMapping>; code?: number; imported?: boolean } = {}) {
+  async function datasetPage(reply: FastifyReply, id: string, extra: { errors?: string[]; selected?: Partial<FieldMapping>; referenceField?: string; code?: number; imported?: boolean } = {}) {
     const _id = parseId(id);
     const dataset = _id ? await store.datasets.findOne({ _id }) : null;
     if (!dataset) return notFound(reply);
@@ -281,6 +283,7 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
     return page(reply, "dataset", {
       dataset, preview, fields, fileError, roles: FIELD_ROLES, bots, imported: extra.imported === true,
       selected: extra.selected ?? dataset.mapping ?? guessMapping(fields), errors: extra.errors ?? [],
+      referenceField: extra.referenceField ?? dataset.referenceField ?? "",
     }, extra.code ?? 200);
   }
 
@@ -291,12 +294,11 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
     const dataset = _id ? await store.datasets.findOne({ _id }) : null;
     if (!dataset || !_id) return notFound(reply);
     const selected = Object.fromEntries(FIELD_ROLES.map((role) => [role, field(request.body, role)])) as Partial<FieldMapping>;
-    const checked = validateMapping(dataset.fields, selected);
-    if (!checked.ok) return datasetPage(reply, request.params.id, { errors: checked.problems, selected, code: 400 });
+    const referenceField = typeof request.body?.reference_field === "string" ? field(request.body, "reference_field") : dataset.referenceField;
     try {
-      await importDataset({ store, datasetDir, sourceFile: dataset.sourceFile, mapping: checked.mapping, datasetId: _id, now });
+      await importDataset({ store, datasetDir, sourceFile: dataset.sourceFile, mapping: selected, ...(referenceField !== undefined ? { referenceField } : {}), datasetId: _id, now });
     } catch (error) {
-      if (error instanceof DatasetError) return datasetPage(reply, request.params.id, { errors: [error.message], selected, code: 400 });
+      if (error instanceof DatasetError) return datasetPage(reply, request.params.id, { errors: [error.message], selected, referenceField, code: 400 });
       throw error;
     }
     return reply.redirect(`/agents/datasets/${_id}?imported=1`, 303);

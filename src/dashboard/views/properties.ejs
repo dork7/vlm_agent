@@ -58,10 +58,12 @@
           <% if (property.priceText) { %><p class="listing-price"><%= property.priceText %></p><% } %>
           <% if (property.payment) { %><p><%= property.payment %></p><% } %>
           <div class="workspace-actions">
-            <a class="action" href="/properties/<%= property.id %>" aria-label="Edit <%= label %>">Edit</a>
+            <a class="action" href="/properties/<%= property.id %>" aria-label="<%= property.retired ? "View" : "Edit" %> <%= label %>"><%= property.retired ? "View" : "Edit" %></a>
+            <% if (!property.retired) { %>
             <form method="post" action="/properties/<%= property.id %>/visibility" data-pending="<%= property.archived ? "Restoring property…" : "Archiving property…" %>">
               <button name="action" value="<%= property.archived ? "restore" : "archive" %>" aria-label="<%= property.archived ? "Restore" : "Archive" %> <%= label %>"><%= property.archived ? "Restore" : "Archive" %></button>
             </form>
+            <% } %>
           </div>
         </li>
       <% } %>

@@ -55,6 +55,8 @@ Set `DATASET_DIR` to use another folder. Chat logs and Appointments are on each 
 
 Sign in as a dashboard administrator. Open **Properties** to choose a mapped Dataset and add, edit, archive or restore its Listings. Archived Listings are excluded from customer search and booking. Workspace edits and archives survive re-import of the same source row. The source Dataset remains the place to manage bulk imports and field mapping.
 
+Map an optional **Stable Listing reference** in the Dataset to the brokerage column that identifies each Listing. Every source row must have a unique, non-empty reference. Imports preserve the Listing ID when a referenced row changes price or position. Without a reference, unchanged source records keep their IDs. Withdrawn source rows remain archived for history. Re-import a Dataset if it was previously remapped with an older build and its workspace row still reflects the old mapping.
+
 Open **Appointments** for the monthly schedule in your dashboard timezone. It includes existing Telegram requests and new phone requests, with channel and status on each entry. Confirm or decline phone requests in the calendar. Telegram requests continue through the linked Property Agent's buttons and location relay.
 
 ### Inbound phone setup

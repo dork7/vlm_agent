@@ -62,6 +62,7 @@
               <div class="appointment-time"><time datetime="<%= entry.scheduledFor.toISOString() %>"><%= entry.time %></time></div>
               <div>
                 <strong><%= entry.listingSummary %></strong>
+                <% if (!availableListings.has(String(entry.listingId))) { %> <small>Archived or unavailable</small><% } %>
                 <p><%= customer %> · <%= ({ sip: "Phone", telegram: "Telegram", console: "Console" })[entry.customer.channel] || entry.customer.channel %></p>
                 <span class="pill" data-state="<%= entry.state %>"><%= statuses[entry.state] %></span>
                 <% if (entry.state === "requested" && entry.customer.channel === "sip") { %>

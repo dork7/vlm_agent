@@ -57,7 +57,11 @@ describe("property workspace and voice handoff", () => {
     fixtures = await fixtureDir();
     app = buildServer({
       logger: false, inventory: { items: [], apiKey: "test" },
-      dashboard: { database: db(), defaultTimezone: "UTC", now },
+      dashboard: { database: db(), defaultTimezone: "UTC", now, voice: { url: "ws://localhost:7880", apiKey: "fixture", apiSecret: "fixture" } },
+      agents: {
+        database: db(), store, datasetDir: fixtures.dir, defaultTimezone: "Asia/Dubai", now,
+        engine: { handleMessage: async () => ({ text: "", listings: [] }), resetChat: async () => {} },
+      },
       propertyVoice: { config: { botId: botId.toHexString(), secret }, store, defaultTimezone: "Asia/Dubai", now },
     });
     await app.ready();
@@ -77,11 +81,57 @@ describe("property workspace and voice handoff", () => {
 
   it("requires operator login, blocks cross-origin changes and shows empty and invalid states", async () => {
     expect((await app.inject("/properties")).statusCode).toBe(401);
+    const ordinary = await app.inject({ url: "/tasks", headers: auth("other") });
+    expect(ordinary.body).not.toContain('href="/properties"');
+    expect(ordinary.body).not.toContain('href="/appointments"');
+    expect((await app.inject({ url: "/properties", headers: auth("other") })).statusCode).toBe(403);
     expect((await app.inject({ url: "/appointments", headers: auth("other") })).statusCode).toBe(403);
     expect((await app.inject({ url: "/properties", headers: operator })).body).toContain("No mapped datasets");
     expect((await app.inject({ url: "/appointments", headers: operator })).body).toContain("No appointment requests");
     expect((await app.inject({ url: "/appointments?month=2026-14", headers: operator })).statusCode).toBe(400);
     expect((await post("/properties/new", {}, { ...operator, ...{ "sec-fetch-site": "cross-site" } })).statusCode).toBe(403);
+  });
+
+  it("reprojects workspace additions and edits after remapping without losing identity or archive flags", async () => {
+    await fixtures.write("remap.csv", "ref,title,area,type,rent,photos,terms\nREF-1,Harbour Court,Old Marina,studio,5000,,monthly\nREF-2,Meadow Tower,Old Downtown,2BHK,7000,,yearly");
+    const initialMapping = { location: "area", unit_type: "type", price: "rent", images: "photos", payment: "terms" };
+    const dataset = await importDataset({ store, datasetDir: fixtures.dir, sourceFile: "remap.csv", mapping: initialMapping, referenceField: "ref", now });
+    const harbour = (await store.rows.findOne({ datasetId: dataset._id, sourceReference: "REF-1" }))!;
+    const meadow = (await store.rows.findOne({ datasetId: dataset._id, sourceReference: "REF-2" }))!;
+    const fields = { dataset: String(dataset._id), revision: dataset.importedAt.toISOString(),
+      field0: "REF-1", field1: "Authored Harbour", field2: "Authored Old Marina", field3: "studio", field4: "5000", field5: "", field6: "monthly" };
+    expect((await post(`/properties/${harbour._id}`, fields)).statusCode).toBe(303);
+    expect((await post("/properties/new", { ...fields, field0: "MANUAL", field1: "Manual Harbour", field2: "Manual Old Marina" })).statusCode).toBe(303);
+    expect((await post(`/properties/${meadow._id}/visibility`, { action: "archive" })).statusCode).toBe(303);
+    const manual = (await store.rows.findOne({ datasetId: dataset._id, index: 0 }))!;
+    const assigned = await fixtureBot(store, dataset._id);
+    await store.bots.updateOne({ _id: assigned._id }, { $set: { name: "Remap fixture" } });
+    const { _id, ...botData } = assigned;
+    await store.bots.insertOne({ _id: botId, ...botData });
+    const mapped = await post(`/agents/datasets/${dataset._id}/mapping`, { ...initialMapping, location: "title", reference_field: "ref" });
+    expect(mapped.statusCode).toBe(303);
+    expect(await store.rows.findOne({ _id: harbour._id })).toMatchObject({ location: "Authored Harbour", sourceReference: "REF-1", data: { area: "Authored Old Marina" } });
+    expect(await store.rows.findOne({ _id: manual._id })).toMatchObject({ location: "Manual Harbour", data: { area: "Manual Old Marina" } });
+    expect(await store.rows.findOne({ _id: meadow._id })).toMatchObject({ location: "Meadow Tower", archived: true });
+    const voiceSearch = (search: string) => app.inject({ method: "POST", url: PROPERTY_VOICE_PATH, headers: worker,
+      payload: { room, action: "find_properties", search } });
+    expect((await voiceSearch("Old Marina")).json()).toEqual({ properties: [] });
+    expect((await voiceSearch("Authored Harbour")).json()).toMatchObject({ properties: [{ id: String(harbour._id), location: "Authored Harbour" }] });
+    const page = await app.inject({ url: `/properties?dataset=${dataset._id}&q=Manual+Harbour`, headers: operator });
+    expect(page.body).toContain("Manual Harbour");
+    for (const url of ["/agents", "/agents/bots/new", `/agents/datasets/${dataset._id}`]) {
+      expect((await app.inject({ url, headers: operator })).body).toContain('href="/voice"');
+    }
+    await store.appointments.insertOne({
+      botId, listingId: harbour._id, listingSummary: "Original Harbour snapshot",
+      customer: { channel: "telegram", chatId: "synthetic", name: "Fixture Customer" },
+      scheduledFor: new Date("2027-01-01T08:00:00Z"), state: "confirmed", agentNotifiedAt: now(),
+      locationPromptMessageId: null, createdAt: now(), decidedAt: now(), locationSharedAt: null,
+    });
+    await store.rows.updateOne({ _id: harbour._id }, { $set: { archived: true } });
+    const archive = await app.inject({ url: "/appointments?month=2027-01", headers: operator });
+    expect(archive.body).toContain("Original Harbour snapshot");
+    expect(archive.body).toContain("Archived or unavailable");
   });
 
   it("creates, edits, archives and restores shared Dataset Listings", async () => {
@@ -203,6 +253,11 @@ describe("property workspace and voice handoff", () => {
       expect(pending.body).toContain("2027-02&amp;state=requested");
       expect((await post(`/appointments/${telegram}/status`, { status: "declined" })).statusCode).toBe(404);
       expect((await post(`/appointments/${a.id}/status`, { status: "confirmed" })).statusCode).toBe(303);
+      const botCalendar = await app.inject({ url: `/agents/bots/${botId}/appointments`, headers: operator });
+      expect(botCalendar.body).toContain("Telegram viewing requests require a linked Property Agent.");
+      expect(botCalendar.body).toContain("Synthetic Caller (Phone)");
+      expect(botCalendar.body).toContain("Phone requests are managed in");
+      expect(botCalendar.body).not.toContain("customers cannot book");
       expect((await post(`/appointments/${a.id}/status`, { status: "declined" })).statusCode).toBe(409);
       expect((await app.inject({ url: "/appointments?month=2026-12", headers: operator })).body).not.toContain("Synthetic Caller");
     } finally {

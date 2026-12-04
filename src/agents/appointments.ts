@@ -12,6 +12,12 @@ const TRANSITIONS: Record<AppointmentState, AppointmentState[]> = {
 
 export type Transition = { ok: true; appointment: AppointmentDoc & { _id: ObjectId } } | { ok: false; reason: "not-found" | "invalid"; current?: AppointmentState };
 
+export async function activeListingIds(store: AgentsStore, appointments: Pick<AppointmentDoc, "listingId">[]) {
+  const ids = [...new Map(appointments.map(({ listingId }) => [String(listingId), listingId])).values()];
+  const rows = ids.length ? await store.rows.find({ _id: { $in: ids }, archived: { $ne: true } }, { projection: { _id: 1 } }).toArray() : [];
+  return new Set(rows.map(({ _id }) => String(_id)));
+}
+
 /** Moves an Appointment to `to` if the state machine allows it from its current state; a repeat or invalid move changes nothing. */
 export async function transitionAppointment(
   store: AgentsStore,
