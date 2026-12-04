@@ -60,7 +60,7 @@ const numericPrice = new RegExp(String.raw`^\s*${amount}(?:(?:\s*/\s*|\s+(?:(?:p
 const parseAmount = (value: string) => Number(value.replace(/[,k]/gi, "")) * (/k$/i.test(value) ? 1000 : 1);
 
 export const formatListingRent = (priceText: string) => numericPrice.test(priceText) ? `AED ${priceText.trim()}` : priceText;
-export const asksPaymentTerms = (text: string) => /\b(?:payment\s+(?:terms?|options?|plans?|schedules?|methods?)|(?:how\s+(?:do|can|should)\s+i|can\s+i)\s+pay|how\s+many\s+(?:cheques?|checks?|instal{1,2}ments?))\b/i.test(text);
+export const asksPaymentTerms = (text: string) => /\b(?:payment\s+(?:terms?|options?|plans?|schedules?|methods?)|how\s+(?:do|can|should)\s+i\s+pay\b(?!\s+a\s+visit\b)|can\s+i\s+pay\s+(?:by|with|in|using|monthly|yearly|weekly|quarterly|upfront)|how\s+many\s+(?:cheques?|checks?|instal{1,2}ments?))\b/i.test(text);
 const asksForQuote = (text: string) => asksPaymentTerms(text) || /\b(?:rent|costs?|price|deposit|fees?|how\s+much)\b/i.test(text);
 
 function isDeposit(text: string, start: number, end: number) {
@@ -298,8 +298,7 @@ export function checkListingQuotes(reply: string, question: string, listings: Li
   // and comparisons can still quote separately identified listings.
   const scoped = (named || previousCard) && areas.length <= 1 && units.length <= 1 && asksForQuote(question);
   const candidates = scoped ? questionListings : listings;
-  const requested = scoped && questionListings.length === 1 ? questionListings[0] : undefined;
-  let selected = questionListings.length === 1 ? questionListings[0] : undefined;
+  const selected = (scoped || !named) && questionListings.length === 1 ? questionListings[0] : undefined;
   // Keep the first dot in p.a. with the amount. Its final dot can close the sentence.
   const sentences = reply.match(/(?:\bp\.(?:a|y)(?=\.)|\bp\.(?:c\.)?m(?=\.)|[^.!?;\n]|\.(?=\d))+(?:[!?]|\.(?!\d))?/gi) ?? [];
   for (const sentence of sentences) {
@@ -323,7 +322,6 @@ export function checkListingQuotes(reply: string, question: string, listings: Li
       }
       const context = matching(candidates, areas, units);
       const subjectListing = context.length === 1 ? context[0] : undefined;
-      selected = requested ?? subjectListing;
       const safeClause = clause.replace(/\b\d{1,2}\s*p\.?m\.?\b/gi, "");
       const quotes = moneyFacts(clause);
       const terms = paymentFacts(safeClause);

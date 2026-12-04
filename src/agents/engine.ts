@@ -152,12 +152,11 @@ export function createEngine(options: EngineOptions) {
     const alreadyRequested = (appointment: AppointmentDoc) => ({ ok: true, status: appointment.state, note: "This request already exists." });
     const replay = replayKey && await store.appointments.findOne(replayKey);
     if (replay) return alreadyRequested(replay);
-    if (bot.propertyAgent.telegramId === null) return { ok: false, error: "Viewings cannot be booked yet: no Property Agent is linked to this bot. Tell the customer booking is unavailable right now." };
-    if (!bot.datasetId) return { ok: false, error: "No Dataset is connected." };
+    if (bot.propertyAgent.telegramId === null || !bot.datasetId) return { ok: false, error: "Viewing requests are unavailable right now." };
     const listing = listingId && await getListing(store, bot.datasetId, id);
-    if (!listing) return { ok: false, error: "That listing_id is not one of this bot's listings. Use an id from search_listings." };
+    if (!listing) return { ok: false, error: "Please choose an available listing to request a viewing." };
     if (!(at instanceof Date)) return { ok: false, error: at.error };
-    if (at.getTime() <= now().getTime()) return { ok: false, error: "That time is in the past. Ask the customer for a future date and time." };
+    if (at.getTime() <= now().getTime()) return { ok: false, error: "That time is in the past. Please choose a future date and time." };
     const customer = { channel: input.channel, chatId: input.chatId, name: input.customerName ?? null };
     const activeKey = { ...customerKey, listingId, scheduledFor: at, state: { $in: ACTIVE_APPOINTMENT_STATES } };
     const appointmentId = new ObjectId();
@@ -175,7 +174,7 @@ export function createEngine(options: EngineOptions) {
         if (!saved) throw new Error("Appointment upsert returned no record.");
         if (!saved._id.equals(appointmentId)) return alreadyRequested(saved);
         try { await hooks?.appointmentRequested?.(saved, bot); } catch { /* delivery is tracked by the channel */ }
-        return { ok: true, status: "requested", note: `Request sent for ${formatInstant(at, defaultTimezone)}. It is waiting for the Property Agent to confirm; tell the customer so.` };
+        return { ok: true, status: "requested", note: `Your viewing request for ${formatInstant(at, defaultTimezone)} is waiting for the Property Agent to confirm.` };
       } catch (error) {
         if (!(error && typeof error === "object" && "code" in error && error.code === 11000)) throw error;
         const won = replayKey && await store.appointments.findOne(replayKey);
@@ -206,6 +205,7 @@ export function createEngine(options: EngineOptions) {
       const askedAt = now();
       let shown: Listing[] = [];
       let text: string | null = null;
+      const viewingResults: string[] = [];
 
       for (let round = 0; round < MAX_ROUNDS && text === null; round++) {
         const reply = await llm({ messages, tools, ...(bot.persona.model ? { model: bot.persona.model } : {}), temperature: bot.persona.temperature });
@@ -223,13 +223,17 @@ export function createEngine(options: EngineOptions) {
             shown = found.listings;
             for (const listing of shown) context.listings.set(listing.id, listing);
             result = found.result;
-          } else if (call.name === "book_appointment" && bot.datasetId) result = await book(bot, input, args);
-          else result = { error: `Unknown tool ${call.name}.` };
+          } else if (call.name === "book_appointment" && bot.datasetId) {
+            const viewing = await book(bot, input, args);
+            viewingResults.push(viewing.note ?? viewing.error);
+            result = viewing;
+          } else result = { error: `Unknown tool ${call.name}.` };
           messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(result) });
         }
       }
       const { valid, selected } = checkListingQuotes(text ?? "", input.text, [...context.listings.values()], locations, unitTypes, context.lastCardId);
-      if (selected && asksPaymentTerms(input.text)) {
+      const usePaymentAnswer = !valid || (viewingResults.length === 0 && shown.length < 2);
+      if (usePaymentAnswer && selected && asksPaymentTerms(input.text)) {
         const label = `${selected.unitType} in ${selected.location}`;
         const rent = formatListingRent(selected.priceText);
         text = selected.payment.trim()
@@ -237,6 +241,9 @@ export function createEngine(options: EngineOptions) {
           : `The payment terms are not specified for this ${label}. Please confirm them with the Property Agent.`;
       } else if (!valid) {
         text = "Sorry, I can only quote the price and payment terms shown for a specific listing. Tell me which listing you mean and I'll check it.";
+      }
+      if (!valid && viewingResults.length > 0) {
+        text = [...new Set(viewingResults), text].join("\n\n");
       }
       const finalText = (text ?? "").trim() || "Sorry, I couldn't work that out. Could you say it another way?";
       await store.messages.insertMany([

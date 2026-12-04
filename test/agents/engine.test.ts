@@ -220,6 +220,56 @@ describe('Agent engine', () => {
       expect(cardCaption(reply.listings[0]!)).toContain(payment.trim() || 'Payment terms: not specified');
     } finally { await f.cleanup(); }
   });
+  it.each([
+    ['Can I pay a visit to the Downtown studio on December 1 at noon?', false],
+    ['Request a viewing of the Downtown studio on December 1 at noon. What are the payment terms?', false],
+    ['Request a viewing of the Downtown studio on December 1 at noon. What are the payment terms?', true],
+  ])('preserves the viewing result for %s (invalid quote: %s)', async (question, invalidQuote) => {
+    const f = await fixtureDir();
+    try {
+      const store = createAgentsStore(database().db);
+      const dataset = await fixtureDataset(store, f.dir);
+      const bot = await fixtureBot(store, dataset._id, 77);
+      const listing = await store.rows.findOne({ datasetId: dataset._id, location: 'Downtown' });
+      const acknowledgement = 'Your viewing request is waiting for the Property Agent to confirm.';
+      const llm: AgentLlm = async ({ messages }) => {
+        const last = messages.at(-1);
+        if (last?.role === 'tool' && JSON.parse(last.content).ok) {
+          return { text: invalidQuote ? `${acknowledgement} Rent is AED 9,999.` : acknowledgement, toolCalls: [] };
+        }
+        const tool = last?.role === 'tool'
+          ? call('book_appointment', { listing_id: String(listing!._id), date: '2026-12-01', time: '12:00' })
+          : call('search_listings', { location: 'Downtown' });
+        return { text: null, toolCalls: [tool] };
+      };
+      const engine = createEngine({ store, llm, defaultTimezone: 'UTC', now });
+      const reply = await engine.handleMessage({ botId: bot._id, channel: 'console', chatId: 'viewing-reply', text: question });
+
+      expect(await store.appointments.countDocuments({ botId: bot._id, state: 'requested' })).toBe(1);
+      if (invalidQuote) {
+        expect(reply.text).toMatch(/^Your viewing request for .+ is waiting for the Property Agent to confirm\.\n\n/);
+        expect(reply.text).not.toContain('9,999');
+      } else {
+        expect(reply.text).toBe(acknowledgement);
+      }
+    } finally { await f.cleanup(); }
+  });
+  it('preserves grounded comparisons across multiple cards when asked about payment options', async () => {
+    const f = await fixtureDir();
+    try {
+      const store = createAgentsStore(database().db);
+      const dataset = await fixtureDataset(store, f.dir);
+      const bot = await fixtureBot(store, dataset._id);
+      const text = 'The Downtown studio is AED 4,000 monthly. The Marina 2BHK is AED 5,500 yearly.';
+      const llm: AgentLlm = async ({ messages }) => messages.at(-1)?.role === 'tool'
+        ? { text, toolCalls: [] }
+        : { text: null, toolCalls: [call('search_listings', {})] };
+      const engine = createEngine({ store, llm, defaultTimezone: 'UTC', now });
+      const reply = await engine.handleMessage({ botId: bot._id, channel: 'console', chatId: 'compare-payment', text: 'What are the payment options for these listings?' });
+      expect(reply.listings).toHaveLength(2);
+      expect(reply.text).toBe(text);
+    } finally { await f.cleanup(); }
+  });
   it('allows the exact AED price and supplied payment terms for the uniquely named listing', async () => {
     const f = await fixtureDir();
     try {
