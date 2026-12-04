@@ -19,6 +19,10 @@ export type DatasetDoc = {
   rowCount: number;
   missingImages: MissingImage[];
   importedAt: Date;
+  /** Identifies the committed inventory independently of the wall clock. */
+  publicationId?: ObjectId;
+  /** Workspace writes update this field so a racing refresh retries with the new rows. */
+  workspaceWriteId?: ObjectId;
 };
 
 /** One Listing: a Dataset row, with the mapped fields read out. */

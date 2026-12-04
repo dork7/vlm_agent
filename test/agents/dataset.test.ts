@@ -1,11 +1,17 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ObjectId } from 'mongodb';
 import { useMemoryMongo } from '../fakes/memory-mongo.ts';
 import { createAgentsStore, fixtureDir, fixtureDataset, mapping, csv } from './helpers.ts';
-import { availableListing, getListing, importDataset, parseDatasetText, searchListings } from '../../src/agents/dataset.ts';
+import { availableListing, getListing, importDataset, parseDatasetText, searchListings, writeWorkspaceInventory } from '../../src/agents/dataset.ts';
+
+function barrier() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
+}
 
 describe('Dataset import and search', () => {
-  const database = useMemoryMongo();
+  const database = useMemoryMongo({ replicaSet: true });
   it('imports CSV, normalizes unit types, reports missing images, and keeps exact price/payment', async () => {
     const f = await fixtureDir();
     try {
@@ -64,10 +70,206 @@ describe('Dataset import and search', () => {
       expect(await getListing(store, dataset._id, original.id)).toMatchObject({ id: original.id, price: 5500 });
     } finally { await f.cleanup(); }
   });
+  it('keeps old stock visible through a partial database failure and can retry the same source', async () => {
+    const fixture = await fixtureDir();
+    const store = createAgentsStore(database().db);
+    const readStore = createAgentsStore(database().db);
+    const committed = await fixtureDataset(store, fixture.dir);
+    const before = await searchListings(readStore, committed._id, {});
+    const staged = barrier();
+    const resume = barrier();
+    const operations = store.rows.bulkWrite.bind(store.rows);
+    const failure = vi.spyOn(store.rows, "bulkWrite").mockImplementationOnce(async (writes, options) => {
+      await operations(writes.slice(0, 1), options);
+      staged.resolve();
+      await resume.promise;
+      const row = await store.rows.findOne({ datasetId: committed._id }, { session: options?.session });
+      await store.rows.insertOne(row!, { session: options?.session }); // A real duplicate key aborts the transaction after its first write.
+      throw new Error("Expected the database to reject the duplicate");
+    });
+    try {
+      await fixture.write("replacement.csv", "area,type,rent,photos,terms\nNew Stock,1BHK,6200,,monthly");
+      const refresh = () => importDataset({ store, datasetDir: fixture.dir, sourceFile: "replacement.csv", datasetId: committed._id });
+      const pending = refresh();
+      const failed = expect(pending).rejects.toMatchObject({ code: 11000 });
+      await staged.promise;
+      try {
+        expect(await searchListings(readStore, committed._id, {})).toEqual(before);
+        expect(await readStore.datasets.findOne({ _id: committed._id })).toEqual(committed);
+      } finally {
+        resume.resolve();
+      }
+      await failed;
+      expect(await searchListings(readStore, committed._id, {})).toEqual(before);
+      expect(await readStore.rows.countDocuments({ datasetId: committed._id })).toBe(before.length);
+      expect(await readStore.datasets.findOne({ _id: committed._id })).toEqual(committed);
+      const retried = await refresh();
+      expect(retried.publicationId).not.toEqual(committed.publicationId);
+      expect(await searchListings(readStore, committed._id, {})).toMatchObject([{ location: "New Stock", price: 6200 }]);
+    } finally {
+      resume.resolve();
+      failure.mockRestore();
+      await fixture.cleanup();
+    }
+  });
+
+  it('publishes exactly one overlapping refresh from the same starting version', async () => {
+    const fixture = await fixtureDir();
+    const firstStore = createAgentsStore(database().db);
+    const secondStore = createAgentsStore(database().db);
+    const readStore = createAgentsStore(database().db);
+    const original = await fixtureDataset(firstStore, fixture.dir);
+    const before = await searchListings(readStore, original._id, {});
+    const written = barrier();
+    const resume = barrier();
+    const secondStarted = barrier();
+    const operations = firstStore.rows.bulkWrite.bind(firstStore.rows);
+    const pause = vi.spyOn(firstStore.rows, "bulkWrite").mockImplementationOnce(async (writes, options) => {
+      const result = await operations(writes, options);
+      written.resolve();
+      await resume.promise;
+      return result;
+    });
+    const find = secondStore.datasets.findOne.bind(secondStore.datasets);
+    const observe = vi.spyOn(secondStore.datasets, "findOne").mockImplementationOnce(async (...args) => {
+      const result = await find(...args);
+      secondStarted.resolve();
+      return result;
+    });
+    try {
+      for (const [name, stock] of [["first.csv", "First Stock"], ["second.csv", "Second Stock"]] as const) {
+        await fixture.write(name, `area,type,rent,photos,terms\n${stock},1BHK,6200,,monthly`);
+      }
+      const refresh = (store: typeof firstStore, sourceFile: string) =>
+        importDataset({ store, datasetDir: fixture.dir, sourceFile, datasetId: original._id, now: () => original.importedAt });
+      const first = refresh(firstStore, "first.csv");
+      await written.promise;
+      const second = refresh(secondStore, "second.csv");
+      const conflict = expect(second).rejects.toMatchObject({ status: 409 });
+      await secondStarted.promise;
+      try {
+        expect(await searchListings(readStore, original._id, {})).toEqual(before);
+      } finally {
+        resume.resolve();
+      }
+      const published = await first;
+      await conflict;
+      expect(published.importedAt).toEqual(original.importedAt);
+      expect(await readStore.datasets.findOne({ _id: original._id })).toEqual(published);
+      expect(await searchListings(readStore, original._id, {})).toMatchObject([{ location: "First Stock" }]);
+      expect(await readStore.rows.countDocuments({ datasetId: original._id, location: "Second Stock" })).toBe(0);
+    } finally {
+      resume.resolve();
+      pause.mockRestore();
+      observe.mockRestore();
+      await fixture.cleanup();
+    }
+  });
+
+  it('reconciles a workspace row created during an in-flight remap', async () => {
+    const fixture = await fixtureDir();
+    const importer = createAgentsStore(database().db);
+    const workspace = createAgentsStore(database().db);
+    const sourceFile = "both-columns.csv";
+    const ready = barrier();
+    const resume = barrier();
+    try {
+      await fixture.write(sourceFile, "area,district,type,rent,photos,terms\nOld source,New source,Studio,5300,,monthly");
+      const existing = await importDataset({ store: importer, datasetDir: fixture.dir, sourceFile, mapping });
+      const operations = importer.rows.bulkWrite.bind(importer.rows);
+      const pause = vi.spyOn(importer.rows, "bulkWrite").mockImplementationOnce(async (writes, options) => {
+        ready.resolve();
+        await resume.promise;
+        return operations(writes, options);
+      });
+      try {
+        const refresh = importDataset({ store: importer, datasetDir: fixture.dir, sourceFile, datasetId: existing._id,
+          mapping: { ...mapping, location: "district" } });
+        await ready.promise;
+        let added;
+        try {
+          added = await writeWorkspaceInventory(workspace, existing, (session) => workspace.rows.insertOne({
+            datasetId: existing._id, workspaceManaged: true, index: 0, location: "Old workspace", unitType: "Studio", price: 4800, images: [],
+            data: { area: "Old workspace", district: "New workspace", type: "Studio", rent: "4800", photos: "", terms: "" },
+          }, { session }));
+        } finally {
+          resume.resolve();
+        }
+        await refresh;
+        expect(await searchListings(workspace, existing._id, { location: "Old workspace" })).toEqual([]);
+        expect(await searchListings(workspace, existing._id, { location: "New workspace" })).toMatchObject([{ id: String(added?.insertedId) }]);
+      } finally {
+        pause.mockRestore();
+      }
+    } finally {
+      resume.resolve();
+      await fixture.cleanup();
+    }
+  });
+
+  it('pins a search to one published mapping when refresh commits mid-read', async () => {
+    const fixture = await fixtureDir();
+    const writer = createAgentsStore(database().db);
+    const reader = createAgentsStore(database().db);
+    const original = await fixtureDataset(writer, fixture.dir);
+    const observed = barrier();
+    const resume = barrier();
+    const find = reader.datasets.findOne.bind(reader.datasets);
+    const pause = vi.spyOn(reader.datasets, "findOne").mockImplementationOnce(async (...args) => {
+      const result = await find(...args);
+      observed.resolve();
+      await resume.promise;
+      return result;
+    });
+    try {
+      const old = await searchListings(writer, original._id, {});
+      const read = searchListings(reader, original._id, {});
+      await observed.promise;
+      try {
+        await fixture.write("new-mapping.csv", "location,unit,rent,photos,terms\nFuture Stock,1BHK,7200,,monthly");
+        await importDataset({ store: writer, datasetDir: fixture.dir, sourceFile: "new-mapping.csv", datasetId: original._id,
+          mapping: { ...mapping, location: "location", unit_type: "unit" } });
+      } finally {
+        resume.resolve();
+      }
+      expect(await read).toEqual(old);
+      expect(await searchListings(reader, original._id, {})).toMatchObject([{ location: "Future Stock", price: 7200 }]);
+    } finally {
+      resume.resolve();
+      pause.mockRestore();
+      await fixture.cleanup();
+    }
+  });
+
   it('rejects malformed CSV and JSON with clear errors', () => {
     expect(() => parseDatasetText('a,b\n"unfinished,b', 'bad.csv')).toThrow(/unterminated/i);
     expect(() => parseDatasetText('a,b\n1', 'bad.csv')).toThrow(/row 2/i);
     expect(() => parseDatasetText('{', 'bad.json')).toThrow(/JSON/i);
     expect(() => parseDatasetText('[1]', 'bad.json')).toThrow(/list of objects/i);
+  });
+});
+
+describe("Dataset publication on a standalone server", () => {
+  const database = useMemoryMongo();
+
+  it("keeps legacy stock readable and refuses an unsafe import", async () => {
+    const fixture = await fixtureDir();
+    try {
+      const store = createAgentsStore(database().db);
+      const datasetId = new ObjectId();
+      await store.datasets.insertOne({ _id: datasetId, name: "Legacy", sourceFile: "legacy.csv", mapping,
+        fields: Object.values(mapping), rowCount: 1, importedAt: new Date(), missingImages: [] });
+      const row = { datasetId, index: 1, data: { area: "Legacy Stock", type: "Studio", rent: "5300", photos: "", terms: "" },
+        location: "Legacy Stock", unitType: "Studio", price: 5300, images: [] };
+      await store.rows.insertOne(row);
+      const old = await searchListings(store, datasetId, {});
+      expect(old).toMatchObject([{ location: "Legacy Stock" }]);
+      await fixture.write("replacement.csv", "area,type,rent,photos,terms\nNew Stock,1BHK,6200,,monthly");
+      await expect(importDataset({ store, datasetDir: fixture.dir, sourceFile: "replacement.csv", datasetId }))
+        .rejects.toMatchObject({ status: 503 });
+      expect(await searchListings(store, datasetId, {})).toEqual(old);
+    } finally {
+      await fixture.cleanup();
+    }
   });
 });

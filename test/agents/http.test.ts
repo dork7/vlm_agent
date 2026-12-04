@@ -13,7 +13,7 @@ const auth = (user: string, pass: string) => ({ authorization: `Basic ${Buffer.f
 const form = (body: Record<string, string>) => ({ headers: { 'content-type': 'application/x-www-form-urlencoded' }, payload: new URLSearchParams(body).toString() });
 
 describe('Agents console HTTP', () => {
-  const database = useMemoryMongo();
+  const database = useMemoryMongo({ replicaSet: true });
   let server: FastifyInstance;
   let dir: string;
   const store = () => createAgentsStore(database().db);

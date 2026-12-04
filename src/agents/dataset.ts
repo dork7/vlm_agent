@@ -1,7 +1,7 @@
 import { access } from "node:fs/promises";
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { basename, extname, join, resolve, sep } from "node:path";
-import { ObjectId, type AnyBulkWriteOperation, type WithId } from "mongodb";
+import { MongoServerError, ObjectId, type AnyBulkWriteOperation, type ClientSession, type WithId } from "mongodb";
 import { createHash } from "node:crypto";
 import { parseCsv } from "./csv.ts";
 import { normalizeUnitType } from "./unit-type.ts";
@@ -19,7 +19,11 @@ import {
 /** Eligibility for customer search and new viewing requests. */
 export const availableListing = { archived: { $ne: true }, sourceRetired: { $ne: true } } as const;
 
-export class DatasetError extends Error {}
+export class DatasetError extends Error {
+  constructor(message: string, readonly status = 400) {
+    super(message);
+  }
+}
 
 /** Header names that usually hold each role, used to guess a mapping. */
 const GUESSES: Record<FieldRole, RegExp[]> = {
@@ -134,16 +138,48 @@ export function mappedListingData(data: Record<string, string>, mapping: FieldMa
   };
 }
 
+function inventoryTransaction<T>(store: AgentsStore, work: (session: ClientSession) => Promise<T>): Promise<T> {
+  return store.db.client.withSession((session) => session.withTransaction(work, {
+    readConcern: { level: "snapshot" }, writeConcern: { w: "majority" }, readPreference: "primary",
+  }));
+}
+
+export function datasetRevision(dataset: DatasetDoc): string {
+  return dataset.publicationId?.toHexString() ?? dataset.importedAt.toISOString();
+}
+
+/** A property mutation and a refresh of its Dataset must never commit against different mappings. */
+export async function writeWorkspaceInventory<T>(
+  store: AgentsStore,
+  dataset: WithId<DatasetDoc>,
+  write: (session?: ClientSession) => Promise<T>,
+): Promise<T | null> {
+  const marker = new ObjectId();
+  try {
+    return await inventoryTransaction(store, async (session) => {
+      const result = await store.datasets.updateOne(
+        { _id: dataset._id, publicationId: dataset.publicationId ?? { $exists: false } },
+        { $set: { workspaceWriteId: marker } },
+        { session },
+      );
+      return result.matchedCount ? write(session) : null;
+    });
+  } catch (error) {
+    if (error instanceof MongoServerError && error.code === 20) return write();
+    throw error;
+  }
+}
+
 export async function importDataset(input: ImportInput): Promise<WithId<DatasetDoc>> {
   const { store, datasetDir, sourceFile, now = () => new Date() } = input;
+  const existing = input.datasetId ? await store.datasets.findOne({ _id: input.datasetId }) : null;
+  if (input.datasetId && !existing) throw new DatasetError("That Dataset does not exist.");
   const path = insideFolder(datasetDir, sourceFile);
   if (!path) throw new DatasetError("That file is outside the dataset folder.");
   let text: string;
   try { text = await readFile(path, "utf8"); } catch { throw new DatasetError(`Could not read ${sourceFile} in the dataset folder.`); }
   const { fields, records } = parseDatasetText(text, sourceFile);
 
-  const existing = input.datasetId ? await store.datasets.findOne({ _id: input.datasetId }) : null;
-  if (input.datasetId && !existing) throw new DatasetError("That Dataset does not exist.");
   const requested = input.mapping ?? existing?.mapping ?? guessMapping(fields);
   const checked = validateMapping(fields, requested);
   if ((input.mapping || existing?.mapping) && !checked.ok) throw new DatasetError(checked.problems.join(" "));
@@ -162,33 +198,63 @@ export async function importDataset(input: ImportInput): Promise<WithId<DatasetD
   }
 
   const _id = existing?._id ?? new ObjectId();
-  const retained = existing ? await store.rows.find({ datasetId: _id }).sort({ _id: 1 }).toArray() : [];
-  const reconciled = checked.ok
-    ? reconcileRows(_id, records, retained, checked.mapping, referenceField, existing?.referenceField)
-    : [];
-  const missingImages: MissingImage[] = [];
-  for (const row of reconciled.filter((row) => !row.archived && !row.sourceRetired)) {
-    for (const image of row.images) {
-      const imagePath = insideFolder(datasetDir, image.startsWith("images/") ? image : join("images", image));
-      if (!imagePath || !await access(imagePath).then(() => true, () => false)) {
-        missingImages.push({ row: row.index, path: image });
+  const publicationId = new ObjectId();
+  const importedAt = now();
+  try {
+    return await inventoryTransaction(store, async (session) => {
+      const filter = { _id, publicationId: existing?.publicationId ?? { $exists: false } };
+      if (existing && !await store.datasets.findOne(filter, { projection: { _id: 1 }, session })) {
+        throw new DatasetError("The Dataset changed during this import. Review the current Dataset and try again.", 409);
       }
+      const retained = existing ? await store.rows.find({ datasetId: _id }, { session }).sort({ _id: 1 }).toArray() : [];
+      const reconciled = checked.ok
+        ? reconcileRows(_id, records, retained, checked.mapping, referenceField, existing?.referenceField)
+        : [];
+      const missingImages = await findMissingImages(datasetDir, reconciled);
+      const doc: DatasetDoc = {
+        name: input.name?.trim() || existing?.name || basename(sourceFile, extname(sourceFile)),
+        sourceFile, fields, mapping: checked.ok ? checked.mapping : null,
+        ...(referenceField ? { referenceField } : {}),
+        rowCount: checked.ok ? records.length : 0, missingImages, importedAt, publicationId,
+      };
+      if (reconciled.length) {
+        const operations: AnyBulkWriteOperation<DatasetRowDoc>[] = reconciled.map(({ _id: rowId, ...replacement }) => ({
+          replaceOne: { filter: { _id: rowId, datasetId: _id }, replacement, upsert: true },
+        }));
+        await store.rows.bulkWrite(operations, { session });
+      }
+      if (existing) {
+        const result = await store.datasets.replaceOne(filter, doc, { session });
+        if (!result.matchedCount) throw new DatasetError("The Dataset changed during this import. Review the current Dataset and try again.", 409);
+      } else {
+        await store.datasets.insertOne({ _id, ...doc }, { session });
+      }
+      return { ...doc, _id };
+    });
+  } catch (error) {
+    if (error instanceof MongoServerError && error.code === 20) {
+      throw new DatasetError("Dataset publication needs a MongoDB replica set or Atlas. The current Dataset is still available.", 503);
+    }
+    throw error;
+  }
+}
+
+async function findMissingImages(datasetDir: string, rows: WithId<DatasetRowDoc>[]): Promise<MissingImage[]> {
+  const checks = new Map<string, boolean>();
+  const missing: MissingImage[] = [];
+  for (const row of rows) {
+    if (row.archived || row.sourceRetired) continue;
+    for (const image of row.images) {
+      let exists = checks.get(image);
+      if (exists === undefined) {
+        const path = insideFolder(datasetDir, image.startsWith("images/") ? image : join("images", image));
+        exists = !!path && await access(path).then(() => true, () => false);
+        checks.set(image, exists);
+      }
+      if (!exists) missing.push({ row: row.index, path: image });
     }
   }
-  const doc: DatasetDoc = {
-    name: input.name?.trim() || existing?.name || basename(sourceFile, extname(sourceFile)),
-    sourceFile, fields, mapping: checked.ok ? checked.mapping : null,
-    ...(referenceField ? { referenceField } : {}),
-    rowCount: checked.ok ? records.length : 0, missingImages, importedAt: now(),
-  };
-  if (reconciled.length) {
-    const operations: AnyBulkWriteOperation<DatasetRowDoc>[] = reconciled.map(({ _id: rowId, ...replacement }) => ({
-      replaceOne: { filter: { _id: rowId, datasetId: _id }, replacement, upsert: true },
-    }));
-    await store.rows.bulkWrite(operations);
-  }
-  await store.datasets.replaceOne({ _id }, doc, { upsert: true });
-  return { ...doc, _id };
+  return missing;
 }
 
 function isWorkspaceCreated(row: DatasetRowDoc): boolean {
@@ -254,6 +320,17 @@ export async function saveUpload(datasetDir: string, filename: string, content: 
   return name;
 }
 
+/** Keep queries that combine Dataset metadata and listings on the same committed inventory. */
+export async function readInventorySnapshot<T>(store: AgentsStore, read: (session?: ClientSession) => Promise<T>): Promise<T> {
+  try {
+    return await store.db.client.withSession({ snapshot: true }, (session) => read(session));
+  } catch (error) {
+    // A standalone server can serve an existing Dataset, but cannot publish a new version.
+    if (error instanceof MongoServerError && error.code === 123) return read();
+    throw error;
+  }
+}
+
 export type SearchFilters = {
   location?: string | undefined;
   unitType?: string | undefined;
@@ -266,7 +343,7 @@ export type SearchFilters = {
 const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /** Rows of one Dataset matching the filters. Location matches when every word of it appears in the row's location. */
-export async function searchListings(store: AgentsStore, datasetId: ObjectId, filters: SearchFilters, mapping?: FieldMapping | null): Promise<Listing[]> {
+export async function searchListings(store: AgentsStore, datasetId: ObjectId, filters: SearchFilters): Promise<Listing[]> {
   const query: Record<string, unknown> = { datasetId, ...availableListing };
   const and: Record<string, unknown>[] = [];
   for (const word of (filters.location ?? "").split(/[\s,]+/).filter((w) => w.length > 0)) {
@@ -278,9 +355,12 @@ export async function searchListings(store: AgentsStore, datasetId: ObjectId, fi
   }
   if (and.length) query.$and = and;
   const limit = Math.max(1, Math.min(filters.limit ?? 5, 20));
-  const m = mapping ?? (await store.datasets.findOne({ _id: datasetId }))?.mapping ?? null;
-  const rows = await store.rows.find(query).sort({ price: filters.sort === "price_desc" ? -1 : 1, index: 1 }).limit(limit).toArray();
-  return rows.map((row) => toListing(row, m));
+  return readInventorySnapshot(store, async (session) => {
+    const dataset = await store.datasets.findOne({ _id: datasetId }, { session });
+    if (!dataset?.mapping) return [];
+    const rows = await store.rows.find(query, { session }).sort({ price: filters.sort === "price_desc" ? -1 : 1, index: 1 }).limit(limit).toArray();
+    return rows.map((row) => toListing(row, dataset.mapping));
+  });
 }
 
 export function toListing(row: DatasetRowDoc & { _id: ObjectId }, mapping: FieldMapping | null): Listing {
@@ -299,7 +379,10 @@ export function toListing(row: DatasetRowDoc & { _id: ObjectId }, mapping: Field
 
 export async function getListing(store: AgentsStore, datasetId: ObjectId, id: string): Promise<Listing | null> {
   if (!ObjectId.isValid(id) || id.length !== 24) return null;
-  const row = await store.rows.findOne({ _id: new ObjectId(id), datasetId, ...availableListing });
-  if (!row) return null;
-  return toListing(row, (await store.datasets.findOne({ _id: datasetId }))?.mapping ?? null);
+  return readInventorySnapshot(store, async (session) => {
+    const dataset = await store.datasets.findOne({ _id: datasetId }, { session });
+    if (!dataset?.mapping) return null;
+    const row = await store.rows.findOne({ _id: new ObjectId(id), datasetId, ...availableListing }, { session });
+    return row ? toListing(row, dataset.mapping) : null;
+  });
 }

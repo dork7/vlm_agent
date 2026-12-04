@@ -57,6 +57,8 @@ Sign in as a dashboard administrator. Open **Properties** to choose a mapped Dat
 
 Map an optional **Stable Listing reference** in the Dataset to the brokerage column that identifies each Listing. Every source row must have a unique, non-empty reference. Imports preserve the Listing ID when a referenced row changes price or position. Without a reference, unchanged source records keep their IDs. Withdrawn source rows remain archived for history. Re-import a Dataset if it was previously remapped with an older build and its workspace row still reflects the old mapping.
 
+Dataset imports and re-imports require a transaction-capable MongoDB deployment, such as Atlas or a local replica set. Publication commits the mapped Dataset and its Listings together. An interrupted transaction leaves the previous inventory available. If another import publishes first, reload the Dataset and retry with the intended file. A standalone database can still serve existing Listings and appointments. It refuses imports with a configuration error. [MongoDB transaction requirements](https://www.mongodb.com/docs/manual/core/transactions-production-consideration/)
+
 Open **Appointments** for the monthly schedule in your dashboard timezone. It includes existing Telegram requests and new phone requests, with channel and status on each entry. Confirm or decline phone requests in the calendar. Telegram requests continue through the linked Property Agent's buttons and location relay.
 
 ### Inbound phone setup

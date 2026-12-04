@@ -1,9 +1,9 @@
 import type { FastifyPluginAsync, FastifyReply } from "fastify";
 import type { UserDoc } from "../db.ts";
-import { availableListing, mappedListingData, sourceRowKey, toListing } from "../agents/dataset.ts";
+import { availableListing, datasetRevision, mappedListingData, readInventorySnapshot, sourceRowKey, toListing, writeWorkspaceInventory } from "../agents/dataset.ts";
 import { activeListingIds, transitionAppointment } from "../agents/appointments.ts";
 import { APPOINTMENT_STATES, type AgentsStore, type DatasetDoc, type DatasetRowDoc } from "../agents/types.ts";
-import type { WithId } from "mongodb";
+import type { ClientSession, WithId } from "mongodb";
 import { formatDay, instantToWallClock, todayIn, wallClockToInstant } from "../time.ts";
 import { field, notFound, parseId, render, type Form } from "./http.ts";
 
@@ -15,11 +15,11 @@ export const propertyRoutes: FastifyPluginAsync<{
   const page = (reply: FastifyReply, view: string, data: Record<string, unknown>) =>
     render(reply, view, { workspace: true, activeSection: view === "property" ? "properties" : view, ...data });
   const editor = (reply: FastifyReply, dataset: WithId<DatasetDoc>, values: Record<string, string>, id: string | null, errors: Record<string, string> = {}, retired = false) =>
-    page(reply, "property", { dataset, values, id, errors, retired, titleField: titleFieldOf(dataset) });
+    page(reply, "property", { dataset, values, id, errors, retired, revision: datasetRevision(dataset), titleField: titleFieldOf(dataset) });
   const problem = (reply: FastifyReply, error: string) => page(reply, "workspace-error", { error });
-  const mappedDataset = async (value: string) => {
+  const mappedDataset = async (value: string, session?: ClientSession) => {
     const id = parseId(value);
-    return id && await store.datasets.findOne({ _id: id, mapping: { $ne: null } });
+    return id && await store.datasets.findOne({ _id: id, mapping: { $ne: null } }, { session });
   };
 
   app.setErrorHandler((error, request, reply) => {
@@ -34,30 +34,32 @@ export const propertyRoutes: FastifyPluginAsync<{
   app.get<{ Querystring: { archived?: string; visibility?: string; q?: string; dataset?: string; page?: string; updated?: string } }>("/properties", async (request, reply) => {
     const visibility = request.query.visibility === "archived" ? "archived"
       : request.query.visibility === "all" || request.query.archived === "1" ? "all" : "active";
-    const datasets = await store.datasets.find({ mapping: { $ne: null } }).sort({ name: 1, _id: 1 }).toArray();
-    const dataset = request.query.dataset ? datasets.find((d) => d._id.toHexString() === request.query.dataset) : datasets[0];
-    if (request.query.dataset && !dataset) return problem(reply.code(404), "That mapped dataset is unavailable.");
     const pageNumber = Number(request.query.page ?? 1);
     if (!Number.isSafeInteger(pageNumber) || pageNumber < 1 || pageNumber > 10_000) return problem(reply.code(400), "Choose a valid results page.");
     const search = String(request.query.q ?? "").trim().slice(0, 120);
-    const term = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
-    const titleField = dataset && titleFieldOf(dataset);
-    const searchQuery = { $or: [{ location: term }, { unitType: term }, ...(titleField ? [{ [`data.${titleField}`]: term }] : [])] };
-    const archivedQuery = { $or: [{ archived: true }, { sourceRetired: true }] };
-    const filters = [...(visibility === "archived" ? [archivedQuery] : []), ...(search ? [searchQuery] : [])];
-    const query = { datasetId: dataset?._id,
-      ...(visibility === "active" ? availableListing : {}),
-      ...(filters.length ? { $and: filters } : {}),
-    };
     const pageSize = 24;
-    const [rows, total] = dataset ? await Promise.all([
-      store.rows.find(query).sort({ index: 1, _id: 1 }).skip((pageNumber - 1) * pageSize).limit(pageSize).toArray(),
-      store.rows.countDocuments(query),
-    ]) : [[], 0] as const;
-    const properties = rows.map((row) => ({ ...toListing(row, dataset?.mapping ?? null),
-      title: titleField ? row.data[titleField]?.trim() || row.location : row.location,
-      archived: row.archived || row.sourceRetired, retired: row.sourceRetired, ref: row.sourceReference ?? row._id.toHexString().slice(-6),
-    }));
+    const { datasets, dataset, properties, total } = await readInventorySnapshot(store, async (session) => {
+      const datasets = await store.datasets.find({ mapping: { $ne: null } }, { session }).sort({ name: 1, _id: 1 }).toArray();
+      const dataset = request.query.dataset ? datasets.find((d) => d._id.toHexString() === request.query.dataset) : datasets[0];
+      if (!dataset) return { datasets, dataset, properties: [], total: 0 };
+      const term = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+      const titleField = titleFieldOf(dataset);
+      const searchQuery = { $or: [{ location: term }, { unitType: term }, ...(titleField ? [{ [`data.${titleField}`]: term }] : [])] };
+      const archivedQuery = { $or: [{ archived: true }, { sourceRetired: true }] };
+      const filters = [...(visibility === "archived" ? [archivedQuery] : []), ...(search ? [searchQuery] : [])];
+      const query = { datasetId: dataset._id,
+        ...(visibility === "active" ? availableListing : {}),
+        ...(filters.length ? { $and: filters } : {}),
+      };
+      const rows = await store.rows.find(query, { session }).sort({ index: 1, _id: 1 }).skip((pageNumber - 1) * pageSize).limit(pageSize).toArray();
+      const total = await store.rows.countDocuments(query, { session });
+      const properties = rows.map((row) => ({ ...toListing(row, dataset.mapping),
+        title: titleField ? row.data[titleField]?.trim() || row.location : row.location,
+        archived: row.archived || row.sourceRetired, retired: row.sourceRetired, ref: row.sourceReference ?? row._id.toHexString().slice(-6),
+      }));
+      return { datasets, dataset, properties, total };
+    });
+    if (request.query.dataset && !dataset) return problem(reply.code(404), "That mapped dataset is unavailable.");
     const updated = request.query.updated;
     const notice = updated === "created" ? "Property added." : updated === "saved" ? "Property saved."
       : updated === "archived" ? "Property archived. It is hidden from customers." : updated === "restored" ? "Property restored." : "";
@@ -71,9 +73,13 @@ export const propertyRoutes: FastifyPluginAsync<{
 
   app.get<{ Params: { id: string } }>("/properties/:id", async (request, reply) => {
     const id = parseId(request.params.id);
-    const property = id && await store.rows.findOne({ _id: id });
-    const dataset = property && await mappedDataset(String(property.datasetId));
-    return property && dataset ? editor(reply, dataset, property.data, String(id), {}, property.sourceRetired) : notFound(reply);
+    if (!id) return notFound(reply);
+    const details = await readInventorySnapshot(store, async (session) => {
+      const property = await store.rows.findOne({ _id: id }, { session });
+      const dataset = property && await mappedDataset(String(property.datasetId), session);
+      return property && dataset ? { property, dataset } : null;
+    });
+    return details ? editor(reply, details.dataset, details.property.data, String(id), {}, details.property.sourceRetired) : notFound(reply);
   });
 
   for (const url of ["/properties/new", "/properties/:id"]) {
@@ -84,7 +90,7 @@ export const propertyRoutes: FastifyPluginAsync<{
       if (property && property.sourceRetired) return problem(reply.code(409), "This Listing was withdrawn from the source file. Re-import it before editing.");
       const dataset = await mappedDataset(property ? String(property.datasetId) : field(request.body, "dataset"));
       if (!dataset?.mapping) return problem(reply.code(400), "Choose a mapped dataset.");
-      if (field(request.body, "revision") !== dataset.importedAt.toISOString()) {
+      if (field(request.body, "revision") !== datasetRevision(dataset)) {
         return problem(reply.code(409), "The dataset changed while this form was open. Reopen the property before editing.");
       }
       const data = Object.fromEntries(dataset.fields.map((name, index) => [name, field(request.body, `field${index}`)]));
@@ -102,15 +108,18 @@ export const propertyRoutes: FastifyPluginAsync<{
       if (Object.keys(errors).length) return editor(reply.code(400), dataset, data, id?.toHexString() ?? null, errors);
 
       const details = { data, location, unitType, price, images, workspaceManaged: true } satisfies Partial<DatasetRowDoc>;
-      if (property && id) {
-        const sourceKey = property.sourceKey ?? (!property.workspaceManaged ? sourceRowKey(property.data) : undefined);
-        const saved = await store.rows.updateOne({ _id: id, datasetId: dataset._id, sourceRetired: { $ne: true } }, {
-          $set: { ...details, ...(sourceKey ? { sourceKey } : {}) },
-        });
-        if (!saved.matchedCount) return problem(reply.code(409), "The listing changed. Refresh Properties and try again.");
-      } else {
-        await store.rows.insertOne({ ...details, datasetId: dataset._id, index: 0 });
-      }
+      const saved = await writeWorkspaceInventory(store, dataset, async (session) => {
+        if (property && id) {
+          const sourceKey = property.sourceKey ?? (!property.workspaceManaged ? sourceRowKey(property.data) : undefined);
+          const result = await store.rows.updateOne({ _id: id, datasetId: dataset._id, sourceRetired: { $ne: true } }, {
+            $set: { ...details, ...(sourceKey ? { sourceKey } : {}) },
+          }, { session });
+          return !!result.matchedCount;
+        }
+        await store.rows.insertOne({ ...details, datasetId: dataset._id, index: 0 }, { session });
+        return true;
+      });
+      if (!saved) return problem(reply.code(409), "The listing changed. Refresh Properties and try again.");
       return reply.redirect(`/properties?dataset=${dataset._id}&updated=${id ? "saved" : "created"}#workspace-notice`, 303);
     });
   }
@@ -122,11 +131,18 @@ export const propertyRoutes: FastifyPluginAsync<{
     const property = id && await store.rows.findOne({ _id: id });
     if (!property) return notFound(reply);
     if (property.sourceRetired) return problem(reply.code(409), "This Listing was withdrawn from the source file. Re-import it before restoring.");
-    const sourceKey = property.sourceKey ?? (!property.workspaceManaged ? sourceRowKey(property.data) : undefined);
-    const saved = await store.rows.updateOne({ _id: property._id, datasetId: property.datasetId, sourceRetired: { $ne: true } }, {
-      $set: { archived: action === "archive", workspaceManaged: true, ...(sourceKey ? { sourceKey } : {}) },
+    const dataset = await mappedDataset(String(property.datasetId));
+    if (!dataset) return notFound(reply);
+    const saved = await writeWorkspaceInventory(store, dataset, async (session) => {
+      const filter = { _id: property._id, datasetId: dataset._id, sourceRetired: { $ne: true } };
+      const current = await store.rows.findOne(filter, { session });
+      if (!current) return null;
+      const sourceKey = current.sourceKey ?? (!current.workspaceManaged ? sourceRowKey(current.data) : undefined);
+      return store.rows.updateOne(filter, {
+        $set: { archived: action === "archive", workspaceManaged: true, ...(sourceKey ? { sourceKey } : {}) },
+      }, { session });
     });
-    if (!saved.matchedCount) return problem(reply.code(409), "The listing changed. Refresh Properties and try again.");
+    if (!saved?.matchedCount) return problem(reply.code(409), "The listing changed. Refresh Properties and try again.");
     const visibility = action === "archive" ? "archived" : "active";
     return reply.redirect(`/properties?dataset=${property.datasetId}&visibility=${visibility}&updated=${action === "archive" ? "archived" : "restored"}#workspace-notice`, 303);
   });

@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import type { FastifyInstance } from "fastify";
 import { ObjectId } from "mongodb";
 import { fixtureBot, fixtureDataset, fixtureDir } from "./agents/helpers.ts";
-import { importDataset, searchListings } from "../src/agents/dataset.ts";
+import { datasetRevision, importDataset, searchListings } from "../src/agents/dataset.ts";
 import { createAgentsStore, ensureAgentsIndexes } from "../src/agents/types.ts";
 import { buildServer } from "../src/server.ts";
 import { hashPassword } from "../src/users.ts";
@@ -42,7 +42,7 @@ const operator = auth("operator");
 const worker = { authorization: `Bearer ${secret}` };
 
 describe("property workspace and voice handoff", () => {
-  const db = useMemoryMongo();
+  const db = useMemoryMongo({ replicaSet: true });
   let store: ReturnType<typeof createAgentsStore>;
   let app: FastifyInstance;
   let fixtures: Awaited<ReturnType<typeof fixtureDir>>;
@@ -98,7 +98,7 @@ describe("property workspace and voice handoff", () => {
     const dataset = await importDataset({ store, datasetDir: fixtures.dir, sourceFile: "remap.csv", mapping: initialMapping, referenceField: "ref", now });
     const harbour = (await store.rows.findOne({ datasetId: dataset._id, sourceReference: "REF-1" }))!;
     const meadow = (await store.rows.findOne({ datasetId: dataset._id, sourceReference: "REF-2" }))!;
-    const fields = { dataset: String(dataset._id), revision: dataset.importedAt.toISOString(),
+    const fields = { dataset: String(dataset._id), revision: datasetRevision(dataset),
       field0: "REF-1", field1: "Authored Harbour", field2: "Authored Old Marina", field3: "studio", field4: "5000", field5: "", field6: "monthly" };
     expect((await post(`/properties/${harbour._id}`, fields)).statusCode).toBe(303);
     expect((await post("/properties/new", { ...fields, field0: "MANUAL", field1: "Manual Harbour", field2: "Manual Old Marina" })).statusCode).toBe(303);
@@ -110,6 +110,7 @@ describe("property workspace and voice handoff", () => {
     await store.bots.insertOne({ _id: botId, ...botData });
     const mapped = await post(`/agents/datasets/${dataset._id}/mapping`, { ...initialMapping, location: "title", reference_field: "ref" });
     expect(mapped.statusCode).toBe(303);
+    expect((await post(`/properties/${harbour._id}`, fields)).statusCode).toBe(409);
     expect(await store.rows.findOne({ _id: harbour._id })).toMatchObject({ location: "Authored Harbour", sourceReference: "REF-1", data: { area: "Authored Old Marina" } });
     expect(await store.rows.findOne({ _id: manual._id })).toMatchObject({ location: "Manual Harbour", data: { area: "Manual Old Marina" } });
     expect(await store.rows.findOne({ _id: meadow._id })).toMatchObject({ location: "Meadow Tower", archived: true });
@@ -158,7 +159,7 @@ describe("property workspace and voice handoff", () => {
   it("creates, edits, archives and restores shared Dataset Listings", async () => {
     const dataset = await fixtureDataset(store, fixtures.dir);
     const row = (await store.rows.findOne({ datasetId: dataset._id, index: 1 }))!;
-    const fields = { dataset: String(dataset._id), revision: dataset.importedAt.toISOString(),
+    const fields = { dataset: String(dataset._id), revision: datasetRevision(dataset),
       field0: "New Marina", field1: "2 bed", field2: "AED 4800", field3: "", field4: "monthly" };
     expect((await app.inject({ url: `/properties/${row._id}`, headers: operator })).body).toContain("AED 5,500");
     const invalid = await post("/properties/new", { ...fields, field3: "../private.jpg" });
