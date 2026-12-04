@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { buildServer } from "../../src/server.ts";
 import { AssignConfigError, loadAssignConfig } from "../../src/assign/config.ts";
 import { consoleMailer, resendMailer } from "../../src/assign/mailer.ts";
+import { createRateLimiter } from "../../src/assign/rate-limit.ts";
 
 describe("Task assignment configuration and mail delivery", () => {
   it("leaves the module off without both settings", async () => {
@@ -25,6 +26,20 @@ describe("Task assignment configuration and mail delivery", () => {
     expect(() => loadAssignConfig({ ASSIGN_NO_LOGIN: "true", PUBLIC_URL: "https://tasks.example" })).toThrow(/local-only/);
     expect(() => loadAssignConfig({ ASSIGN_NO_LOGIN: "true", HOST: "0.0.0.0" })).toThrow(/local-only/);
     expect(() => loadAssignConfig({ ASSIGN_NO_LOGIN: "true", NODE_ENV: "production" })).toThrow(/local-only/);
+  });
+  it("validates explicit trusted proxy hops or CIDR ranges and bounds rate-limit memory", () => {
+    const env = { PUBLIC_URL: "http://127.0.0.1", ASSIGN_JWT_SECRET: "x".repeat(32) };
+    expect(loadAssignConfig({ ...env, ASSIGN_TRUST_PROXY: "2" })?.trustProxy).toBe(2);
+    expect(loadAssignConfig({ ...env, ASSIGN_TRUST_PROXY: "192.0.2.4, 2001:db8::/32" })?.trustProxy).toEqual(["192.0.2.4", "2001:db8::/32"]);
+    expect(() => loadAssignConfig({ ...env, ASSIGN_TRUST_PROXY: "true" })).toThrow(/ASSIGN_TRUST_PROXY/);
+    let time = new Date(0);
+    const limiter = createRateLimiter(() => time, 2);
+    expect(limiter.allow("first", 1, 100)).toBe(true);
+    expect(limiter.allow("first", 1, 100)).toBe(false);
+    expect(limiter.allow("second", 1, 100)).toBe(true);
+    expect(limiter.allow("third", 1, 100)).toBe(false);
+    time = new Date(60_000);
+    expect(limiter.allow("third", 1, 100)).toBe(true);
   });
   it("passes the link to Resend and prints it in console mode", async () => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: 200 }));
