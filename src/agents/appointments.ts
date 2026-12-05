@@ -1,6 +1,6 @@
 import { ObjectId } from "mongodb";
 import { instantToWallClock, wallClockToInstant } from "../time.ts";
-import { availableListing } from "./dataset.ts";
+import { currentListing, listingFreshness } from "./dataset.ts";
 import type { AgentsStore, AppointmentDoc, AppointmentState } from "./types.ts";
 
 /** The only moves an Appointment can make; nothing else, and nobody but the Property Agent, advances it past "requested". */
@@ -13,9 +13,17 @@ const TRANSITIONS: Record<AppointmentState, AppointmentState[]> = {
 
 export type Transition = { ok: true; appointment: AppointmentDoc & { _id: ObjectId } } | { ok: false; reason: "not-found" | "invalid"; current?: AppointmentState };
 
-export async function activeListingIds(store: AgentsStore, appointments: Pick<AppointmentDoc, "listingId">[]) {
+export async function currentListingIds(
+  store: AgentsStore,
+  appointments: Pick<AppointmentDoc, "listingId">[],
+  listingMaxAgeDays: number | undefined,
+  at: Date,
+) {
   const ids = [...new Map(appointments.map(({ listingId }) => [String(listingId), listingId])).values()];
-  const rows = ids.length ? await store.rows.find({ _id: { $in: ids }, ...availableListing }, { projection: { _id: 1 } }).toArray() : [];
+  const rows = ids.length ? await store.rows.find(
+    { _id: { $in: ids }, ...currentListing(listingFreshness(listingMaxAgeDays, at)) },
+    { projection: { _id: 1 } },
+  ).toArray() : [];
   return new Set(rows.map(({ _id }) => String(_id)));
 }
 

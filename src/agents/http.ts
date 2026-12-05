@@ -10,7 +10,7 @@ import { badRequest, field, notFound, parseId, type Form } from "../dashboard/ht
 import type { Database, UserDoc } from "../db.ts";
 import { formatInstant } from "../time.ts";
 import { DatasetError, existingDatasetFile, guessMapping, importDataset, parseDatasetText, saveUpload } from "./dataset.ts";
-import { activeListingIds } from "./appointments.ts";
+import { currentListingIds } from "./appointments.ts";
 import type { Engine } from "./engine.ts";
 import type { BotManager } from "./telegram.ts";
 import { canRetryNotice, deliveryStatus, reconcileDelivery } from "./delivery.ts";
@@ -30,6 +30,7 @@ export type AgentsOptions = {
   manager?: BotManager;
   datasetDir: string;
   defaultTimezone: string;
+  listingMaxAgeDays?: number;
   voicePage?: boolean;
   pilot?: Pilot;
   now?: () => Date;
@@ -48,7 +49,7 @@ export function maskToken(token: string): string {
 }
 
 export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, options) => {
-  const { database, store, engine, manager, datasetDir, defaultTimezone, now = () => new Date() } = options;
+  const { database, store, engine, manager, datasetDir, defaultTimezone, listingMaxAgeDays, now = () => new Date() } = options;
 
   app.decorateRequest("user", null as unknown as UserDoc);
   app.addContentTypeParser("application/x-www-form-urlencoded", { parseAs: "string" }, (_request, body, done) => {
@@ -292,7 +293,8 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
     } as Record<string, string>)[request.query.delivery ?? ""];
     return page(reply, "appointments", {
       bot, appointments, state, states: APPOINTMENT_STATES, deliveryMessage, kinds: DELIVERY_KINDS, deliveryStatus, canRetryNotice,
-      managerRunning: manager?.isRunning(bot._id) === true, availableListings: await activeListingIds(store, appointments),
+      managerRunning: manager?.isRunning(bot._id) === true,
+      availableListings: await currentListingIds(store, appointments, listingMaxAgeDays, now()),
     });
   });
 
