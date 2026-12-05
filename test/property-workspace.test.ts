@@ -4,6 +4,7 @@ import type { FastifyInstance } from "fastify";
 import { MongoServerError, ObjectId } from "mongodb";
 import { fixtureBot, fixtureDataset, fixtureDir, mapping } from "./agents/helpers.ts";
 import { datasetRevision, importDataset, parseDatasetText, searchListings } from "../src/agents/dataset.ts";
+import { createAgents } from "../src/agents/index.ts";
 import { createAgentsStore, ensureAgentsIndexes } from "../src/agents/types.ts";
 import { buildServer } from "../src/server.ts";
 import { hashPassword } from "../src/users.ts";
@@ -306,25 +307,40 @@ describe("property workspace and voice handoff", () => {
     expect(archivedPage.body).not.toContain("Downtown");
   });
 
-  it("applies the pilot freshness limit to SIP lookups and viewing requests", async () => {
+  it("applies the pilot freshness limit to SIP lookups, viewing requests and both Appointment views", async () => {
     const sourceFile = "voice-freshness.csv";
     await fixtures.write(sourceFile, [
       "area,type,rent,photos,terms,status,updated_at",
-      "Marina,studio,5000,,monthly,active,2026-12-31T08:00:00Z",
+      "Marina,studio,5000,,monthly,active,2026-12-30T12:00:00Z",
       "Park,studio,4000,,monthly,active,2026-12-29T08:00:00Z",
       "Creek,studio,3000,,monthly,withdrawn,2026-12-31T08:00:00Z",
     ].join("\n"));
     const dataset = await importDataset({ store, datasetDir: fixtures.dir, sourceFile, mapping, now });
     const bot = await fixtureBot(store, dataset._id);
     const [current, stale, withdrawn] = await store.rows.find({ datasetId: dataset._id }).sort({ index: 1 }).toArray();
+    const listingPolicy = { listingMaxAgeDays: 1 };
+    let clock = new Date("2026-12-30T08:00:00Z");
+    const pilotNow = () => clock;
+    const agents = await createAgents({
+      database: db(), datasetDir: fixtures.dir, defaultTimezone: "UTC", ...listingPolicy,
+      openRouter: { apiKey: "test", baseUrl: "https://example.test", models: [] },
+    });
     const pilot = buildServer({ logger: false, inventory: { items: [], apiKey: "test" },
-      propertyVoice: { config: { botId: String(bot._id), secret }, store, defaultTimezone: "UTC", listingMaxAgeDays: 1, now },
+      dashboard: { database: db(), defaultTimezone: "UTC", now: pilotNow, ...listingPolicy },
+      agents: { ...agents.routes, now: pilotNow },
+      propertyVoice: { config: { botId: String(bot._id), secret }, store, defaultTimezone: "UTC", now: pilotNow, ...listingPolicy },
     });
     const invoke = (payload: object) => pilot.inject({ method: "POST", url: PROPERTY_VOICE_PATH, headers: worker, payload: { room, ...payload } });
-    const book = (propertyId: ObjectId) => invoke({
-      action: "request_viewing", propertyId: String(propertyId), customer: "Synthetic Caller", startsAt: "2027-01-01T10:00:00Z",
+    const book = (propertyId: ObjectId, startsAt = "2027-01-01T10:00:00Z") => invoke({
+      action: "request_viewing", propertyId: String(propertyId), customer: "Synthetic Caller", startsAt,
     });
     try {
+      const olderRequest = await book(stale!._id, "2027-01-01T09:00:00Z");
+      expect(olderRequest.statusCode).toBe(200);
+      const olderAppointmentId = new ObjectId(olderRequest.json().id);
+      const snapshot = await store.appointments.findOne({ _id: olderAppointmentId });
+      expect(snapshot).toMatchObject({ listingSummary: "studio in Park" });
+      clock = now();
       expect((await invoke({ action: "find_properties", search: "" })).json()).toMatchObject({ properties: [{ id: String(current!._id) }] });
       expect((await invoke({ action: "find_properties", search: "Park" })).json()).toEqual({ properties: [], followUp });
       for (const row of [stale!, withdrawn!]) {
@@ -332,12 +348,22 @@ describe("property workspace and voice handoff", () => {
         expect(response.statusCode).toBe(422);
         expect(response.json()).toEqual({ error: "unavailable_property_or_time", followUp });
       }
-      expect(await store.appointments.countDocuments({ botId: bot._id })).toBe(0);
+      expect(await store.appointments.countDocuments({ botId: bot._id })).toBe(1);
       const request = await book(current!._id);
       expect(request.json()).toMatchObject({ status: "requested" });
+      const calendar = await pilot.inject({ url: "/appointments?month=2027-01", headers: operator });
+      const botAppointments = await pilot.inject({ url: `/agents/bots/${bot._id}/appointments`, headers: operator });
+      expect(calendar.statusCode).toBe(200);
+      expect(calendar.body).toContain(`href="/properties/${current!._id}">studio in Marina</a>`);
+      expect(calendar.body).toMatch(/studio in Park<\/strong>\s*<small>Archived or unavailable<\/small>/);
+      expect(calendar.body).not.toContain(`href="/properties/${stale!._id}"`);
+      expect(botAppointments.statusCode).toBe(200);
+      expect(botAppointments.body).toContain("<td>studio in Marina</td>");
+      expect(botAppointments.body).toContain("<td>studio in Park <small>Archived or unavailable</small></td>");
+      expect(await store.appointments.findOne({ _id: olderAppointmentId })).toEqual(snapshot);
       await store.rows.updateOne({ _id: current!._id }, { $set: { "data.status": "withdrawn" } });
       expect((await book(current!._id)).json()).toEqual(request.json());
-      expect(await store.appointments.countDocuments({ botId: bot._id })).toBe(1);
+      expect(await store.appointments.countDocuments({ botId: bot._id })).toBe(2);
     } finally { await pilot.close(); }
   });
 

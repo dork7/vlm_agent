@@ -11,7 +11,8 @@ export const propertyRoutes: FastifyPluginAsync<{
   store: AgentsStore;
   timezoneOf(user: UserDoc): string;
   now(): Date;
-}> = async (app, { store, timezoneOf, now }) => {
+  listingMaxAgeDays?: number;
+}> = async (app, { store, timezoneOf, now, listingMaxAgeDays }) => {
   const page = (reply: FastifyReply, view: string, data: Record<string, unknown>) =>
     render(reply, view, { workspace: true, activeSection: view === "property" ? "properties" : view, ...data });
   const editor = (reply: FastifyReply, dataset: WithId<DatasetDoc>, values: Record<string, string>, id: string | null, errors: Record<string, string> = {}, retired = false) =>
@@ -149,7 +150,8 @@ export const propertyRoutes: FastifyPluginAsync<{
 
   app.get<{ Querystring: { month?: string; state?: string; updated?: string } }>("/appointments", async (request, reply) => {
     const timezone = timezoneOf(request.user);
-    const today = todayIn(now(), timezone).date;
+    const at = now();
+    const today = todayIn(at, timezone).date;
     const month = request.query.month ?? today.slice(0, 7);
     if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month) || month < "1900-01" || month > "2100-12") {
       return problem(reply.code(400), "Choose a month between January 1900 and December 2100.");
@@ -179,7 +181,7 @@ export const propertyRoutes: FastifyPluginAsync<{
     });
     return page(reply, "appointments", {
       today, timezone, month, nextMonth, previousMonth, entries, days, notice, state, states: APPOINTMENT_STATES,
-      availableListings: await activeListingIds(store, entries),
+      availableListings: await activeListingIds(store, entries, listingMaxAgeDays, at),
       label: first.toLocaleDateString("en-GB", { timeZone: "UTC", month: "long", year: "numeric" }),
       firstColumn: (first.getUTCDay() + 6) % 7 + 1,
     });

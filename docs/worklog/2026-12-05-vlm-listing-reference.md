@@ -8,6 +8,12 @@ The integration regression uses two records from the repository's [synthetic exp
 
 The new test reproduced the missing label on main and passed after the change. `npm test` passed all 800 tests across 47 files. `npm run typecheck` and `git diff --check` passed.
 
+## Freshness review follow-up
+
+Both Appointment views now apply the same `LISTING_MAX_AGE_DAYS` policy as customer search. The regression books a viewing while its Listing is within the policy window, advances the clock, and checks that the expired Listing loses its live link and gains the “Archived or unavailable” label. The saved summary stays the same. A second Listing at the inclusive cutoff remains available in search and both views.
+
+The new assertion reproduced the missing label before the fix. All 274 focused tests passed. The full suite passed all 800 tests across 47 files with `npm test -- --maxWorkers=1` after parallel runs encountered temporary MongoDB port collisions. Typecheck and `git diff --check` passed.
+
 ## Brokerage mapping gate
 
 An authorized brokerage operator must identify the source column and confirm that its values are unique within the Dataset, stable across refreshes, and never reassigned to another Listing. The operator should confirm omission and withdrawal semantics and compare a representative initial export and refresh against existing active Property IDs before production rollout. The selected column `external_id` belongs to the synthetic fixture. The production mapping and that comparison remain open under issue #30.
