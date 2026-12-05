@@ -1,8 +1,9 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { readFile } from "node:fs/promises";
 import type { FastifyInstance } from "fastify";
 import { MongoServerError, ObjectId } from "mongodb";
 import { fixtureBot, fixtureDataset, fixtureDir, mapping } from "./agents/helpers.ts";
-import { datasetRevision, importDataset, searchListings } from "../src/agents/dataset.ts";
+import { datasetRevision, importDataset, parseDatasetText, searchListings } from "../src/agents/dataset.ts";
 import { createAgentsStore, ensureAgentsIndexes } from "../src/agents/types.ts";
 import { buildServer } from "../src/server.ts";
 import { hashPassword } from "../src/users.ts";
@@ -234,6 +235,59 @@ describe("property workspace and voice handoff", () => {
     expect((await post(`/properties/${row._id}/visibility`, { action: "restore" })).statusCode).toBe(303);
     expect(await searchListings(store, dataset._id, { location: "Marina" }))
       .toMatchObject([{ id: String(row._id), location: "New Marina", price: 4800 }]);
+  });
+
+  it("keeps a synthetic export's active property ID and old viewing snapshot through refresh", async () => {
+    const exportFile = new URL("../docs/market/fixtures/synthetic-brokerage-export.csv", import.meta.url);
+    const { records } = parseDatasetText(await readFile(exportFile, "utf8"), exportFile.pathname);
+    const marina = records.find((row) => row.external_id === "SYN-001")!;
+    const creek = records.find((row) => row.external_id === "SYN-002")!;
+    const sourceFile = "reference-refresh.json";
+    const write = (rows: Record<string, string>[]) => fixtures.write(sourceFile, JSON.stringify(rows));
+    const fields = {
+      location: "community", unit_type: "bedrooms", price: "asking_rent", images: "photo_files", payment: "lease_terms",
+    };
+    await write([marina, creek]);
+    const dataset = await importDataset({ store, datasetDir: fixtures.dir, sourceFile, mapping: fields, now });
+    const bot = await fixtureBot(store, dataset._id);
+    const { _id, ...botData } = bot;
+    await store.bots.insertOne({ _id: botId, ...botData });
+    const invoke = (payload: object) => app.inject({
+      method: "POST", url: PROPERTY_VOICE_PATH, headers: worker, payload: { room, ...payload },
+    });
+    const findMarina = () => invoke({ action: "find_properties", search: "Synthetic Marina" });
+    const { id: propertyId } = (await findMarina()).json().properties[0];
+    const booked = await invoke({
+      action: "request_viewing", propertyId, customer: "Fixture Customer", startsAt: "2027-01-02T08:00:00Z",
+    });
+    expect(booked.statusCode).toBe(200);
+    const appointment = await store.appointments.findOne({ listingId: new ObjectId(propertyId) });
+    expect(appointment).toMatchObject({ listingSummary: "studio in Synthetic Marina" });
+
+    const repriced = { ...marina, asking_rent: "AED 3,900 / month" };
+    await write([creek, repriced]);
+    const mappingResponse = await post(`/agents/datasets/${dataset._id}/mapping`, { ...fields, reference_field: "external_id" });
+    expect(mappingResponse.statusCode).toBe(303);
+    expect(await store.rows.findOne({ _id: new ObjectId(propertyId) }))
+      .toMatchObject({ index: 2, sourceReference: "SYN-001", price: 3900 });
+    expect((await findMarina()).json()).toMatchObject({ properties: [{ id: propertyId }] });
+    const propertyPath = `/properties/${propertyId}`;
+    expect((await app.inject({ url: propertyPath, headers: operator })).body).toContain("AED 3,900 / month");
+    const calendar = () => app.inject({ url: "/appointments?month=2027-01", headers: operator });
+    const botAppointments = () => app.inject({ url: `/agents/bots/${botId}/appointments`, headers: operator });
+    expect((await calendar()).body).toContain(`href="${propertyPath}">studio in Synthetic Marina</a>`);
+
+    await write([creek, { ...repriced, status: "withdrawn" }]);
+    const refresh = await post(`/agents/datasets/${dataset._id}/reimport`, {});
+    expect(refresh.statusCode).toBe(303);
+    expect((await findMarina()).json()).toEqual({ properties: [], followUp });
+    const archivedCalendar = await calendar();
+    for (const page of [archivedCalendar, await botAppointments()]) {
+      expect(page.body).toContain("studio in Synthetic Marina");
+      expect(page.body).toContain("Archived or unavailable");
+    }
+    expect(archivedCalendar.body).not.toContain(`href="${propertyPath}"`);
+    expect(await store.appointments.findOne({ _id: appointment!._id })).toEqual(appointment);
   });
 
   it("filters properties and gives confirmation after a visibility change", async () => {
