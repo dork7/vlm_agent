@@ -13,7 +13,7 @@ const TRANSITIONS: Record<AppointmentState, AppointmentState[]> = {
 
 export type Transition = { ok: true; appointment: AppointmentDoc & { _id: ObjectId } } | { ok: false; reason: "not-found" | "invalid"; current?: AppointmentState };
 
-export async function activeListingIds(
+export async function currentListingIds(
   store: AgentsStore,
   appointments: Pick<AppointmentDoc, "listingId">[],
   listingMaxAgeDays: number | undefined,

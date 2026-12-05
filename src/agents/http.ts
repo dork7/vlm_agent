@@ -10,7 +10,7 @@ import { badRequest, field, notFound, parseId, type Form } from "../dashboard/ht
 import type { Database, UserDoc } from "../db.ts";
 import { formatInstant } from "../time.ts";
 import { DatasetError, existingDatasetFile, guessMapping, importDataset, parseDatasetText, saveUpload } from "./dataset.ts";
-import { activeListingIds } from "./appointments.ts";
+import { currentListingIds } from "./appointments.ts";
 import type { Engine } from "./engine.ts";
 import type { BotManager } from "./telegram.ts";
 import { canRetryNotice, deliveryStatus, reconcileDelivery } from "./delivery.ts";
@@ -294,7 +294,7 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
     return page(reply, "appointments", {
       bot, appointments, state, states: APPOINTMENT_STATES, deliveryMessage, kinds: DELIVERY_KINDS, deliveryStatus, canRetryNotice,
       managerRunning: manager?.isRunning(bot._id) === true,
-      availableListings: await activeListingIds(store, appointments, listingMaxAgeDays, now()),
+      availableListings: await currentListingIds(store, appointments, listingMaxAgeDays, now()),
     });
   });
 

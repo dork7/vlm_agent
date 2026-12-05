@@ -1,7 +1,7 @@
 import type { FastifyPluginAsync, FastifyReply } from "fastify";
 import type { UserDoc } from "../db.ts";
 import { availableListing, datasetRevision, mappedListingData, readInventorySnapshot, sourceRowKey, toListing, writeWorkspaceInventory } from "../agents/dataset.ts";
-import { activeListingIds, transitionAppointment } from "../agents/appointments.ts";
+import { currentListingIds, transitionAppointment } from "../agents/appointments.ts";
 import { APPOINTMENT_STATES, type AgentsStore, type DatasetDoc, type DatasetRowDoc } from "../agents/types.ts";
 import type { ClientSession, WithId } from "mongodb";
 import { formatDay, instantToWallClock, todayIn, wallClockToInstant } from "../time.ts";
@@ -181,7 +181,7 @@ export const propertyRoutes: FastifyPluginAsync<{
     });
     return page(reply, "appointments", {
       today, timezone, month, nextMonth, previousMonth, entries, days, notice, state, states: APPOINTMENT_STATES,
-      availableListings: await activeListingIds(store, entries, listingMaxAgeDays, at),
+      availableListings: await currentListingIds(store, entries, listingMaxAgeDays, at),
       label: first.toLocaleDateString("en-GB", { timeZone: "UTC", month: "long", year: "numeric" }),
       firstColumn: (first.getUTCDay() + 6) % 7 + 1,
     });

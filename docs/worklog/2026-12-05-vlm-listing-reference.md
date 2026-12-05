@@ -14,6 +14,8 @@ Both Appointment views now apply the same `LISTING_MAX_AGE_DAYS` policy as custo
 
 The new assertion reproduced the missing label before the fix. All 274 focused tests passed. The full suite passed all 800 tests across 47 files with `npm test -- --maxWorkers=1` after parallel runs encountered temporary MongoDB port collisions. Typecheck and `git diff --check` passed.
 
+The standards review found that the README described existing Appointments as unaffected. Issue #30 calls for older snapshots to resolve or show a clear archived label. The README now explains that the saved summary persists while the availability label and dashboard calendar link follow the current Listing rules. The shared helper is named `currentListingIds` to match the inventory query it uses.
+
 ## Brokerage mapping gate
 
 An authorized brokerage operator must identify the source column and confirm that its values are unique within the Dataset, stable across refreshes, and never reassigned to another Listing. The operator should confirm omission and withdrawal semantics and compare a representative initial export and refresh against existing active Property IDs before production rollout. The selected column `external_id` belongs to the synthetic fixture. The production mapping and that comparison remain open under issue #30.
