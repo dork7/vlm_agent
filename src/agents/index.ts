@@ -29,7 +29,7 @@ export async function createAgents(options: {
   await seedSampleData(store, options.datasetDir);
   const routes: AgentsOptions = {
     database: options.database, store, engine, manager: manager.current,
-    datasetDir: options.datasetDir, defaultTimezone: options.defaultTimezone,
+    datasetDir: options.datasetDir, defaultTimezone: options.defaultTimezone, listingMaxAgeDays: options.listingMaxAgeDays,
   };
   return { store, engine, manager: manager.current, routes };
 }

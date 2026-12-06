@@ -116,6 +116,7 @@ async function main() {
     dashboard: {
       database,
       defaultTimezone: config.defaultTimezone,
+      ...listingPolicy,
       requireCredentials,
       markdownDir: config.markdownDir,
       ...(livekit ? { voice: livekit } : {}),
