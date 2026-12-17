@@ -6,10 +6,10 @@
 <% for (const s of states) { %><a href="/agents/bots/<%= bot._id %>/appointments?state=<%= s %>"<%= state === s ? ' aria-current=page' : '' %>><%= s %></a><% } %></p>
 <% if (appointments.length === 0) { %><p>No appointments<%= state ? ' in this state' : ' yet' %>.</p><% } else { %>
 <div class="table-scroll"><table>
-  <thead><tr><th>Requested</th><th>Customer</th><th>Listing</th><th>Viewing time</th><th>State</th></tr></thead>
+  <thead><tr><th>Requested</th><th>Customer</th><th>Listing</th><th>Viewing time</th><th>Proposed time</th><th>State</th></tr></thead>
   <tbody>
   <% for (const a of appointments) { %>
-    <tr><td><%= shown(a.createdAt) %></td><td><%= a.customer.name || a.customer.chatId %> (<%= a.customer.channel %>)</td><td><%= a.listingSummary %></td><td><%= shown(a.scheduledFor) %></td><td><%= a.state %></td></tr>
+    <tr><td><%= shown(a.createdAt) %></td><td><%= a.customer.name || a.customer.chatId %> (<%= a.customer.channel %>)</td><td><%= a.listingSummary %></td><td><%= shown(a.scheduledFor) %></td><td><%= a.requestedAt ? shown(a.requestedAt) : '—' %></td><td><%= a.state %></td></tr>
   <% } %>
   </tbody>
 </table></div>

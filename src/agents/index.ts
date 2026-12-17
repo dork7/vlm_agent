@@ -21,7 +21,7 @@ export async function createAgents(options: {
     store,
     llm: options.llm ?? createAgentLlm(options.openRouter),
     defaultTimezone: options.defaultTimezone,
-    hooks: { appointmentRequested: (appointment, bot) => manager.current?.notifyAppointment(appointment, bot) ?? Promise.resolve() },
+    hooks: { appointmentRequested: (appointment, bot) => manager.current?.notifyAppointment(appointment, bot) ?? Promise.resolve(), rescheduleRequested: (appointment, bot) => manager.current?.notifyAppointment(appointment, bot) ?? Promise.resolve() },
   });
   manager.current = createBotManager({ store, engine, datasetDir: options.datasetDir, defaultTimezone: options.defaultTimezone });
   await seedSampleData(store, options.datasetDir);

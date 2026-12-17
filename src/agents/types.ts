@@ -31,6 +31,7 @@ export type DatasetRowDoc = {
   unitType: string;
   price: number | null;
   images: string[];
+  source?: "import" | "chat";
 };
 
 export type Persona = {
@@ -73,7 +74,29 @@ export type AgentMessageDoc = {
   createdAt: Date;
 };
 
-export const APPOINTMENT_STATES = ["requested", "confirmed", "declined", "location-shared"] as const;
+export type AgentChatStateDoc = {
+  botId: ObjectId;
+  channel: string;
+  chatId: string;
+  queue: ObjectId[];
+  shown: ObjectId[];
+  current: ObjectId | null;
+  pendingChoice: ObjectId | null;
+  confirmedChoice: ObjectId | null;
+};
+
+export type ListingDraftDoc = {
+  botId: ObjectId;
+  agentId: number;
+  datasetId: ObjectId;
+  fieldIndex: number;
+  data: Record<string, string>;
+  images: string[];
+  stage: "fields" | "photos" | "summary" | "edit";
+  editingField?: string;
+};
+
+export const APPOINTMENT_STATES = ["requested", "confirmed", "declined", "location-shared", "reschedule-requested"] as const;
 export type AppointmentState = (typeof APPOINTMENT_STATES)[number];
 
 export type AppointmentDoc = {
@@ -92,6 +115,13 @@ export type AppointmentDoc = {
   createdAt: Date;
   decidedAt: Date | null;
   locationSharedAt: Date | null;
+  previousAt?: Date | null;
+  requestedAt?: Date | null;
+  /** Identifies one reschedule request so a button from an earlier request cannot decide it. */
+  rescheduleToken?: string | null;
+  stateBeforeReschedule?: "confirmed" | "location-shared" | null;
+  timeHistory?: Array<{ previousAt: Date; requestedAt: Date; decidedAt: Date; accepted: boolean }>;
+  pendingLocation?: { latitude: number; longitude: number; token: string } | null;
 };
 
 export type AgentsStore = {
@@ -100,6 +130,8 @@ export type AgentsStore = {
   rows: Collection<DatasetRowDoc>;
   bots: Collection<AgentBotDoc>;
   messages: Collection<AgentMessageDoc>;
+  chatStates: Collection<AgentChatStateDoc>;
+  listingDrafts: Collection<ListingDraftDoc>;
   appointments: Collection<AppointmentDoc>;
 };
 
@@ -110,6 +142,8 @@ export function createAgentsStore(db: Db): AgentsStore {
     rows: db.collection<DatasetRowDoc>("datasetRows"),
     bots: db.collection<AgentBotDoc>("agentBots"),
     messages: db.collection<AgentMessageDoc>("agentMessages"),
+    chatStates: db.collection<AgentChatStateDoc>("agentChatStates"),
+    listingDrafts: db.collection<ListingDraftDoc>("agentListingDrafts"),
     appointments: db.collection<AppointmentDoc>("appointments"),
   };
 }
@@ -117,6 +151,8 @@ export function createAgentsStore(db: Db): AgentsStore {
 export async function ensureAgentsIndexes(store: AgentsStore): Promise<void> {
   await store.rows.createIndex({ datasetId: 1, index: 1 });
   await store.messages.createIndex({ botId: 1, chatId: 1, createdAt: -1 });
+  await store.chatStates.createIndex({ botId: 1, channel: 1, chatId: 1 }, { unique: true });
+  await store.listingDrafts.createIndex({ botId: 1, agentId: 1 }, { unique: true });
   await store.messages.createIndex({ botId: 1, createdAt: -1 });
   await store.appointments.createIndex({ botId: 1, state: 1, createdAt: -1 });
 }

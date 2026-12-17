@@ -22,7 +22,7 @@ export type DashboardOptions = {
 
 declare module "fastify" {
   interface FastifyRequest {
-    /** The logged-in dashboard User. */
+    /** The current dashboard User, selected by explicit credentials or the default User. */
     user: UserDoc;
   }
   interface FastifyInstance {

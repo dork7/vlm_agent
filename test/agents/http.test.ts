@@ -8,6 +8,7 @@ import { hashPassword } from '../../src/users.ts';
 import { createEngine } from '../../src/agents/engine.ts';
 import { createAgentsStore, fixtureBot, fixtureDataset } from './helpers.ts';
 import { useMemoryMongo } from '../fakes/memory-mongo.ts';
+import { importDataset } from '../../src/agents/dataset.ts';
 
 const auth = (user: string, pass: string) => ({ authorization: `Basic ${Buffer.from(`${user}:${pass}`).toString('base64')}` });
 const form = (body: Record<string, string>) => ({ headers: { 'content-type': 'application/x-www-form-urlencoded' }, payload: new URLSearchParams(body).toString() });
@@ -88,5 +89,21 @@ describe('Agents console HTTP', () => {
     expect(valid.statusCode).toBe(303);
     expect(await store().rows.countDocuments({ datasetId: dataset._id })).toBe(1);
     expect((await get('/agents/files/images/%2e%2e/%2e%2e/package.json')).statusCode).toBe(404);
+  });
+  it('shows chat Listings and pending reschedule times in the console', async () => {
+    await user();
+    const dataset = await fixtureDataset(store(), dir, 'chat-preview.csv');
+    await store().rows.insertOne({ datasetId: dataset._id, index: 3, data: { area: 'JVC', type: 'studio', rent: 'AED 7,000', photos: 'images/chat.jpg', terms: 'monthly' }, location: 'JVC', unitType: 'studio', price: 7000, images: ['chat.jpg'], source: 'chat' });
+    await store().datasets.updateOne({ _id: dataset._id }, { $inc: { rowCount: 1 } });
+    const page = await get(`/agents/datasets/${dataset._id}`);
+    expect(page.body).toContain('JVC');
+    expect(page.body).toContain('chat');
+    await importDataset({ store: store(), datasetDir: dir, sourceFile: dataset.sourceFile, datasetId: dataset._id });
+    expect(await store().rows.countDocuments({ datasetId: dataset._id, source: 'chat' })).toBe(1);
+    const bot = await fixtureBot(store(), dataset._id);
+    await store().appointments.insertOne({ botId: bot._id, listingId: bot._id, listingSummary: 'JVC studio', customer: { channel: 'telegram', chatId: '101', name: null }, scheduledFor: new Date('2026-12-01T12:00:00Z'), previousAt: new Date('2026-12-01T12:00:00Z'), requestedAt: new Date('2026-12-02T13:00:00Z'), stateBeforeReschedule: 'confirmed', state: 'reschedule-requested', agentNotifiedAt: null, locationPromptMessageId: null, createdAt: new Date(), decidedAt: null, locationSharedAt: null });
+    const appointments = await get(`/agents/bots/${bot._id}/appointments?state=reschedule-requested`);
+    expect(appointments.body).toContain('JVC studio');
+    expect(appointments.body).toContain('2026');
   });
 });

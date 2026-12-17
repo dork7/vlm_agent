@@ -1,6 +1,6 @@
 # Duplicate List closes the inline rename field before the owner can type
 
-Status: needs-triage
+Status: closed
 
 GitHub: https://github.com/dork7/vlm_agent/issues/10
 

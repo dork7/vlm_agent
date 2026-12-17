@@ -150,13 +150,14 @@ export async function importDataset(input: ImportInput): Promise<DatasetDoc & { 
       });
     }
   }
+  const chatRows = existing ? await store.rows.find({ datasetId: _id, source: "chat" }).toArray() : [];
   const doc: DatasetDoc = {
     name: input.name?.trim() || existing?.name || basename(sourceFile, extname(sourceFile)),
     sourceFile, fields, mapping: checked.ok ? checked.mapping : null,
-    rowCount: rows.length, missingImages, importedAt: now(),
+    rowCount: rows.length + chatRows.length, missingImages, importedAt: now(),
   };
   await store.datasets.replaceOne({ _id }, doc, { upsert: true });
-  await store.rows.deleteMany({ datasetId: _id });
+  await store.rows.deleteMany({ datasetId: _id, source: { $ne: "chat" } });
   if (rows.length) await store.rows.insertMany(rows);
   return { ...doc, _id };
 }

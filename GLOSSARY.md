@@ -163,5 +163,11 @@ The person who hosts viewings for an Agent Bot, links to it with a one-time code
 _Avoid_: Agent alone, broker, host
 
 **Appointment**:
-A Customer's requested viewing of one Listing at a date and time, in a state: requested, confirmed, declined or location-shared. Only the Property Agent moves it past requested.
+A Customer's requested viewing of one Listing at a date and time, in a state: requested, confirmed, declined, location-shared or reschedule-requested. Only the Property Agent confirms, declines or shares a location.
 _Avoid_: Booking, viewing, meeting
+
+**Shortlist**:
+The Listings already shown to a Customer during a search, available for that Customer to choose before requesting a viewing.
+
+**Reschedule request**:
+A Customer's proposed new time for a confirmed Appointment. The existing time remains in force until the Property Agent confirms the change.

@@ -24,8 +24,8 @@
 <h2>Preview (first <%= preview.length %> rows)</h2>
 <p class="meta">Detected fields: <%= fields.join(', ') %></p>
 <div class="table-scroll"><table>
-  <thead><tr><% for (const f of fields) { %><th><%= f %></th><% } %></tr></thead>
-  <tbody><% for (const row of preview) { %><tr><% for (const f of fields) { %><td><%= row[f] %></td><% } %></tr><% } %></tbody>
+  <thead><tr><th>Source</th><% for (const f of fields) { %><th><%= f %></th><% } %></tr></thead>
+  <tbody><% for (const row of preview) { %><tr><td><%= row.source === 'chat' ? 'chat' : 'import' %></td><% for (const f of fields) { %><td><%= row.data[f] %></td><% } %></tr><% } %></tbody>
 </table></div>
 <form method="post" action="/agents/datasets/<%= dataset._id %>/delete"><button type="submit">Delete Dataset</button></form>
 <%- include("../../dashboard/views/footer") %>

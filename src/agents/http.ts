@@ -158,7 +158,7 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
     const bot = await ownBot(request.params.id);
     if (!bot) return notFound(reply);
     await manager?.stop(bot._id);
-    await Promise.all([store.bots.deleteOne({ _id: bot._id }), store.messages.deleteMany({ botId: bot._id }), store.appointments.deleteMany({ botId: bot._id })]);
+    await Promise.all([store.bots.deleteOne({ _id: bot._id }), store.messages.deleteMany({ botId: bot._id }), store.chatStates.deleteMany({ botId: bot._id }), store.listingDrafts.deleteMany({ botId: bot._id }), store.appointments.deleteMany({ botId: bot._id })]);
     return reply.redirect("/agents", 303);
   });
 
@@ -269,15 +269,17 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
     const _id = parseId(id);
     const dataset = _id ? await store.datasets.findOne({ _id }) : null;
     if (!dataset) return notFound(reply);
-    let preview: Record<string, string>[] = [];
+    let preview: Array<{ data: Record<string, string>; source?: string }> = [];
     let fields = dataset.fields;
     let fileError = "";
     try {
       const parsed = parseDatasetText(await readFile(insideFolder(datasetDir, dataset.sourceFile) ?? "", "utf8"), dataset.sourceFile);
-      preview = parsed.records.slice(0, 10);
+      preview = (await store.rows.find({ datasetId: dataset._id }).sort({ index: -1 }).limit(10).toArray()).map((row) => ({ data: row.data, source: row.source }));
+      if (!preview.length) preview = parsed.records.slice(0, 10).map((data) => ({ data, source: "import" }));
       fields = parsed.fields;
     } catch (error) {
       fileError = error instanceof Error ? error.message : "The source file could not be read.";
+      preview = (await store.rows.find({ datasetId: dataset._id }).sort({ index: -1 }).limit(10).toArray()).map((row) => ({ data: row.data, source: row.source }));
     }
     const bots = await store.bots.find({ datasetId: dataset._id }).toArray();
     return page(reply, "dataset", {

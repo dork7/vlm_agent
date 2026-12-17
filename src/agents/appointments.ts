@@ -1,4 +1,5 @@
 import { ObjectId } from "mongodb";
+import { randomBytes } from "node:crypto";
 import { wallClockToInstant } from "../time.ts";
 import type { AgentsStore, AppointmentDoc, AppointmentState } from "./types.ts";
 
@@ -8,6 +9,7 @@ const TRANSITIONS: Record<AppointmentState, AppointmentState[]> = {
   confirmed: ["location-shared"],
   declined: [],
   "location-shared": [],
+  "reschedule-requested": [],
 };
 
 export type Transition = { ok: true; appointment: AppointmentDoc & { _id: ObjectId } } | { ok: false; reason: "not-found" | "invalid"; current?: AppointmentState };
@@ -29,6 +31,30 @@ export async function transitionAppointment(
   if (moved) return { ok: true, appointment: moved as AppointmentDoc & { _id: ObjectId } };
   const current = await store.appointments.findOne({ _id: id });
   return current ? { ok: false, reason: "invalid", current: current.state } : { ok: false, reason: "not-found" };
+}
+
+export async function requestReschedule(store: AgentsStore, id: ObjectId, at: Date): Promise<Transition> {
+  const current = await store.appointments.findOne({ _id: id });
+  if (!current) return { ok: false, reason: "not-found" };
+  if (current.state !== "confirmed" && current.state !== "location-shared") return { ok: false, reason: "invalid", current: current.state };
+  const moved = await store.appointments.findOneAndUpdate(
+    { _id: id, state: current.state },
+    { $set: { state: "reschedule-requested", previousAt: current.scheduledFor, requestedAt: at, rescheduleToken: randomBytes(6).toString("hex"), stateBeforeReschedule: current.state, agentNotifiedAt: null } },
+    { returnDocument: "after" },
+  );
+  return moved ? { ok: true, appointment: moved } : { ok: false, reason: "invalid", current: current.state };
+}
+
+export async function decideReschedule(store: AgentsStore, id: ObjectId, accept: boolean, now: () => Date = () => new Date()): Promise<Transition> {
+  const current = await store.appointments.findOne({ _id: id, state: "reschedule-requested" });
+  if (!current || !current.previousAt || !current.requestedAt) return { ok: false, reason: "invalid", current: current?.state };
+  const decidedAt = now();
+  const moved = await store.appointments.findOneAndUpdate(
+    { _id: id, state: "reschedule-requested", requestedAt: current.requestedAt },
+    { $set: { state: current.stateBeforeReschedule ?? "confirmed", scheduledFor: accept ? current.requestedAt : current.previousAt, decidedAt, requestedAt: null, rescheduleToken: null }, $push: { timeHistory: { previousAt: current.previousAt, requestedAt: current.requestedAt, decidedAt, accepted: accept } } },
+    { returnDocument: "after" },
+  );
+  return moved ? { ok: true, appointment: moved } : { ok: false, reason: "invalid", current: current.state };
 }
 
 /** A date ("YYYY-MM-DD") and time ("HH:MM") on the bot's wall clock as an instant; null when they are not real or already past. */

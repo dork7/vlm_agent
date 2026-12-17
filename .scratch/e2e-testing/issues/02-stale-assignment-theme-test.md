@@ -1,6 +1,6 @@
 # The assignment theme test still expects the retired Appearance label
 
-Status: needs-triage
+Status: closed
 
 GitHub: https://github.com/dork7/vlm_agent/issues/9
 
