@@ -43,6 +43,7 @@ describe('end to end with the sample bot', () => {
     const dataset = (await store.datasets.findOne({}))!;
     expect(bot.name).toBe('Sample Real Estate Bot');
     expect(bot.guide).toContain('Viewings');
+    expect(bot.guide).toContain('one Listing card at a time');
     expect(dataset.mapping).not.toBeNull();
     expect(dataset.rowCount).toBeGreaterThanOrEqual(12);
     expect(dataset.missingImages).toEqual([]);
@@ -69,7 +70,7 @@ describe('end to end with the sample bot', () => {
       return { text: 'Hello! Which area and unit type?', toolCalls: [] };
     };
     const manager: { current?: ReturnType<typeof createBotManager> } = {};
-    const engine = createEngine({ store, llm, defaultTimezone: 'Asia/Dubai', hooks: { appointmentRequested: (a, b) => manager.current!.notifyAppointment(a, b) } });
+    const engine = createEngine({ store, llm, defaultTimezone: 'Asia/Dubai', hooks: { appointmentRequested: (a, b) => manager.current!.notifyAppointment(a, b), rescheduleRequested: (a, b) => manager.current!.notifyAppointment(a, b) } });
     manager.current = createBotManager({ store, engine, datasetDir, defaultTimezone: 'Asia/Dubai', createBot: () => tg.bot, launch: async () => undefined });
     const headers = { authorization: `Basic ${Buffer.from("admin:pw").toString("base64")}` };
     await database().users.insertOne({ username: 'admin', password: hashPassword('pw'), isAdmin: true, channelIdentities: [], createdAt: new Date() });
@@ -96,12 +97,20 @@ describe('end to end with the sample bot', () => {
       // Customer searches on Telegram: reply text plus a card with the Dataset price.
       await tg.text(5001, '2 bed near marina');
       const reply = sent('sendMessage').filter((c) => c.payload.chat_id === 5001).at(-1)!;
-      expect(reply.payload.text).toContain('AED 9,800 / month');
+      expect(reply.payload.text).toContain('Want to see another option?');
+      expect(reply.payload.reply_markup.inline_keyboard).toHaveLength(2);
       const cards = [...sent('sendMediaGroup'), ...sent('sendPhoto')];
       expect(cards.length).toBeGreaterThan(0);
       const caption = cards[0]!.method === 'sendMediaGroup' ? cards[0]!.payload.media[0].caption : cards[0]!.payload.caption;
       expect(caption).toContain('AED 9,800 / month');
       expect(caption).toContain('Yearly: AED 111,720');
+      expect(cards).toHaveLength(1);
+
+      await tg.callback(5001, 'choice:like_this');
+      expect(sent('sendMessage').at(-1)!.payload.text).toContain('AED 9,800 / month');
+      expect(await store.appointments.countDocuments({ botId: bot._id })).toBe(0);
+      await tg.callback(5001, 'choice:yes_choice');
+      expect(sent('sendMessage').at(-1)!.payload.text).toMatch(/viewing/);
 
       // Booking notifies the Property Agent with Confirm / Decline.
       await tg.text(5001, 'please book it');
@@ -123,6 +132,10 @@ describe('end to end with the sample bot', () => {
 
       // Location pin relay.
       await tg.location(77, confirmed.locationPromptMessageId!);
+      expect((await store.appointments.findOne({}))!.state).toBe('confirmed');
+      expect(sent('sendLocation').filter((c) => c.payload.chat_id === 5001)).toHaveLength(0);
+      const pinToken = (await store.appointments.findOne({ _id: appt._id }))!.pendingLocation!.token;
+      await tg.callback(77, `loc:${appt._id}:${pinToken}:yes`);
       expect((await store.appointments.findOne({}))!.state).toBe('location-shared');
       const pin = sent('sendLocation').filter((c) => c.payload.chat_id === 5001);
       expect(pin).toHaveLength(1);

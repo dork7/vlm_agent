@@ -1,15 +1,20 @@
+import { randomBytes } from "node:crypto";
 import { Bot, GrammyError, InlineKeyboard, InputFile, type Context } from "grammy";
 import type { Api } from "grammy";
 import { ObjectId } from "mongodb";
 import { formatInstant } from "../time.ts";
-import { transitionAppointment } from "./appointments.ts";
+import { decideReschedule, transitionAppointment } from "./appointments.ts";
 import { existingDatasetFile } from "./dataset.ts";
 import { canRetryNotice, finishDelivery, startDelivery } from "./delivery.ts";
-import type { Engine } from "./engine.ts";
+import { CHAT_ACTION_LABELS, type ChatAction, type ChatReply, type Engine } from "./engine.ts";
+import { createListingDrafts, type DownloadPhoto, type DraftStep } from "./listing-drafts.ts";
 import type { AgentBotDoc, AgentsStore, AppointmentDoc, DeliveryKind, Listing } from "./types.ts";
 
 const FAILURE = "Sorry, I couldn't process that. Please try again.";
 const APPOINTMENT_BUTTON = /^appt:([0-9a-f]{24}):(yes|no)$/;
+const RESCHEDULE_BUTTON = /^resched:([0-9a-f]{24}):([0-9a-f]{12}):(yes|no)$/;
+const LOCATION_BUTTON = /^loc:([0-9a-f]{24}):([0-9a-f]{12}):(yes|again)$/;
+const CHOICE_BUTTON = /^choice:(show_another|like_this|yes_choice|no_choice)$/;
 const LINK_COMMAND = /^\/link(?:@\w+)?\s+(\S+)/i;
 export const TELEGRAM_CHANNEL = "telegram";
 
@@ -20,6 +25,8 @@ export type HandlerContext = {
   datasetDir: string;
   timezone: string;
   now?: () => Date;
+  /** Fetches a Telegram photo's bytes; tests replace the Bot API file download. */
+  downloadPhoto?: DownloadPhoto;
   /** Whether the bot is meant to be answering; a stopped bot ignores any update still in flight. */
   isActive?: () => boolean;
 };
@@ -72,11 +79,16 @@ async function deliver(
 
 function tellCustomer(
   store: AgentsStore, api: Pick<Api, "sendMessage">, appointment: AppointmentDoc & { _id: ObjectId },
-  kind: "decision" | "locationNotice", timezone: string, now: () => Date,
+  kind: "decision" | "locationNotice" | "rescheduleDecision", timezone: string, now: () => Date,
 ): Promise<DeliveryResult> {
   if (appointment.customer.channel !== TELEGRAM_CHANNEL) return Promise.resolve("unavailable");
   const viewing = when(appointment, timezone);
-  const text = kind === "locationNotice" ? `That location is for your viewing of ${viewing}.`
+  const moved = appointment.timeHistory?.at(-1);
+  const text = kind === "rescheduleDecision"
+    ? moved?.accepted
+      ? `Your viewing has been moved. It is now ${viewing}.`
+      : `The Property Agent can't do ${moved ? formatInstant(moved.requestedAt, timezone) : "the new time"}. Your viewing of ${viewing} still stands.`
+    : kind === "locationNotice" ? `That location is for your viewing of ${viewing}.`
     : appointment.state === "declined" ? `Sorry, the Property Agent can't do ${viewing}. Would another time work?`
     : `Good news: your viewing of ${viewing} is confirmed.${appointment.state === "confirmed" ? " The Property Agent will share the location shortly." : ""}`;
   return deliver(store, appointment._id, kind, now, async () => {
@@ -97,16 +109,68 @@ export async function notifyPropertyAgent(store: AgentsStore, api: Pick<Api, "se
   });
 }
 
+/** Shows the Property Agent both times of a reschedule request, with Confirm and Decline buttons for that request only. */
+export async function notifyReschedule(store: AgentsStore, api: Pick<Api, "sendMessage">, bot: AgentBotDoc, appointment: AppointmentDoc & { _id: ObjectId }, timezone: string, now = () => new Date()): Promise<DeliveryResult> {
+  const agentId = bot.propertyAgent.telegramId;
+  const { previousAt, requestedAt, rescheduleToken } = appointment;
+  if (agentId === null || appointment.state !== "reschedule-requested" || !previousAt || !requestedAt || !rescheduleToken) return "unavailable";
+  const who = appointment.customer.name ?? `customer ${appointment.customer.chatId}`;
+  const button = (answer: "yes" | "no") => `resched:${appointment._id}:${rescheduleToken}:${answer}`;
+  return deliver(store, appointment._id, "reschedule", now, async () => {
+    await api.sendMessage(agentId, `Reschedule request\nCustomer: ${who}\nListing: ${appointment.listingSummary}\nPrevious: ${formatInstant(previousAt, timezone)}\nNew: ${formatInstant(requestedAt, timezone)}\nThe previous time stands until you confirm.`, {
+      reply_markup: new InlineKeyboard().text("Confirm", button("yes")).text("Decline", button("no")),
+    });
+  });
+}
+
+/** A one-tap Share location button; the Property Agent can still attach a pin of another spot (ticket 16). */
+const SHARE_LOCATION_KEYBOARD = { keyboard: [[{ text: "📍 Share location", request_location: true }]], resize_keyboard: true, one_time_keyboard: true };
+const locationPromptText = (appointment: AppointmentDoc, timezone: string) =>
+  `Please share the apartment's location for ${when(appointment, timezone)}. Tap Share location if you are at the apartment, or attach a pin of the exact spot. I will show you the pin to check before the customer gets it.`;
+
 async function promptPropertyAgentForLocation(store: AgentsStore, api: Pick<Api, "sendMessage">, bot: AgentBotDoc, appointment: AppointmentDoc & { _id: ObjectId }, timezone: string, now: () => Date): Promise<DeliveryResult> {
   const agentId = bot.propertyAgent.telegramId;
   if (agentId === null) return "unavailable";
   return deliver(store, appointment._id, "locationPrompt", now, async () => {
-    const message = await api.sendMessage(agentId, `Please share the apartment's location for ${when(appointment, timezone)}: reply to this message with a Telegram location pin.`, { reply_markup: { force_reply: true } });
+    const message = await api.sendMessage(agentId, locationPromptText(appointment, timezone), { reply_markup: SHARE_LOCATION_KEYBOARD });
     return { locationPromptMessageId: message.message_id };
   });
 }
 
-/** Wires one grammY bot to the engine, the linking code and the Property Agent's buttons and location pins. */
+/** Confirmed Telegram viewings still waiting for a pin, oldest first; the Property Agent is prompted for one at a time. */
+const awaitingLocation = (botId: ObjectId) => ({ botId, "customer.channel": TELEGRAM_CHANNEL, state: "confirmed" as const, "delivery.location.status": { $ne: "sent" as const } });
+
+/** Prompts for the oldest waiting location unless a prompt is already out. */
+async function promptNextLocation(store: AgentsStore, api: Pick<Api, "sendMessage">, bot: AgentBotDoc & { _id: ObjectId }, timezone: string, now: () => Date): Promise<void> {
+  const waiting = await store.appointments.find(awaitingLocation(bot._id)).sort({ createdAt: 1, _id: 1 }).limit(20).toArray();
+  if (waiting.some((a) => a.locationPromptMessageId !== null)) return;
+  const next = waiting.find((a) => canRetryNotice(a, "locationPrompt") || !a.delivery?.locationPrompt);
+  if (next) await promptPropertyAgentForLocation(store, api, bot, next, timezone, now);
+}
+
+/** Sends an engine reply: the option card first, then the text with any suggested actions as buttons. */
+async function sendReply(api: Pick<Api, "sendMessage" | "sendPhoto" | "sendMediaGroup">, chatId: number, reply: ChatReply, datasetDir: string): Promise<void> {
+  if (!reply.actions?.length) {
+    if (reply.text) await api.sendMessage(chatId, reply.text);
+    await sendListingCards(api, chatId, reply.listings, datasetDir);
+    return;
+  }
+  await sendListingCards(api, chatId, reply.listings, datasetDir);
+  const keyboard = new InlineKeyboard();
+  for (const action of reply.actions) keyboard.text(CHAT_ACTION_LABELS[action], `choice:${action}`).row();
+  await api.sendMessage(chatId, reply.text, { reply_markup: keyboard });
+}
+
+async function sendDraftStep(api: Pick<Api, "sendMessage" | "sendPhoto" | "sendMediaGroup">, chatId: number, step: DraftStep, datasetDir: string): Promise<void> {
+  if ("card" in step) return sendListingCards(api, chatId, [step.card], datasetDir);
+  await api.sendMessage(chatId, step.text, step.buttons
+    ? { reply_markup: new InlineKeyboard().text("Save", "draft:save").text("Edit field", "draft:edit").text("Cancel", "draft:cancel") }
+    : undefined);
+}
+
+const mapLink = (latitude: number, longitude: number) => `https://maps.google.com/?q=${latitude},${longitude}`;
+
+/** Wires one grammY bot to the engine, the linking code and the Property Agent's buttons, location pins and Listing drafts. */
 export function installHandlers(bot: Bot, ctx: HandlerContext): void {
   const { store, engine, botId, datasetDir, timezone, now = () => new Date() } = ctx;
   const chains = new Map<string, Promise<unknown>>();
@@ -120,6 +184,17 @@ export function installHandlers(bot: Bot, ctx: HandlerContext): void {
   };
   const freshBot = () => store.bots.findOne({ _id: botId });
   const active = () => ctx.isActive?.() ?? true;
+  const drafts = createListingDrafts({ store, botId, datasetDir, ...(ctx.downloadPhoto ? { downloadPhoto: ctx.downloadPhoto } : {}) });
+  const customerName = (from: { first_name?: string; last_name?: string } | undefined) => [from?.first_name, from?.last_name].filter(Boolean).join(" ") || null;
+  const answerEngine = (c: Context, chatId: number, text: string, requestId: string, name: string | null) => serial(String(chatId), async () => {
+    try {
+      await c.api.sendChatAction(chatId, "typing").catch(() => undefined);
+      const reply = await engine.handleMessage({ botId, channel: TELEGRAM_CHANNEL, chatId: String(chatId), text, requestId, customerName: name });
+      await sendReply(c.api, chatId, reply, datasetDir);
+    } catch {
+      await c.api.sendMessage(chatId, FAILURE).catch(() => undefined);
+    }
+  });
 
   bot.on("message:text", async (c) => {
     if (!active()) return;
@@ -139,28 +214,83 @@ export function installHandlers(bot: Bot, ctx: HandlerContext): void {
     }
     if (link) { await c.reply("That code is invalid or has expired. Ask the operator for a new one."); return; }
 
-    const chatId = String(c.chat.id);
-    await serial(chatId, async () => {
-      try {
-        await c.replyWithChatAction("typing").catch(() => undefined);
-        const reply = await engine.handleMessage({
-          botId, channel: TELEGRAM_CHANNEL, chatId, text: text === "/start" ? "Hi" : text,
-          requestId: String(c.message.message_id),
-          customerName: [from?.first_name, from?.last_name].filter(Boolean).join(" ") || null,
-        });
-        if (reply.text) await c.reply(reply.text);
-        await sendListingCards(c.api, c.chat.id, reply.listings, datasetDir);
-      } catch {
-        await c.reply(FAILURE).catch(() => undefined);
+    if (from && c.chat.type === "private") {
+      const draftReply = await serial(`draft:${from.id}`, () => drafts.handleText(current, from.id, text));
+      if (draftReply) {
+        for (const step of draftReply) await sendDraftStep(c.api, from.id, step, datasetDir);
+        return;
       }
-    });
+    }
+
+    await answerEngine(c, c.chat.id, text === "/start" ? "Hi" : text, String(c.message.message_id), customerName(from));
+  });
+
+  bot.on("message:photo", async (c) => {
+    if (!active()) return;
+    const current = await freshBot();
+    if (!current) return;
+    const photo = c.message.photo.at(-1);
+    if (!photo) return;
+    const steps = await serial(`draft:${c.from.id}`, () => drafts.handlePhoto(current, c.from.id, photo.file_id, c.api));
+    for (const step of steps) await sendDraftStep(c.api, c.from.id, step, datasetDir);
   });
 
   bot.on("callback_query:data", async (c) => {
-    const match = APPOINTMENT_BUTTON.exec(c.callbackQuery.data);
-    if (!match || !active()) { await c.answerCallbackQuery().catch(() => undefined); return; }
+    const data = c.callbackQuery.data;
+    if (!active()) { await c.answerCallbackQuery().catch(() => undefined); return; }
+
+    if (data.startsWith("draft:")) {
+      const current = await freshBot();
+      const result = current ? await serial(`draft:${c.from.id}`, () => drafts.handleButton(current, c.from.id, data.slice("draft:".length))) : { notice: "No active Listing draft.", steps: [] };
+      await c.answerCallbackQuery(result.notice ? { text: result.notice } : undefined).catch(() => undefined);
+      for (const step of result.steps) await sendDraftStep(c.api, c.from.id, step, datasetDir);
+      return;
+    }
+
+    const choice = CHOICE_BUTTON.exec(data);
+    if (choice) {
+      await c.answerCallbackQuery().catch(() => undefined);
+      const chatId = c.chat?.id ?? c.from.id;
+      await answerEngine(c, chatId, CHAT_ACTION_LABELS[choice[1] as ChatAction], `callback:${c.callbackQuery.id}`, customerName(c.from));
+      return;
+    }
+
     const current = await freshBot();
-    if (!current || current.propertyAgent.telegramId === null || current.propertyAgent.telegramId !== c.from.id) {
+    const isAgent = !!current && current.propertyAgent.telegramId !== null && current.propertyAgent.telegramId === c.from.id;
+
+    const pin = LOCATION_BUTTON.exec(data);
+    if (pin) {
+      if (!isAgent || !current) { await c.answerCallbackQuery({ text: "Only the Property Agent can use this." }).catch(() => undefined); return; }
+      await serial("location-delivery", () => confirmPin(c, current, new ObjectId(pin[1]!), pin[2]!, pin[3] === "yes"));
+      return;
+    }
+
+    const rescheduled = RESCHEDULE_BUTTON.exec(data);
+    if (rescheduled) {
+      if (!isAgent || !current) { await c.answerCallbackQuery({ text: "Only the Property Agent can answer this request." }).catch(() => undefined); return; }
+      const id = new ObjectId(rescheduled[1]!);
+      const confirm = rescheduled[3] === "yes";
+      if (!(await store.appointments.findOne({ _id: id, botId, "customer.channel": TELEGRAM_CHANNEL }))) {
+        await c.answerCallbackQuery({ text: "That request no longer exists." }).catch(() => undefined);
+        return;
+      }
+      const moved = await decideReschedule(store, id, rescheduled[2]!, confirm, now);
+      if (!moved.ok) {
+        const text = moved.reason === "conflict" ? "The customer already has this viewing at the new time. Nothing changed."
+          : moved.reason === "not-found" ? "That request no longer exists." : "That button is no longer current. Nothing changed.";
+        await c.answerCallbackQuery({ text }).catch(() => undefined);
+        return;
+      }
+      const a = moved.appointment;
+      await c.answerCallbackQuery({ text: confirm ? "Moved" : "Kept the original time" }).catch(() => undefined);
+      await c.editMessageText(`${confirm ? "✅ Moved" : "❌ Kept the original time"}: ${when(a, timezone)}`).catch(() => undefined);
+      await tellCustomer(store, c.api, a, "rescheduleDecision", timezone, now);
+      return;
+    }
+
+    const match = APPOINTMENT_BUTTON.exec(data);
+    if (!match) { await c.answerCallbackQuery().catch(() => undefined); return; }
+    if (!isAgent || !current) {
       await c.answerCallbackQuery({ text: "Only the Property Agent can answer this request." }).catch(() => undefined);
       return;
     }
@@ -181,9 +311,46 @@ export function installHandlers(bot: Bot, ctx: HandlerContext): void {
     try {
       await tellCustomer(store, c.api, a, "decision", timezone, now);
     } finally {
-      if (confirm) await promptPropertyAgentForLocation(store, c.api, current, a, timezone, now);
+      if (confirm) {
+        const prompted = await store.appointments.findOne({ ...awaitingLocation(botId), _id: { $ne: a._id }, locationPromptMessageId: { $ne: null } });
+        if (prompted) await c.api.sendMessage(current.propertyAgent.telegramId!, `I'll ask for the location of ${when(a, timezone)} after you share the one for ${when(prompted, timezone)}.`).catch(() => undefined);
+        else await promptNextLocation(store, c.api, current, timezone, now);
+      }
     }
   });
+
+  /** Relays a held pin once the Property Agent confirms it, or asks for another. */
+  async function confirmPin(c: Context, current: AgentBotDoc & { _id: ObjectId }, id: ObjectId, token: string, share: boolean) {
+    const agentId = current.propertyAgent.telegramId!;
+    const appointment = await store.appointments.findOne({ _id: id, botId, state: "confirmed", "pendingLocation.token": token });
+    const held = appointment?.pendingLocation;
+    if (!appointment || !held) { await c.answerCallbackQuery({ text: "That pin is no longer waiting for review." }).catch(() => undefined); return; }
+    if (!share) {
+      await store.appointments.updateOne({ _id: id, "pendingLocation.token": token }, { $set: { pendingLocation: null } });
+      await c.answerCallbackQuery({ text: "Send another pin." }).catch(() => undefined);
+      const prompt = await c.api.sendMessage(agentId, locationPromptText(appointment, timezone), { reply_markup: SHARE_LOCATION_KEYBOARD });
+      await store.appointments.updateOne({ _id: id, state: "confirmed" }, { $set: { locationPromptMessageId: prompt.message_id } });
+      return;
+    }
+    await c.answerCallbackQuery({ text: "Sharing the location" }).catch(() => undefined);
+    if (appointment.delivery?.location?.status !== "sent") {
+      const result = await deliver(store, appointment._id, "location", now, async () => {
+        await c.api.sendLocation(Number(appointment.customer.chatId), held.latitude, held.longitude);
+      }).catch(() => "needs-review" as const);
+      if (result !== "sent") {
+        await store.appointments.updateOne({ _id: id, "pendingLocation.token": token }, { $set: { pendingLocation: null } });
+        await c.api.sendMessage(agentId, result === "failed"
+          ? "Telegram rejected the location. Send the pin again to retry."
+          : "Location delivery is in progress or needs operator review. Check the appointment before sending another pin.");
+        return;
+      }
+    }
+    const moved = await transitionAppointment(store, appointment._id, "location-shared", { pendingLocation: null }, now);
+    if (!moved.ok) return;
+    await tellCustomer(store, c.api, moved.appointment, "locationNotice", timezone, now);
+    await c.api.sendMessage(agentId, `Location sent to the customer for ${when(appointment, timezone)}.`, { reply_markup: { remove_keyboard: true } });
+    await promptNextLocation(store, c.api, current, timezone, now);
+  }
 
   bot.on("message:location", async (c) => {
     if (!active()) return;
@@ -194,31 +361,30 @@ export function installHandlers(bot: Bot, ctx: HandlerContext): void {
     }
     await serial("location-delivery", async () => {
       const repliedTo = c.message.reply_to_message?.message_id;
-      const open = await store.appointments.find({
-        botId, "customer.channel": TELEGRAM_CHANNEL, state: "confirmed",
+      // A pin replying to a prompt belongs to that prompt; a Share location tap has no reply, so it goes to the oldest waiting viewing.
+      const appointment = await store.appointments.find({
+        ...awaitingLocation(botId),
         ...(repliedTo === undefined ? {} : { locationPromptMessageId: repliedTo }),
-      }).sort({ createdAt: 1 }).limit(10).toArray();
-      if (open.length === 0) { await c.reply("No confirmed viewing is waiting for a location."); return; }
-      if (open.length > 1) {
-        await c.reply(`Several viewings are waiting for a location:\n${open.map((a) => `• ${when(a, timezone)}`).join("\n")}\nReply to the prompt of the one you mean with the pin.`);
+      }).sort({ createdAt: 1, _id: 1 }).limit(1).next();
+      if (!appointment) {
+        await c.reply(repliedTo === undefined ? "No confirmed viewing is waiting for a location." : "That location request is no longer active. Use the current Share location prompt.");
         return;
       }
-      const appointment = open[0]!;
-      if (appointment.delivery?.location?.status !== "sent") {
-        const result = await deliver(store, appointment._id, "location", now, async () => {
-          await c.api.sendLocation(Number(appointment.customer.chatId), c.message.location.latitude, c.message.location.longitude);
-        }).catch(() => "needs-review" as const);
-        if (result !== "sent") {
-          await c.reply(result === "failed"
-            ? "Telegram rejected the location. Reply to the original prompt with the pin to retry."
-            : "Location delivery is in progress or needs operator review. Check the appointment before sending another pin.");
-          return;
-        }
+      const status = appointment.delivery?.location?.status;
+      if (status === "sending" || status === "needs-review") {
+        await c.reply("Location delivery is in progress or needs operator review. Check the appointment before sending another pin.");
+        return;
       }
-      const moved = await transitionAppointment(store, appointment._id, "location-shared", {}, now);
-      if (!moved.ok) return;
-      await tellCustomer(store, c.api, moved.appointment, "locationNotice", timezone, now);
-      await c.reply(`Location sent to the customer for ${when(appointment, timezone)}.`);
+      const token = randomBytes(6).toString("hex");
+      const { latitude, longitude } = c.message.location;
+      const held = await store.appointments.updateOne(
+        { _id: appointment._id, state: "confirmed" },
+        { $set: { pendingLocation: { latitude, longitude, token } } },
+      );
+      if (!held.modifiedCount) { await c.reply("That viewing is no longer waiting for a location."); return; }
+      await c.reply(`Check this pin for ${when(appointment, timezone)}: ${mapLink(latitude, longitude)}\nShare it with the customer?`, {
+        reply_markup: new InlineKeyboard().text("Yes, share", `loc:${appointment._id}:${token}:yes`).text("Send again", `loc:${appointment._id}:${token}:again`),
+      });
     });
   });
 
@@ -233,6 +399,7 @@ export type ManagerOptions = {
   datasetDir: string;
   defaultTimezone: string;
   now?: () => Date;
+  downloadPhoto?: DownloadPhoto;
   createBot?: (token: string) => Bot;
   /** Checks the token and begins receiving updates; resolves once running, rejects on a bad token. */
   launch?: (bot: Bot) => Promise<void>;
@@ -270,7 +437,7 @@ export function createBotManager(options: ManagerOptions) {
       const doc = await store.bots.findOne({ _id: id });
       if (!doc) { status.set(key, { state: "error", error: "That Agent Bot does not exist." }); return status.get(key)!; }
       const bot = createBot(doc.token);
-      installHandlers(bot, { store, engine: options.engine, botId: id, datasetDir: options.datasetDir, timezone: defaultTimezone, now, isActive: () => running.get(key) === bot });
+      installHandlers(bot, { store, engine: options.engine, botId: id, datasetDir: options.datasetDir, timezone: defaultTimezone, now, ...(options.downloadPhoto ? { downloadPhoto: options.downloadPhoto } : {}), isActive: () => running.get(key) === bot });
       try {
         running.set(key, bot);
         await launch(bot);
@@ -311,7 +478,8 @@ export function createBotManager(options: ManagerOptions) {
     async notifyAppointment(appointment: AppointmentDoc & { _id: ObjectId }, doc: AgentBotDoc & { _id: ObjectId }): Promise<void> {
       const bot = running.get(String(doc._id));
       if (!bot || appointment.customer.channel !== TELEGRAM_CHANNEL) return;
-      await notifyPropertyAgent(store, bot.api, doc, appointment, defaultTimezone, now);
+      if (appointment.state === "reschedule-requested") await notifyReschedule(store, bot.api, doc, appointment, defaultTimezone, now);
+      else await notifyPropertyAgent(store, bot.api, doc, appointment, defaultTimezone, now);
     },
 
     /** Sends a pending or rejected notice without changing the appointment state. */
@@ -322,11 +490,12 @@ export function createBotManager(options: ManagerOptions) {
       if (!bot || !doc || !appointment || !canRetryNotice(appointment, recipient)) return "unavailable";
       if (recipient === "agent") return notifyPropertyAgent(store, bot.api, doc, appointment, defaultTimezone, now);
       if (recipient === "locationPrompt") return promptPropertyAgentForLocation(store, bot.api, doc, appointment, defaultTimezone, now);
-      if (recipient === "decision" || recipient === "locationNotice") return tellCustomer(store, bot.api, appointment, recipient, defaultTimezone, now);
+      if (recipient === "reschedule") return notifyReschedule(store, bot.api, doc, appointment, defaultTimezone, now);
+      if (recipient === "decision" || recipient === "locationNotice" || recipient === "rescheduleDecision") return tellCustomer(store, bot.api, appointment, recipient, defaultTimezone, now);
       return "unavailable";
     },
 
-    /** Sends the Property Agent every request made while the bot was stopped. */
+    /** Sends the Property Agent every request and reschedule request made while the bot was stopped. */
     async deliverPending(id: ObjectId): Promise<void> {
       const bot = running.get(String(id));
       const doc = await store.bots.findOne({ _id: id });
@@ -334,6 +503,9 @@ export function createBotManager(options: ManagerOptions) {
       for (const a of await store.appointments.find({ botId: id, "customer.channel": TELEGRAM_CHANNEL, state: "requested", agentNotifiedAt: null }).toArray()) {
         if (a.delivery?.agent && !canRetryNotice(a, "agent")) continue;
         await notifyPropertyAgent(store, bot.api, doc, a as AppointmentDoc & { _id: ObjectId }, defaultTimezone, now).catch(() => undefined);
+      }
+      for (const a of await store.appointments.find({ botId: id, "customer.channel": TELEGRAM_CHANNEL, state: "reschedule-requested", "delivery.reschedule.status": "pending" }).toArray()) {
+        await notifyReschedule(store, bot.api, doc, a, defaultTimezone, now).catch(() => undefined);
       }
     },
   };

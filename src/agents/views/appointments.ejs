@@ -8,14 +8,15 @@
 <% for (const s of states) { %><a href="/agents/bots/<%= bot._id %>/appointments?state=<%= s %>"<%= state === s ? ' aria-current=page' : '' %>><%= s %></a><% } %></p>
 <% if (appointments.length === 0) { %><p>No appointments<%= state ? ' in this state' : ' yet' %>.</p><% } else { %>
 <div class="table-scroll"><table>
-  <thead><tr><th>Requested</th><th>Customer</th><th>Listing</th><th>Viewing time</th><th>State</th><th>Delivery</th></tr></thead>
+  <thead><tr><th>Requested</th><th>Customer</th><th>Listing</th><th>Viewing time</th><th>Requested new time</th><th>State</th><th>Delivery</th></tr></thead>
   <tbody>
   <% for (const a of appointments) { %>
-    <tr><td><%= shown(a.createdAt) %></td><td><%= a.customer.name || "Customer" %> (<%= a.customer.channel === "sip" ? "Phone" : a.customer.channel %>)</td><td><%= a.listingSummary %><% if (!availableListings.has(String(a.listingId))) { %> <small>Archived or unavailable</small><% } %></td><td><%= shown(a.scheduledFor) %></td><td><%= a.state %></td><td>
+    <tr><td><%= shown(a.createdAt) %></td><td><%= a.customer.name || "Customer" %> (<%= a.customer.channel === "sip" ? "Phone" : a.customer.channel %>)</td><td><%= a.listingSummary %><% if (!availableListings.has(String(a.listingId))) { %> <small>Archived or unavailable</small><% } %></td><td><%= shown(a.scheduledFor) %><% if (a.timeHistory?.length) { %><br><small>Reschedules accepted: <%= a.timeHistory.filter((h) => h.accepted).length %> of <%= a.timeHistory.length %></small><% } %></td><td><%= a.state === "reschedule-requested" && a.requestedAt ? shown(a.requestedAt) : "—" %></td><td><%= a.state %></td><td>
       <% if (a.customer.channel === 'telegram') { %>
-      <% const labels = { agent: "Agent notice", decision: "Customer decision notice", locationPrompt: "Agent location prompt", location: "Location pin", locationNotice: "Customer location notice" }; %>
+      <% const labels = { agent: "Agent notice", decision: "Customer decision notice", locationPrompt: "Agent location prompt", location: "Location pin", locationNotice: "Customer location notice", reschedule: "Agent reschedule notice", rescheduleDecision: "Customer reschedule notice" }; %>
       <% for (const kind of kinds) {
         const delivery = a.delivery?.[kind];
+        if ((kind === "reschedule" || kind === "rescheduleDecision") && !delivery) continue;
         const status = deliveryStatus(delivery) || (kind === "agent" && a.agentNotifiedAt || kind === "locationPrompt" && a.locationPromptMessageId || kind === "location" && a.locationSharedAt ? "sent" : "pending");
         const path = "/agents/bots/" + bot._id + "/appointments/" + a._id;
       %>

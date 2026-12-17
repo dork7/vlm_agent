@@ -163,5 +163,14 @@ The person who hosts viewings for an Agent Bot, links to it with a one-time code
 _Avoid_: Agent alone, broker, host
 
 **Appointment**:
-A Customer's requested viewing of one Listing at a date and time. Telegram Appointments are decided by the linked Property Agent, who can share the viewing location after confirmation. Phone Appointments are decided by a workspace operator.
+A Customer's requested viewing of one Listing at a date and time, in a state: requested, confirmed, declined, location-shared or reschedule-requested. Telegram Appointments are decided by the linked Property Agent, who can share the viewing location after confirmation and accept or decline a reschedule request. Phone Appointments are decided by a workspace operator.
 _Avoid_: Booking, viewing, meeting
+
+**Shortlist**:
+The Listings already shown to a Customer during a search, available for that Customer to choose before requesting a viewing.
+
+**Reschedule request**:
+A Customer's proposed new time for a confirmed Appointment. The existing time remains in force until the Property Agent confirms the change.
+
+**Chat Listing**:
+A Listing the linked Property Agent added by chatting with the bot. It is saved only after the Property Agent confirms the summary, and it stays in the Dataset when the Dataset is re-imported.

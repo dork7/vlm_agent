@@ -11,6 +11,8 @@ const DELIVERY_STATES: Record<DeliveryKind, AppointmentState[]> = {
   locationPrompt: ["confirmed"],
   location: ["confirmed"],
   locationNotice: ["location-shared"],
+  reschedule: ["reschedule-requested"],
+  rescheduleDecision: ["confirmed", "location-shared"],
 };
 
 export function deliveryStatus(delivery: DeliveryStatus | undefined, at: Date = new Date()): DeliveryStatus["status"] | undefined {

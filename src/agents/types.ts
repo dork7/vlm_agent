@@ -44,6 +44,8 @@ export type DatasetRowDoc = {
   sourceKey?: string;
   sourceReference?: string;
   sourceRetired?: boolean;
+  /** "chat" marks a Listing the Property Agent added through the bot. */
+  source?: "import" | "chat";
 };
 
 export type Persona = {
@@ -86,12 +88,47 @@ export type AgentMessageDoc = {
   createdAt: Date;
 };
 
-export const APPOINTMENT_STATES = ["requested", "confirmed", "declined", "location-shared"] as const;
+/** One Customer chat's one-at-a-time Listing queue and choice (ticket 15). */
+export type AgentChatStateDoc = {
+  botId: ObjectId;
+  channel: string;
+  chatId: string;
+  /** Matched Listings not shown yet, in order. */
+  queue: ObjectId[];
+  /** Listings already shown from the current search, in order. */
+  shown: ObjectId[];
+  current: ObjectId | null;
+  /** Listing the Customer picked and is being asked to confirm. */
+  pendingChoice: ObjectId | null;
+  /** Listing the Customer confirmed; book_appointment accepts only this one. */
+  confirmedChoice: ObjectId | null;
+};
+
+/** A Listing the Property Agent is adding in chat; nothing reaches the Dataset before Save (ticket 14). */
+export type ListingDraftDoc = {
+  _id?: ObjectId;
+  botId: ObjectId;
+  agentId: number;
+  datasetId: ObjectId;
+  fieldIndex: number;
+  data: Record<string, string>;
+  /** File names inside the dataset folder's images/ directory. */
+  images: string[];
+  stage: "fields" | "photos" | "summary" | "edit";
+  editingField?: string;
+};
+
+export const APPOINTMENT_STATES = ["requested", "confirmed", "declined", "location-shared", "reschedule-requested"] as const;
 export type AppointmentState = (typeof APPOINTMENT_STATES)[number];
+/** States covered by the active-booking unique index; unchanged so existing indexes stay compatible (#62). */
 export const ACTIVE_APPOINTMENT_STATES: AppointmentState[] = ["requested", "confirmed", "location-shared"];
+/** States in which a Customer still holds a viewing, including one waiting on a reschedule decision. */
+export const OPEN_APPOINTMENT_STATES: AppointmentState[] = [...ACTIVE_APPOINTMENT_STATES, "reschedule-requested"];
 export type DeliveryStatus = { status: "pending" | "sending" | "sent" | "failed" | "needs-review"; attempts: number; lastAttemptAt: Date | null; deliveredAt: Date | null; error: string | null };
 export const DELIVERY_KINDS = ["agent", "decision", "locationPrompt", "location", "locationNotice"] as const;
-export type DeliveryKind = (typeof DELIVERY_KINDS)[number];
+/** Reschedule notices, tracked only once a reschedule has been requested. */
+export const RESCHEDULE_DELIVERY_KINDS = ["reschedule", "rescheduleDecision"] as const;
+export type DeliveryKind = (typeof DELIVERY_KINDS)[number] | (typeof RESCHEDULE_DELIVERY_KINDS)[number];
 
 export type AppointmentDoc = {
   _id?: ObjectId;
@@ -113,6 +150,17 @@ export type AppointmentDoc = {
   locationSharedAt: Date | null;
   /** External message delivery is tracked separately from the appointment decision state. */
   delivery?: Partial<Record<DeliveryKind, DeliveryStatus>>;
+  /** Time in force when the latest reschedule was requested. */
+  previousAt?: Date | null;
+  /** Time the Customer asked to move to; set only while a reschedule is pending. */
+  requestedAt?: Date | null;
+  /** Identifies one reschedule request so a button from an earlier request cannot decide it. */
+  rescheduleToken?: string | null;
+  stateBeforeReschedule?: "confirmed" | "location-shared" | null;
+  /** Every reschedule decision, oldest first. */
+  timeHistory?: Array<{ previousAt: Date; requestedAt: Date; decidedAt: Date; accepted: boolean }>;
+  /** A pin the Property Agent sent, held until they confirm it (ticket 16). */
+  pendingLocation?: { latitude: number; longitude: number; token: string } | null;
 };
 
 export type AgentsStore = {
@@ -121,6 +169,8 @@ export type AgentsStore = {
   rows: Collection<DatasetRowDoc>;
   bots: Collection<AgentBotDoc>;
   messages: Collection<AgentMessageDoc>;
+  chatStates: Collection<AgentChatStateDoc>;
+  listingDrafts: Collection<ListingDraftDoc>;
   appointments: Collection<AppointmentDoc>;
 };
 
@@ -131,6 +181,8 @@ export function createAgentsStore(db: Db): AgentsStore {
     rows: db.collection<DatasetRowDoc>("datasetRows"),
     bots: db.collection<AgentBotDoc>("agentBots"),
     messages: db.collection<AgentMessageDoc>("agentMessages"),
+    chatStates: db.collection<AgentChatStateDoc>("agentChatStates"),
+    listingDrafts: db.collection<ListingDraftDoc>("agentListingDrafts"),
     appointments: db.collection<AppointmentDoc>("appointments"),
   };
 }
@@ -139,6 +191,8 @@ export async function ensureAgentsIndexes(store: AgentsStore): Promise<void> {
   await store.rows.createIndex({ datasetId: 1, index: 1 });
   await store.messages.createIndex({ botId: 1, chatId: 1, createdAt: -1 });
   await store.messages.createIndex({ botId: 1, createdAt: -1 });
+  await store.chatStates.createIndex({ botId: 1, channel: 1, chatId: 1 }, { unique: true });
+  await store.listingDrafts.createIndex({ botId: 1, agentId: 1 }, { unique: true });
   await store.appointments.createIndex({ botId: 1, state: 1, createdAt: -1 });
   await store.appointments.createIndex({ scheduledFor: 1 });
   const active = { "customer.channel": { $type: "string" }, state: { $in: ACTIVE_APPOINTMENT_STATES } } as const;

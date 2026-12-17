@@ -22,7 +22,8 @@ A new `src/agents/` module. An operator creates **Agent Bots** in a web console.
 - **Appointments:** once a Customer shows interest in a Listing the bot offers to schedule a viewing. The LLM collects a date/time through a `book_appointment` tool (executed in code). Flow: **requested** (Customer asks) -> Property Agent is messaged on Telegram with Confirm / Decline buttons -> **confirmed** (or **declined**, Customer told) -> bot asks the Property Agent to share the apartment's location -> Property Agent sends a Telegram location pin -> bot relays it to the Customer (**location-shared**). The Customer is told at each step.
 - **Property Agent** is a person linked to a bot (Telegram ID set in the console, linked by a one-time code sent to the bot). A bot has one Property Agent; routing by Listing owner is future work.
 - The location shared is the one the Property Agent sends, not coordinates from the Dataset, so it is never auto-revealed before confirmation.
-- Out of scope: reminders, rescheduling, calendar sync, payment processing, WhatsApp (adapter seam leaves room), vector/RAG search, multi-tenant accounts.
+- Follow-up tickets 13 (reschedule), 14 (Property Agent adds Listings in chat) and 15 (one option at a time, confirm choice) bring rescheduling into scope.
+- Out of scope: reminders, calendar sync, payment processing, WhatsApp (adapter seam leaves room), vector/RAG search, multi-tenant accounts.
 
 ## Glossary additions (to land in `GLOSSARY.md`)
 

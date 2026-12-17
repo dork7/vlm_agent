@@ -15,7 +15,7 @@ import type { Engine } from "./engine.ts";
 import type { BotManager } from "./telegram.ts";
 import { canRetryNotice, deliveryStatus, reconcileDelivery } from "./delivery.ts";
 import { isPilotOperator, type Pilot } from "./pilot.ts";
-import { APPOINTMENT_STATES, DEFAULT_PERSONA, DELIVERY_KINDS, FIELD_ROLES, type AgentBotDoc, type AgentsStore, type DeliveryKind, type FieldMapping } from "./types.ts";
+import { APPOINTMENT_STATES, DEFAULT_PERSONA, DELIVERY_KINDS, FIELD_ROLES, RESCHEDULE_DELIVERY_KINDS, type AgentBotDoc, type AgentsStore, type DeliveryKind, type FieldMapping } from "./types.ts";
 
 const VIEWS = fileURLToPath(new URL("./views/", import.meta.url));
 const IMAGE_TYPES: Record<string, string> = { ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp", ".gif": "image/gif" };
@@ -170,7 +170,7 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
     const bot = await ownBot(request.params.id);
     if (!bot) return notFound(reply);
     await manager?.stop(bot._id);
-    await Promise.all([store.bots.deleteOne({ _id: bot._id }), store.messages.deleteMany({ botId: bot._id }), store.appointments.deleteMany({ botId: bot._id })]);
+    await Promise.all([store.bots.deleteOne({ _id: bot._id }), store.messages.deleteMany({ botId: bot._id }), store.chatStates.deleteMany({ botId: bot._id }), store.listingDrafts.deleteMany({ botId: bot._id }), store.appointments.deleteMany({ botId: bot._id })]);
     return reply.redirect("/agents", 303);
   });
 
@@ -255,9 +255,9 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
     const appointmentId = parseId(request.params.appointmentId);
     const recipient = field(request.body, "recipient");
     if (!bot || !appointmentId) return notFound(reply);
-    if (recipient !== "agent" && recipient !== "decision" && recipient !== "locationNotice" && recipient !== "locationPrompt") return badRequest(reply, "Choose a valid delivery notice.");
+    if (!["agent", "decision", "locationNotice", "locationPrompt", "reschedule", "rescheduleDecision"].includes(recipient)) return badRequest(reply, "Choose a valid delivery notice.");
     if (!manager) return badRequest(reply, "Telegram delivery retry is unavailable while the bot is stopped.");
-    const result = await manager.retryNotification(bot._id, appointmentId, recipient);
+    const result = await manager.retryNotification(bot._id, appointmentId, recipient as DeliveryKind);
     return reply.redirect(`/agents/bots/${bot._id}/appointments?delivery=${result}`, 303);
   });
 
@@ -269,7 +269,7 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
     const outcome = field(request.body, "outcome");
     const attempt = Number(field(request.body, "attempt"));
     const messageId = Number(field(request.body, "messageId")) || null;
-    if (!(DELIVERY_KINDS as readonly string[]).includes(recipient) || (outcome !== "sent" && outcome !== "failed") || !Number.isSafeInteger(attempt) || attempt < 1) {
+    if (![...DELIVERY_KINDS, ...RESCHEDULE_DELIVERY_KINDS].includes(recipient as DeliveryKind) || (outcome !== "sent" && outcome !== "failed") || !Number.isSafeInteger(attempt) || attempt < 1) {
       return badRequest(reply, "Choose a valid delivery attempt and verified outcome.");
     }
     if (recipient === "locationPrompt" && outcome === "sent" && (!messageId || !Number.isSafeInteger(messageId) || messageId < 1)) {
@@ -292,7 +292,7 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
       unavailable: "This delivery attempt is unavailable for the requested action.",
     } as Record<string, string>)[request.query.delivery ?? ""];
     return page(reply, "appointments", {
-      bot, appointments, state, states: APPOINTMENT_STATES, deliveryMessage, kinds: DELIVERY_KINDS, deliveryStatus, canRetryNotice,
+      bot, appointments, state, states: APPOINTMENT_STATES, deliveryMessage, kinds: [...DELIVERY_KINDS, ...RESCHEDULE_DELIVERY_KINDS], deliveryStatus, canRetryNotice,
       managerRunning: manager?.isRunning(bot._id) === true,
       availableListings: await currentListingIds(store, appointments, listingMaxAgeDays, now()),
     });
@@ -339,8 +339,9 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
       fileError = error instanceof Error ? error.message : "The source file could not be read.";
     }
     const bots = await store.bots.find({ datasetId: dataset._id }).toArray();
+    const chatListings = await store.rows.find({ datasetId: dataset._id, source: "chat" }).sort({ _id: -1 }).limit(50).toArray();
     return page(reply, "dataset", {
-      dataset, preview, fields, fileError, roles: FIELD_ROLES, bots, imported: extra.imported === true,
+      dataset, preview, fields, chatListings, fileError, roles: FIELD_ROLES, bots, imported: extra.imported === true,
       selected: extra.selected ?? dataset.mapping ?? guessMapping(fields), errors: extra.errors ?? [],
       referenceField: extra.referenceField ?? dataset.referenceField ?? "",
     }, extra.code ?? 200);
