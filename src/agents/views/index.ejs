@@ -1,6 +1,6 @@
 <%- include("../../dashboard/views/header", { title: "Agent Bots" }) %>
 <%- include("../../dashboard/views/page-heading", { title: "Agent Bots", description: "Telegram bots that answer from a Dataset.", count: bots.length, countLabel: "bots" }) %>
-<p class="row-actions"><a href="/agents/bots/new">New bot</a> <a href="/agents/datasets/new">New Dataset</a></p>
+<p class="row-actions"><a href="/agents/bots/new">New bot</a> <a href="/agents/datasets/new">New Dataset</a> <a href="/agents/crm-handoff">CRM handoff</a></p>
 <h2>Bots</h2>
 <% if (bots.length === 0) { %><p>No bots yet. Import a Dataset first, then create a bot.</p><% } else { %>
 <div class="table-scroll"><table>

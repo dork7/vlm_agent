@@ -16,6 +16,7 @@ import type { BotManager } from "./telegram.ts";
 import { canRetryNotice, deliveryStatus, reconcileDelivery } from "./delivery.ts";
 import { isPilotOperator, type Pilot } from "./pilot.ts";
 import { createTakeover, type Takeover } from "./takeover.ts";
+import { buildCrmExport, CONSENT_UNDEFINED, toCsv, type ConsentSource } from "./crm-handoff.ts";
 import { APPOINTMENT_STATES, DEFAULT_PERSONA, DELIVERY_KINDS, FIELD_ROLES, RESCHEDULE_DELIVERY_KINDS, type AgentBotDoc, type AgentsStore, type DeliveryKind, type FieldMapping } from "./types.ts";
 
 const VIEWS = fileURLToPath(new URL("./views/", import.meta.url));
@@ -34,6 +35,8 @@ export type AgentsOptions = {
   listingMaxAgeDays?: number;
   voicePage?: boolean;
   pilot?: Pilot;
+  /** Current consent reference per CRM handoff row; unset until the owner defines consent, which blocks every row (#69). */
+  crmConsent?: ConsentSource;
   now?: () => Date;
   /** The per-chat human takeover gate (#67); defaults to one over the same store. */
   takeover?: Takeover;
@@ -338,6 +341,27 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
       managerRunning: manager?.isRunning(bot._id) === true,
       availableListings: await currentListingIds(store, appointments, listingMaxAgeDays, now()),
     });
+  });
+
+  // ---- CRM handoff (#69): admin-only download, no CRM is called ----
+  const crmAdminOnly = async (request: { user: UserDoc }, reply: FastifyReply) => {
+    if (!request.user.isAdmin) return reply.code(403).type("text/plain").send("Only admins can export the CRM handoff.");
+  };
+
+  app.get("/crm-handoff", { onRequest: crmAdminOnly }, async (_request, reply) => {
+    const result = await buildCrmExport(store, options.crmConsent ? { consent: options.crmConsent } : {});
+    return page(reply, "crm-handoff", { result, consentNotice: result.consentDefined ? "" : CONSENT_UNDEFINED });
+  });
+
+  app.get("/crm-handoff.csv", { onRequest: crmAdminOnly }, async (_request, reply) => {
+    const result = await buildCrmExport(store, options.crmConsent ? { consent: options.crmConsent } : {});
+    return reply
+      .type("text/csv; charset=utf-8")
+      .header("content-disposition", 'attachment; filename="crm-handoff-v1.csv"')
+      .header("x-crm-exported-rows", String(result.rows.length))
+      .header("x-crm-blocked-rows", String(result.blocked.length))
+      .header("x-crm-blocked-reason", result.consentDefined ? "see console" : "consent source not defined")
+      .send(toCsv(result.rows));
   });
 
   // ---- Datasets ----
