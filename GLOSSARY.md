@@ -178,3 +178,10 @@ A Customer's proposed new time for a confirmed Appointment. The existing time re
 
 **Chat Listing**:
 A Listing the linked Property Agent added by chatting with the bot. It is saved only after the Property Agent confirms the summary, and it stays in the Dataset when the Dataset is re-imported.
+
+**Takeover**:
+A person owning one Customer chat while the Agent Bot is paused there. It starts when a Customer asks for a person, when a named operator or the linked Property Agent claims the chat, or when the Customer opts out. Automation returns only when the owner or an admin explicitly resumes it.
+_Avoid_: Handoff alone, bot stop (stopping an Agent Bot pauses every chat)
+
+**Opt-out**:
+A Customer's request to stop automated messages, recorded as suppression on their chat. Only an admin who records renewed permission can lift it, and automation still needs an explicit resume.

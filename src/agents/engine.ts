@@ -5,7 +5,8 @@ import { parseViewingTime, requestReschedule } from "./appointments.ts";
 import { currentListing, getListing, listingFollowUp, listingFreshness, searchListings, toListing } from "./dataset.ts";
 import { asksPaymentTerms, checkListingQuotes, formatListingRent } from "./quotes.ts";
 import type { AgentChatMessage, AgentLlm } from "./llm.ts";
-import { ACTIVE_APPOINTMENT_STATES, DELIVERY_KINDS, type AgentBotDoc, type AgentChatStateDoc, type AgentsStore, type AppointmentDoc, type DatasetDoc, type Listing } from "./types.ts";
+import { createTakeover, detectTakeoverTrigger, type Takeover, type TakeoverTrigger } from "./takeover.ts";
+import { ACTIVE_APPOINTMENT_STATES, DELIVERY_KINDS, type AgentBotDoc, type AgentChatStateDoc, type AgentTakeoverDoc, type AgentsStore, type AppointmentDoc, type DatasetDoc, type Listing } from "./types.ts";
 
 export type EngineOptions = {
   store: AgentsStore;
@@ -13,7 +14,11 @@ export type EngineOptions = {
   defaultTimezone: string;
   listingMaxAgeDays?: number;
   now?: () => Date;
+  /** The per-chat human takeover gate (#67); defaults to one over the same store. */
+  takeover?: Takeover;
   hooks?: {
+    /** Called when a Customer asks for a person (H1) or opts out (H4), so the channel can raise it with a human. */
+    takeoverRaised?: (takeover: AgentTakeoverDoc, trigger: TakeoverTrigger, bot: AgentBotDoc & { _id: ObjectId }) => Promise<void>;
     /** Called once a viewing request is saved, so the channel can tell the Property Agent. Failures are the hook's to handle. */
     appointmentRequested?: (appointment: AppointmentDoc & { _id: ObjectId }, bot: AgentBotDoc & { _id: ObjectId }) => Promise<void>;
     /** Called once a reschedule request is saved, so the channel can show the Property Agent both times. */
@@ -25,7 +30,9 @@ export type ChatInput = { botId: ObjectId; channel: string; chatId: string; text
 /** Suggested next steps a channel can render as buttons; each label also works as typed text. */
 export type ChatAction = "show_another" | "like_this" | "yes_choice" | "no_choice";
 export const CHAT_ACTION_LABELS: Record<ChatAction, string> = { show_another: "Show another", like_this: "I like this one", yes_choice: "Yes, that one", no_choice: "No, keep looking" };
-export type ChatReply = { text: string; listings: Listing[]; actions?: ChatAction[] };
+/** `suppressed` means the chat is under human takeover: the inbound message was stored and nothing may be sent. */
+export type ChatReply = { text: string; listings: Listing[]; actions?: ChatAction[]; suppressed?: boolean };
+const SUPPRESSED: ChatReply = { text: "", listings: [], suppressed: true };
 
 /** Most options one search offers, one at a time (ticket 15). */
 const MAX_QUEUE = 5;
@@ -46,6 +53,8 @@ export type Engine = ReturnType<typeof createEngine>;
 export function createEngine(options: EngineOptions) {
   const { store, llm, defaultTimezone, now = () => new Date(), hooks } = options;
   const freshness = () => listingFreshness(options.listingMaxAgeDays, now());
+  const takeover = options.takeover ?? createTakeover({ store, now });
+  const paused = "This chat is with a person right now, so automated actions are paused.";
 
   const searchTool: Tool = {
     type: "function",
@@ -191,6 +200,7 @@ export function createEngine(options: EngineOptions) {
     const replay = replayKey && await store.appointments.findOne(replayKey);
     if (replay) return alreadyRequested(replay);
     if (bot.propertyAgent.telegramId === null || !bot.datasetId) return { ok: false, error: "Viewing requests are unavailable right now." };
+    if (await takeover.isGated(customerKeyOf(bot, input))) return { ok: false, error: paused };
     const listing = listingId && await getListing(store, bot.datasetId, id, freshness());
     if (!listing) return { ok: false, error: listingFollowUp, unavailableListing: true };
     if (!(at instanceof Date)) return { ok: false, error: at.error };
@@ -238,6 +248,7 @@ export function createEngine(options: EngineOptions) {
     const at = parseViewingTime(String(args.date ?? ""), String(args.time ?? ""), defaultTimezone);
     if (!(at instanceof Date)) return { ok: false, error: at.error };
     if (at.getTime() <= now().getTime()) return { ok: false, error: "That time is in the past. Please choose a future date and time." };
+    if (await takeover.isGated(customerKeyOf(bot, input))) return { ok: false, error: paused };
     const moved = await requestReschedule(store, appointment._id, at);
     if (!moved.ok) return { ok: false, error: "That viewing cannot be moved to that time right now." };
     try { await hooks?.rescheduleRequested?.(moved.appointment, bot); } catch { /* delivery is tracked by the channel */ }
@@ -248,6 +259,11 @@ export function createEngine(options: EngineOptions) {
   }
 
   type ChatKey = { botId: ObjectId; channel: string; chatId: string };
+  function customerKeyOf(bot: AgentBotDoc & { _id: ObjectId }, input: ChatInput): ChatKey { return { botId: bot._id, channel: input.channel, chatId: input.chatId }; }
+  /** Stores only the Customer's message, so Chat Logs show it while the chat is with a person. */
+  async function saveInbound(key: ChatKey, text: string, at: Date) {
+    await store.messages.insertOne({ ...key, role: "customer", text, listingIds: [], createdAt: at });
+  }
   const emptyChat = (key: ChatKey): AgentChatStateDoc => ({ ...key, queue: [], shown: [], current: null, pendingChoice: null, confirmedChoices: [] });
   async function saveChat(key: ChatKey, previous: AgentChatStateDoc | null, changes: Partial<AgentChatStateDoc>) {
     const { _id: _ignored, ...base } = { ...emptyChat(key), ...previous } as AgentChatStateDoc & { _id?: ObjectId };
@@ -310,9 +326,20 @@ export function createEngine(options: EngineOptions) {
       const bot = await store.bots.findOne({ _id: input.botId });
       if (!bot) throw new EngineError("That Agent Bot does not exist.");
       const chatKey: ChatKey = { botId: bot._id, channel: input.channel, chatId: input.chatId };
+      // #67: register any takeover trigger and close the gate before any reply work starts.
+      const trigger = detectTakeoverTrigger(input.text);
+      if (trigger) {
+        const raised = trigger === "opt-out" ? await takeover.recordOptOut(chatKey, input.text) : await takeover.requestHandoff(chatKey, input.text);
+        if (raised.created) { try { await hooks?.takeoverRaised?.(raised.takeover, trigger, bot); } catch { /* the channel tracks its own notices */ } }
+      }
+      if (await takeover.isGated(chatKey)) {
+        await saveInbound(chatKey, input.text, now());
+        return SUPPRESSED;
+      }
       const chat = await store.chatStates.findOne(chatKey);
       const step = await choiceStep(bot, chatKey, chat, input.text);
       if (step) {
+        if (await takeover.isGated(chatKey)) { await saveInbound(chatKey, input.text, now()); return SUPPRESSED; }
         await saveTurn(chatKey, input.text, step.text, step.listings);
         return step;
       }
@@ -427,6 +454,8 @@ export function createEngine(options: EngineOptions) {
         }
       }
       if (rescheduleText) text = rescheduleText;
+      // H5: a person claimed the chat while this reply was being composed; it is dropped, not sent.
+      if (await takeover.isGated(chatKey)) { await saveInbound(chatKey, input.text, askedAt); return SUPPRESSED; }
       const finalText = (text ?? "").trim() || "Sorry, I couldn't work that out. Could you say it another way?";
       await store.messages.insertMany([
         { botId: bot._id, channel: input.channel, chatId: input.chatId, role: "customer", text: input.text, listingIds: [], createdAt: askedAt },
