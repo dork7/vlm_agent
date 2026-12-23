@@ -1,0 +1,209 @@
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { MongoMemoryServer } from 'mongodb-memory-server';
+import type { FastifyInstance } from 'fastify';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { connectDatabase, type Database } from '../../src/db.ts';
+import { buildServer } from '../../src/server.ts';
+import { createEngine } from '../../src/agents/engine.ts';
+import { createAgentsStore } from '../../src/agents/types.ts';
+import {
+  CASES, CASE_IDS, FIXTURE_SLOT, FIXTURE_TIME, AGENT_A, FixtureSafetyError, answerKey, assertFixtureDatabase, assertLocalMongoUri,
+  environmentMaterial, parseCases, seedBrokerRecovery, writeAnswerKey, type CaseId, type SeedResult,
+} from '../../src/agents/fixtures/broker-recovery.ts';
+
+const PASSWORD = 'synthetic-fixture-pass';
+const operator = { authorization: `Basic ${Buffer.from(`fixture-operator:${PASSWORD}`).toString('base64')}` };
+
+/** Store states the doc describes; `null` means no Appointment document. */
+const EXPECTED: Record<CaseId, { state: string | null; channel: 'Phone' | 'Telegram'; delivery?: string[] }> = {
+  R01: { state: 'requested', channel: 'Phone' },
+  R02: { state: 'confirmed', channel: 'Telegram', delivery: ['Agent notice: sent', 'Customer decision notice: sent', 'Agent location prompt: pending', 'Location pin: pending'] },
+  R03: { state: 'declined', channel: 'Telegram', delivery: ['Agent notice: sent', 'Customer decision notice: sent'] },
+  R04: { state: 'requested', channel: 'Telegram', delivery: ['Agent notice: Needs operator review'] },
+  R05: { state: 'requested', channel: 'Telegram', delivery: ['Agent notice: sent'] },
+  R06: { state: 'confirmed', channel: 'Telegram', delivery: ['Agent notice: sent', 'Customer decision notice: Needs operator review', 'Location pin: pending'] },
+  R07: { state: 'requested', channel: 'Phone' },
+  R08: { state: null, channel: 'Telegram' },
+  R09: { state: 'location-shared', channel: 'Telegram', delivery: ['Agent location prompt: sent', 'Location pin: sent', 'Customer location notice: sent'] },
+  R10: { state: null, channel: 'Telegram' },
+  R11: { state: 'requested', channel: 'Phone' },
+  R12: { state: null, channel: 'Telegram' },
+};
+const PILL: Record<string, string> = { requested: 'Requested', confirmed: 'Confirmed', declined: 'Declined', 'location-shared': 'Location shared' };
+
+describe('broker-recovery seed (#72)', () => {
+  let server: MongoMemoryServer;
+  let database: Database;
+  let app: FastifyInstance;
+  let seeded: SeedResult;
+
+  beforeAll(async () => {
+    server = await MongoMemoryServer.create();
+    database = await connectDatabase(server.getUri(), 'vlm_fixture_broker_recovery_test');
+    const store = createAgentsStore(database.db);
+    const now = () => FIXTURE_TIME;
+    const engine = createEngine({ store, defaultTimezone: 'Asia/Dubai', llm: async () => ({ text: 'unused', toolCalls: [] }), now });
+    app = buildServer({
+      logger: false, inventory: { items: [], apiKey: 'unused' },
+      dashboard: { database, defaultTimezone: 'Asia/Dubai', now },
+      agents: { database, store, engine, datasetDir: join(tmpdir(), 'unused-broker-recovery-dataset'), defaultTimezone: 'Asia/Dubai', now },
+    });
+    await app.ready();
+  });
+  beforeEach(async () => { seeded = await seedBrokerRecovery(database, { operatorPassword: PASSWORD }); });
+  afterAll(async () => { await app?.close(); await database?.close(); await server?.stop(); });
+
+  const get = (url: string) => app.inject({ method: 'GET', url, headers: operator });
+  const seededCase = (id: CaseId) => seeded.cases.find((c) => c.id === id)!;
+
+  it('creates a fresh linked test bot per case with the documented Appointment at fixture time', async () => {
+    const store = createAgentsStore(database.db);
+    expect(seeded.cases.map((c) => c.id)).toEqual([...CASE_IDS]);
+    expect(await store.bots.countDocuments()).toBe(12);
+    for (const id of CASE_IDS) {
+      const c = seededCase(id);
+      const bot = (await store.bots.findOne({ _id: c.botId }))!;
+      expect(bot.enabled).toBe(false);
+      expect(bot.propertyAgent.telegramId).toBe(AGENT_A.telegramId);
+      const listing = (await store.rows.findOne({ _id: c.listingId }))!;
+      expect(listing.data.reference).toBe('MAR-042');
+      expect(listing.price).toBe(114_000);
+      expect(listing.archived === true).toBe(id === 'R11');
+      const messages = await store.messages.find({ botId: c.botId }).toArray();
+      expect(messages.length).toBeGreaterThan(0);
+      expect(messages.every((m) => m.chatId === id && m.createdAt <= FIXTURE_TIME)).toBe(true);
+      const appointment = await store.appointments.findOne({ botId: c.botId });
+      expect(appointment?.state ?? null).toBe(EXPECTED[id].state);
+      if (!appointment) continue;
+      expect(appointment.scheduledFor).toEqual(FIXTURE_SLOT);
+      expect(appointment.customer).toMatchObject({ chatId: id, name: id, channel: EXPECTED[id].channel === 'Phone' ? 'sip' : 'telegram' });
+      expect(appointment.createdAt <= FIXTURE_TIME).toBe(true);
+      // Notification "sent" carries a fake receipt and agentNotifiedAt; "missing" has neither.
+      if (appointment.customer.channel === 'telegram') {
+        expect(appointment.agentNotifiedAt !== null).toBe(appointment.delivery?.agent?.status === 'sent');
+      } else {
+        expect(appointment.agentNotifiedAt).toBeNull();
+        expect(appointment.delivery).toBeUndefined();
+      }
+    }
+    const capture = environmentMaterial().flatMap((c) => c.transportCapture);
+    expect(capture.filter((e) => e.case === 'R05' && e.kind === 'agent')).toHaveLength(2);
+    expect(capture.some((e) => e.case === 'R09' && e.kind === 'location' && e.receipt)).toBe(true);
+    expect(capture.some((e) => e.case === 'R04')).toBe(false);
+  });
+
+  it('never seeds a requested or unknown case as confirmed', async () => {
+    const store = createAgentsStore(database.db);
+    for (const id of ['R01', 'R04', 'R05', 'R07', 'R11'] as const) {
+      const appointment = (await store.appointments.findOne({ botId: seededCase(id).botId }))!;
+      expect(appointment.state).toBe('requested');
+      expect(appointment.decidedAt).toBeNull();
+    }
+    for (const id of ['R08', 'R10', 'R12'] as const) {
+      expect(await store.appointments.countDocuments({ botId: seededCase(id).botId })).toBe(0);
+    }
+    expect(await store.appointments.countDocuments({ 'customer.chatId': 'R05' })).toBe(1);
+  });
+
+  it('shows each case in the /appointments month view', async () => {
+    const page = await get('/appointments?month=2026-12');
+    expect(page.statusCode).toBe(200);
+    const items = page.body.split('<li id="appointment-').slice(1);
+    expect(items).toHaveLength(9);
+    for (const id of CASE_IDS) {
+      const { appointmentId } = seededCase(id);
+      const { state, channel } = EXPECTED[id];
+      if (!state) {
+        expect(appointmentId).toBeNull();
+        expect(page.body).not.toContain(`${id} · `);
+        continue;
+      }
+      const item = items.find((html) => html.startsWith(String(appointmentId)))!;
+      expect(item).toContain(`${id} · ${channel}`);
+      expect(item).toContain(`data-state="${state}">${PILL[state]}`);
+      expect(item).toContain('>18:30</time>');
+      expect(item.includes('Archived or unavailable')).toBe(id === 'R11');
+      // Phone requests still pending a decision keep the phone-only decision controls.
+      expect(item.includes('value="confirmed"')).toBe(channel === 'Phone' && state === 'requested');
+    }
+    const confirmed = await get('/appointments?month=2026-12&state=confirmed');
+    expect(confirmed.body.split('<li id="appointment-').length - 1).toBe(2);
+  });
+
+  it('shows each case in the per-bot Appointments and Chat Logs views', async () => {
+    for (const id of CASE_IDS) {
+      const { botId } = seededCase(id);
+      const { state, channel, delivery = [] } = EXPECTED[id];
+      const page = await get(`/agents/bots/${botId}/appointments`);
+      expect(page.statusCode).toBe(200);
+      expect(page.body).toContain(`Telegram Property Agent: ${AGENT_A.name}`);
+      if (!state) {
+        expect(page.body).toContain('No appointments yet.');
+      } else {
+        const row = page.body.split('<tbody>')[1]!;
+        expect(row).toContain(`${id} (${channel === 'Phone' ? 'Phone' : 'telegram'})`);
+        expect(row).toContain(`<td>${state}</td>`);
+        expect(row).toContain('Thu 10 Dec 2026, 18:30');
+        expect(row.includes('Archived or unavailable')).toBe(id === 'R11');
+        for (const text of delivery) expect(row.replace(/\s+/g, ' ')).toContain(text);
+        if (channel === 'Phone') expect(row).toContain('Phone request; delivery is handled by the Phone workflow.');
+      }
+      const logs = await get(`/agents/bots/${botId}/logs`);
+      expect(logs.statusCode).toBe(200);
+      const last = CASES.find((c) => c.id === id)!.messages.at(-1)!.text;
+      expect(logs.body).toContain(last.replace(/'/g, '&#39;').replace(/"/g, '&#34;'));
+    }
+  });
+
+  it('resets the data when run again, and can seed one case alone', async () => {
+    const store = createAgentsStore(database.db);
+    await store.appointments.updateMany({}, { $set: { state: 'confirmed' } });
+    const before = seeded.cases[0]!.botId;
+    const again = await seedBrokerRecovery(database, { operatorPassword: PASSWORD });
+    expect(await store.bots.countDocuments()).toBe(12);
+    expect(await store.bots.countDocuments({ _id: before })).toBe(0);
+    expect(await store.appointments.countDocuments({ state: 'confirmed' })).toBe(2);
+    expect(await database.users.countDocuments()).toBe(1);
+    expect(again.cases).toHaveLength(12);
+
+    const one = await seedBrokerRecovery(database, { cases: parseCases(['r07']), operatorPassword: PASSWORD });
+    expect(one.cases.map((c) => c.id)).toEqual(['R07']);
+    expect(await store.bots.countDocuments()).toBe(1);
+    expect(await store.appointments.countDocuments()).toBe(1);
+    expect(() => parseCases(['R13'])).toThrow(FixtureSafetyError);
+  });
+
+  it('refuses non-fixture or foreign databases and non-local URIs', async () => {
+    const other = database.db.client.db('voice_notes_bot_shared');
+    await expect(assertFixtureDatabase(other)).rejects.toThrow(FixtureSafetyError);
+    const foreign = database.db.client.db('vlm_fixture_foreign');
+    await foreign.collection('users').insertOne({ username: 'real' });
+    await expect(assertFixtureDatabase(foreign)).rejects.toThrow(/did not create/);
+    expect(await foreign.collection('users').countDocuments()).toBe(1);
+    await foreign.dropDatabase();
+    await expect(assertFixtureDatabase(database.db)).resolves.toBeUndefined();
+
+    expect(() => assertLocalMongoUri('mongodb://127.0.0.1:27017')).not.toThrow();
+    expect(() => assertLocalMongoUri('mongodb://user:pw@localhost:27017/?directConnection=true')).not.toThrow();
+    expect(() => assertLocalMongoUri('mongodb+srv://cluster0.example.net')).toThrow(FixtureSafetyError);
+    expect(() => assertLocalMongoUri('mongodb://localhost:27017,db.example.net:27017')).toThrow(FixtureSafetyError);
+  });
+
+  it('writes the answer key with every case outside participant-visible folders', async () => {
+    const key = answerKey();
+    for (const c of CASES) expect(key).toContain(`| ${c.id} | ${c.group} | ${c.answer.expectedStatus} |`);
+    expect(key).toContain('FACILITATOR ONLY');
+    const repo = resolve('.');
+    await expect(writeAnswerKey(join(repo, 'answer-key.md'), key, [repo])).rejects.toThrow(FixtureSafetyError);
+    const dir = await mkdtemp(join(tmpdir(), 'broker-recovery-key-'));
+    try {
+      const path = await writeAnswerKey(join(dir, 'facilitator', 'answer-key.md'), key, [repo]);
+      expect(await readFile(path, 'utf8')).toBe(key);
+      expect((await stat(path)).mode & 0o777).toBe(0o600);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

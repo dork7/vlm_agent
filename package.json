@@ -14,7 +14,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:slow": "SLOW_TESTS=1 vitest run slow.test",
-    "eval:agents": "tsx src/eval/cli.ts"
+    "eval:agents": "tsx src/eval/cli.ts",
+    "seed:broker-recovery": "tsx scripts/seed-broker-recovery.ts"
   },
   "dependencies": {
     "@fastify/websocket": "11.3.8",
