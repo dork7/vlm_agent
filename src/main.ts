@@ -101,6 +101,7 @@ async function main() {
     datasetDir,
     ...listingPolicy,
     ...(config.customerDataRetentionDays ? { customerDataRetentionDays: config.customerDataRetentionDays } : {}),
+    ...(config.takeoverAckDeadlineMs !== undefined ? { takeoverAckDeadlineMs: config.takeoverAckDeadlineMs } : {}),
   });
   const bot = createTelegramBot(config.telegram.botToken, core);
   try {
@@ -145,7 +146,12 @@ async function main() {
     deliverByChannel({ telegram: (reminder) => sendTelegramReminder(bot, reminder) }),
   );
 
+  // #67: unacknowledged takeover requests are escalated to the Property Agent; chats stay paused.
+  const escalation = setInterval(() => { void agents.manager.escalateOverdue().catch((error) => server.log.error(error, "Takeover escalation failed")); }, 30_000);
+  escalation.unref();
+
   const shutdown = async () => {
+    clearInterval(escalation);
     stopReminders();
     await agents.manager.stopAll();
     // In webhook mode the webhook stays registered, so Telegram keeps updates until the bot is back.

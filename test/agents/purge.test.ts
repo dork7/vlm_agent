@@ -46,8 +46,8 @@ async function seedSubject(store: AgentsStore, botId: ObjectId, subject: PurgeSu
     { botId, channel, chatId, role: 'bot', text: `Reply to ${name}`, listingIds: [listingId], createdAt: at },
   ]);
   await confirmListings(store, botId, channel, chatId, listingId);
-  // agentTakeovers arrives with #67 (PR #77); seeded raw in its shape so the purge is proven against it either way.
-  await store.db.collection('agentTakeovers').insertOne({
+  // A takeover request and opt-out (#67) quote the Customer's own words.
+  await store.takeovers.insertOne({
     botId, channel, chatId, state: 'requested', owner: null, revision: 1, requestedAt: at, ackDueAt: at, escalatedAt: null, claimedAt: null,
     suppression: { at, text }, events: [{ type: 'requested', at, note: text }], updatedAt: at,
   });
@@ -194,9 +194,12 @@ describe('customer data purge rehearsal (#71)', () => {
     await seedSubject(store(), a._id, SUBJECT, SUBJECT_NAME, SUBJECT_TEXT, SUBJECT_PIN);
     const now = new Date('2027-02-01T00:00:00Z');
     await store().messages.insertOne({ botId: a._id, channel: 'telegram', chatId: OTHER.chatId, role: 'customer', text: 'recent', listingIds: [], createdAt: new Date('2027-01-31T00:00:00Z') });
+    // An open or opted-out takeover keeps automation off, so age alone never removes it.
+    await store().takeovers.insertOne({ botId: a._id, channel: 'telegram', chatId: 'synthetic-old-done', state: 'automated', owner: null, revision: 3, requestedAt: null, ackDueAt: null, escalatedAt: null, claimedAt: null, suppression: null, events: [], updatedAt: at });
     const result = await cleanupExpiredCustomerData(store(), { retentionDays: 30, now: () => now });
     expect(result.counts).toEqual({ agentMessages: { deleted: 2, deidentified: 0 }, agentTakeovers: { deleted: 1, deidentified: 0 }, appointments: { deleted: 0, deidentified: 1 } });
     expect(await store().messages.countDocuments()).toBe(1);
+    expect(await store().takeovers.countDocuments({ chatId: SUBJECT.chatId, state: 'requested' })).toBe(1);
     const audit = await database().db.collection<AuditDoc>(AUDIT_COLLECTION).findOne({ ref: result.auditRef });
     expect(audit).toMatchObject({ action: 'retention-cleanup', actor: { kind: 'system' }, retentionDays: 30 });
   });

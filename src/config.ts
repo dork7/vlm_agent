@@ -10,6 +10,8 @@ export type Config = {
   listingMaxAgeDays?: number;
   /** Age-based cleanup of Agent Bot customer data (#71); unset means off. No retention period is decided in code. */
   customerDataRetentionDays?: number;
+  /** Agent Bots takeover acknowledgement deadline (#67), from TAKEOVER_ACK_MINUTES; 5 minutes when unset. */
+  takeoverAckDeadlineMs?: number;
   telegram: { botToken: string; mode: TelegramMode };
   mongo: { uri: string; dbName: string };
   /** With `local`, an OpenAI-compatible server on this machine whose models are tried after every OpenRouter one. */
@@ -85,6 +87,10 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
   if (configuredRetention && (!/^\d+$/.test(configuredRetention) || !Number.isSafeInteger(customerDataRetentionDays) || Number(customerDataRetentionDays) <= 0)) {
     throw new ConfigError("CUSTOMER_DATA_RETENTION_DAYS must be a positive whole number of days.");
   }
+  const ackMinutes = value("TAKEOVER_ACK_MINUTES");
+  if (ackMinutes && (!/^\d+$/.test(ackMinutes) || Number(ackMinutes) <= 0 || Number(ackMinutes) > 24 * 60)) {
+    throw new ConfigError("TAKEOVER_ACK_MINUTES must be a whole number of minutes from 1 to 1440.");
+  }
 
   return {
     port,
@@ -94,6 +100,7 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     markdownDir: value("MARKDOWN_DIR") ?? "./markdown",
     ...(listingMaxAgeDays !== undefined ? { listingMaxAgeDays } : {}),
     ...(customerDataRetentionDays !== undefined ? { customerDataRetentionDays } : {}),
+    ...(ackMinutes ? { takeoverAckDeadlineMs: Number(ackMinutes) * 60_000 } : {}),
     telegram: { botToken: required("TELEGRAM_BOT_TOKEN"), mode: telegramMode(value) },
     mongo: { uri: required("MONGODB_URI"), dbName: value("MONGODB_DB") ?? "voice_notes_bot" },
     openRouter: {

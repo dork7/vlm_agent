@@ -24,8 +24,6 @@ export type PurgeCounts = Record<PurgeCollection, PurgeCount>;
 /** Channel written into a de-identified Appointment, so no delivery path, booking lookup or SIP guard matches it again. */
 export const PURGED_CHANNEL = "purged";
 export const AUDIT_COLLECTION = "agentAudit";
-/** Collection added by the human takeover gate (#67); purged by name so this works before and after it lands. */
-const TAKEOVERS = "agentTakeovers";
 /** Owner-scoped appointments proposed in docs/market/appointment-compatibility.md; legacy copies live in `appointments`. */
 const OWNER_APPOINTMENTS = "ownerAppointments";
 
@@ -78,7 +76,6 @@ function subjectFilters(subject: PurgeSubject) {
 
 function collections(store: AgentsStore) {
   return {
-    takeovers: store.db.collection(TAKEOVERS),
     owner: store.db.collection(OWNER_APPOINTMENTS),
     audit: store.db.collection<AuditDoc>(AUDIT_COLLECTION),
     appointments: store.appointments as unknown as Collection<Document>,
@@ -92,7 +89,7 @@ export async function countSubjectCopies(store: AgentsStore, subject: PurgeSubje
   const [messages, chatStates, takeovers, appointments, legacyOwner, owner, refs] = await Promise.all([
     store.messages.countDocuments(f.agentMessages),
     store.chatStates.countDocuments(f.agentChatStates),
-    c.takeovers.countDocuments(f.agentTakeovers),
+    store.takeovers.countDocuments(f.agentTakeovers),
     store.appointments.countDocuments(f.appointments),
     f.ownerAppointmentsInAppointments ? c.appointments.countDocuments(f.ownerAppointmentsInAppointments) : 0,
     f.ownerAppointments ? c.owner.countDocuments(f.ownerAppointments) : 0,
@@ -160,7 +157,7 @@ export async function purgeCustomer(
   // Chat state first, so a message arriving mid-purge starts a fresh chat rather than resuming the old one.
   counts.agentChatStates.deleted = (await store.chatStates.deleteMany(f.agentChatStates)).deletedCount;
   counts.agentMessages.deleted = (await store.messages.deleteMany(f.agentMessages)).deletedCount;
-  counts.agentTakeovers.deleted = (await c.takeovers.deleteMany(f.agentTakeovers)).deletedCount;
+  counts.agentTakeovers.deleted = (await store.takeovers.deleteMany(f.agentTakeovers)).deletedCount;
   if (mode === "delete") {
     counts.appointments.deleted = (await store.appointments.deleteMany(f.appointments)).deletedCount;
     if (f.ownerAppointmentsInAppointments) counts.appointments.deleted += (await c.appointments.deleteMany(f.ownerAppointmentsInAppointments)).deletedCount;
@@ -178,8 +175,8 @@ export async function purgeCustomer(
 }
 
 /**
- * Age-based cleanup, run only when a retention period is configured: deletes chat messages and takeover records
- * older than the cutoff and de-identifies Appointments whose viewing time is older than it.
+ * Age-based cleanup, run only when a retention period is configured: deletes chat messages, and takeover records back
+ * in automation without an opt-out, older than the cutoff and de-identifies Appointments whose viewing time is older than it.
  */
 export async function cleanupExpiredCustomerData(
   store: AgentsStore, options: { retentionDays: number; now?: () => Date },
@@ -189,7 +186,7 @@ export async function cleanupExpiredCustomerData(
   const c = collections(store);
   const counts: Partial<PurgeCounts> = {
     agentMessages: { deleted: (await store.messages.deleteMany({ createdAt: { $lt: cutoff } })).deletedCount, deidentified: 0 },
-    agentTakeovers: { deleted: (await c.takeovers.deleteMany({ updatedAt: { $lt: cutoff } })).deletedCount, deidentified: 0 },
+    agentTakeovers: { deleted: (await store.takeovers.deleteMany({ updatedAt: { $lt: cutoff }, state: "automated", suppression: null })).deletedCount, deidentified: 0 },
     appointments: {
       deleted: 0,
       deidentified: await deidentifyAppointments(store, { scheduledFor: { $lt: cutoff }, "customer.channel": { $ne: PURGED_CHANNEL } }, at),
