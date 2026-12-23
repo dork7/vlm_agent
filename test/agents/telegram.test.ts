@@ -31,7 +31,13 @@ function fakeTelegram() {
   const message = async (from: number, text: string, id = 1) => bot.handleUpdate({ update_id: ++next, message: { message_id: id, date: 0, chat: { id: from, type: 'private', first_name: 'Test' }, from: { id: from, is_bot: false, first_name: 'Test' }, text } } as never);
   const location = async (from: number, replyTo?: number) => bot.handleUpdate({ update_id: ++next, message: { message_id: next + 100, date: 0, chat: { id: from, type: 'private', first_name: 'Test' }, from: { id: from, is_bot: false, first_name: 'Test' }, location: { latitude: 25.1, longitude: 55.2 }, ...(replyTo ? { reply_to_message: { message_id: replyTo, date: 0, chat: { id: from, type: 'private' } } } : {}) } } as never);
   const callback = async (from: number, id: ObjectId, answer: 'yes' | 'no') => bot.handleUpdate({ update_id: ++next, callback_query: { id: String(next), from: { id: from, is_bot: false, first_name: 'Test' }, chat_instance: 'a', data: `appt:${id}:${answer}`, message: { message_id: 5, date: 0, chat: { id: from, type: 'private', first_name: 'Test' }, text: 'Request' } } } as never);
-  return { bot, calls, message, location, callback, failNext: (method: string) => failures.set(method, (failures.get(method) ?? 0) + 1), failAfter: (method: string, successfulCalls: number) => { skips.set(method, successfulCalls); failures.set(method, (failures.get(method) ?? 0) + 1); } };
+  const press = async (from: number, data: string) => bot.handleUpdate({ update_id: ++next, callback_query: { id: String(next), from: { id: from, is_bot: false, first_name: 'Test' }, chat_instance: 'a', data, message: { message_id: 6, date: 0, chat: { id: from, type: 'private', first_name: 'Test' }, text: 'Check this pin' } } } as never);
+  return { bot, calls, message, location, callback, press, failNext: (method: string) => failures.set(method, (failures.get(method) ?? 0) + 1), failAfter: (method: string, successfulCalls: number) => { skips.set(method, successfulCalls); failures.set(method, (failures.get(method) ?? 0) + 1); } };
+}
+/** Taps "Yes, share" under the pin the Property Agent just sent; the Customer gets a pin only after this (ticket 16). */
+async function sharePin(tg: ReturnType<typeof fakeTelegram>, store: AgentsStore, from: number, id: ObjectId) {
+  const token = (await store.appointments.findOne({ _id: id }))?.pendingLocation?.token ?? '000000000000';
+  await tg.press(from, `loc:${id}:${token}:yes`);
 }
 async function appointment(store: AgentsStore, botId: ObjectId, chatId: string): Promise<ObjectId> {
   const delivery = () => ({ status: 'pending' as const, attempts: 0, lastAttemptAt: null, deliveredAt: null, error: null });
@@ -78,11 +84,13 @@ describe('Telegram adapter', () => {
       expect(tg.calls.filter((c) => c.method === 'sendLocation')).toHaveLength(0);
       tg.failNext('sendLocation');
       await tg.location(77, prompt1!);
+      await sharePin(tg, store, 77, first);
       expect((await store.appointments.findOne({ _id: first }))?.state).toBe('confirmed');
       expect((await store.appointments.findOne({ _id: first }))?.delivery?.location).toMatchObject({ status: 'failed', attempts: 1 });
       const agentAcknowledgements = () => tg.calls.filter((c) => c.method === 'sendMessage' && c.payload.chat_id === 77 && c.payload.text.startsWith('Location sent to the customer'));
       expect(agentAcknowledgements()).toHaveLength(0);
       await tg.location(77, prompt1!);
+      await sharePin(tg, store, 77, first);
       expect((await store.appointments.findOne({ _id: first }))?.state).toBe('location-shared');
       expect((await store.appointments.findOne({ _id: first }))?.delivery?.location).toMatchObject({ status: 'sent', attempts: 2 });
       expect((await store.appointments.findOne({ _id: second }))?.state).toBe('confirmed');
@@ -106,6 +114,7 @@ describe('Telegram adapter', () => {
       tg.failNext('sendMessage');
       await tg.callback(77, id, 'yes');
       await tg.location(77);
+      await sharePin(tg, store, 77, id);
       const saved = await store.appointments.findOne({ _id: id });
       expect(saved?.state).toBe('location-shared');
       expect(saved?.delivery).toMatchObject({ decision: { status: 'failed' }, locationNotice: { status: 'sent' } });
@@ -129,11 +138,13 @@ describe('Telegram adapter', () => {
       installHandlers(tg.bot, { store, botId: doc._id, datasetDir: f.dir, timezone: 'UTC', now, engine: { handleMessage: async () => ({ text: '', listings: [] }) } });
       await tg.callback(77, id, 'yes');
       await tg.location(77);
+      await sharePin(tg, store, 77, id);
       expect((await store.appointments.findOne({ _id: id }))?.delivery?.location?.status).toBe('needs-review');
       await tg.location(77);
       expect(tg.calls.filter((c) => c.method === 'sendLocation')).toHaveLength(1);
       expect(await reconcileDelivery(store, doc._id, id, 'location', 'failed', 1, null, now)).toBe(true);
       await tg.location(77);
+      await sharePin(tg, store, 77, id);
       expect(tg.calls.filter((c) => c.method === 'sendLocation')).toHaveLength(2);
       expect((await store.appointments.findOne({ _id: id }))?.state).toBe('location-shared');
     } finally { await f.cleanup(); }
@@ -148,8 +159,9 @@ describe('Telegram adapter', () => {
       const currentTime = () => clock;
       installHandlers(tg.bot, { store, botId: doc._id, datasetDir: f.dir, timezone: 'UTC', now: currentTime, engine: { handleMessage: async () => ({ text: '', listings: [] }) } });
       await tg.callback(77, id, 'yes');
+      await tg.location(77);
       const write = vi.spyOn(store.appointments, 'updateOne').mockRejectedValueOnce(new Error('Database unavailable after Telegram acknowledged the pin'));
-      try { await tg.location(77); } finally { write.mockRestore(); }
+      try { await sharePin(tg, store, 77, id); } finally { write.mockRestore(); }
       expect((await store.appointments.findOne({ _id: id }))?.delivery?.location?.status).toBe('sending');
 
       expect(await reconcileDelivery(store, doc._id, id, 'location', 'sent', 1, null, currentTime)).toBe(false);
@@ -158,6 +170,7 @@ describe('Telegram adapter', () => {
       expect(tg.calls.filter((c) => c.method === 'sendLocation')).toHaveLength(1);
       expect(await reconcileDelivery(store, doc._id, id, 'location', 'sent', 1, null, currentTime)).toBe(true);
       await tg.location(77);
+      await sharePin(tg, store, 77, id);
       expect(tg.calls.filter((c) => c.method === 'sendLocation')).toHaveLength(1);
       expect((await store.appointments.findOne({ _id: id }))?.state).toBe('location-shared');
       expect(tg.calls.some((c) => c.method === 'sendMessage' && c.payload.chat_id === 909 && c.payload.text.startsWith('That location is for'))).toBe(true);

@@ -191,14 +191,15 @@ export function createEngine(options: EngineOptions) {
     const replay = replayKey && await store.appointments.findOne(replayKey);
     if (replay) return alreadyRequested(replay);
     if (bot.propertyAgent.telegramId === null || !bot.datasetId) return { ok: false, error: "Viewing requests are unavailable right now." };
-    const chat = await store.chatStates.findOne({ botId: bot._id, channel: input.channel, chatId: input.chatId });
-    if (!listingId || !chat?.confirmedChoice?.equals(listingId)) {
-      return { ok: false, error: "The Customer must choose and confirm this Listing in this chat before a viewing can be requested.", needsConfirmation: true };
-    }
     const listing = listingId && await getListing(store, bot.datasetId, id, freshness());
     if (!listing) return { ok: false, error: listingFollowUp, unavailableListing: true };
     if (!(at instanceof Date)) return { ok: false, error: at.error };
     if (at.getTime() <= now().getTime()) return { ok: false, error: "That time is in the past. Please choose a future date and time." };
+    // Ticket 15: code, not the LLM, enforces that the Customer confirmed this Listing first.
+    const chat = await store.chatStates.findOne({ botId: bot._id, channel: input.channel, chatId: input.chatId });
+    if (!chat?.confirmedChoices?.some((id) => id.equals(listingId))) {
+      return { ok: false, error: "The Customer must choose and confirm this Listing in this chat before a viewing can be requested.", needsConfirmation: true };
+    }
     const customer = { channel: input.channel, chatId: input.chatId, name: input.customerName ?? null };
     const activeKey = { ...customerKey, listingId, scheduledFor: at, state: { $in: ACTIVE_APPOINTMENT_STATES } };
     const appointmentId = new ObjectId();
@@ -247,7 +248,7 @@ export function createEngine(options: EngineOptions) {
   }
 
   type ChatKey = { botId: ObjectId; channel: string; chatId: string };
-  const emptyChat = (key: ChatKey): AgentChatStateDoc => ({ ...key, queue: [], shown: [], current: null, pendingChoice: null, confirmedChoice: null });
+  const emptyChat = (key: ChatKey): AgentChatStateDoc => ({ ...key, queue: [], shown: [], current: null, pendingChoice: null, confirmedChoices: [] });
   async function saveChat(key: ChatKey, previous: AgentChatStateDoc | null, changes: Partial<AgentChatStateDoc>) {
     const { _id: _ignored, ...base } = { ...emptyChat(key), ...previous } as AgentChatStateDoc & { _id?: ObjectId };
     await store.chatStates.replaceOne(key, { ...base, ...changes, ...key }, { upsert: true });
@@ -282,7 +283,7 @@ export function createEngine(options: EngineOptions) {
         await saveChat(key, chat, { queue: [], pendingChoice: null });
         return { text: "Those are all the options in this search. You can pick one you have already seen, for example \"the first one\", or tell me a new area, unit type or budget.", listings: [] };
       }
-      await saveChat(key, chat, { queue, shown: [...chat.shown, nextId], current: nextId, pendingChoice: null, confirmedChoice: null });
+      await saveChat(key, chat, { queue, shown: [...chat.shown, nextId], current: nextId, pendingChoice: null, confirmedChoices: [] });
       return { text: "Want to see another option?", listings: [next], actions: ["show_another", "like_this"] };
     }
     const ordinal = PICK_ORDINAL.exec(said)?.[1]?.toLowerCase();
@@ -290,12 +291,13 @@ export function createEngine(options: EngineOptions) {
       const id = ordinal ? chat.shown[ORDINALS[ordinal]!] : chat.current;
       const listing = await currentFor(bot, id);
       if (!listing || !id) return { text: "I can only confirm an option I have shown you that is still available. Ask to see another option or start a new search.", listings: [] };
-      await saveChat(key, chat, { pendingChoice: id, confirmedChoice: null });
+      await saveChat(key, chat, { pendingChoice: id });
       return { text: `So you would like the ${describeChoice(listing)}. Is that right?`, listings: [], actions: ["yes_choice", "no_choice"] };
     }
     if (chat.pendingChoice && CONFIRM_CHOICE.test(said)) {
       const listing = await currentFor(bot, chat.pendingChoice);
-      await saveChat(key, chat, { pendingChoice: null, confirmedChoice: listing ? chat.pendingChoice : null });
+      const confirmed = chat.confirmedChoices ?? [];
+      await saveChat(key, chat, { pendingChoice: null, confirmedChoices: listing && !confirmed.some((id) => id.equals(chat.pendingChoice!)) ? [...confirmed, chat.pendingChoice] : confirmed });
       return listing
         ? { text: `Great, the ${listing.unitType} in ${listing.location}. Would you like to arrange a viewing? Tell me a day and time.`, listings: [] }
         : { text: `${listingFollowUp} Tell me what you would like to search for.`, listings: [] };
@@ -410,9 +412,9 @@ export function createEngine(options: EngineOptions) {
         const [first, ...rest] = shown;
         shown = [first!];
         await saveChat(chatKey, chat, {
-          queue: rest.map((l) => new ObjectId(l.id)), shown: [new ObjectId(first!.id)], current: new ObjectId(first!.id), pendingChoice: null, confirmedChoice: null,
+          queue: rest.map((l) => new ObjectId(l.id)), shown: [new ObjectId(first!.id)], current: new ObjectId(first!.id), pendingChoice: null, confirmedChoices: [],
         });
-        text = needsCurrentListing ? `${listingFollowUp} Here is the closest current alternative. Want to see another option?` : "Here is one option. Want to see another option?";
+        // The reply text keeps its grounded wording; the buttons offer the next option or this one.
         actions = ["show_another", "like_this"];
       } else if (needsConfirmation && !requestedViewing) {
         const current = chat?.current ? await currentFor(bot, chat.current) : null;

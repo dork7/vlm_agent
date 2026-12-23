@@ -138,13 +138,13 @@ async function promptPropertyAgentForLocation(store: AgentsStore, api: Pick<Api,
 }
 
 /** Confirmed Telegram viewings still waiting for a pin, oldest first; the Property Agent is prompted for one at a time. */
-const awaitingLocation = (botId: ObjectId) => ({ botId, "customer.channel": TELEGRAM_CHANNEL, state: "confirmed" as const, "delivery.location.status": { $ne: "sent" as const } });
+const awaitingLocation = (botId: ObjectId) => ({ botId, "customer.channel": TELEGRAM_CHANNEL, state: "confirmed" as const });
 
 /** Prompts for the oldest waiting location unless a prompt is already out. */
 async function promptNextLocation(store: AgentsStore, api: Pick<Api, "sendMessage">, bot: AgentBotDoc & { _id: ObjectId }, timezone: string, now: () => Date): Promise<void> {
   const waiting = await store.appointments.find(awaitingLocation(bot._id)).sort({ createdAt: 1, _id: 1 }).limit(20).toArray();
   if (waiting.some((a) => a.locationPromptMessageId !== null)) return;
-  const next = waiting.find((a) => canRetryNotice(a, "locationPrompt") || !a.delivery?.locationPrompt);
+  const next = waiting.find((a) => a.delivery?.location?.status !== "sent" && (canRetryNotice(a, "locationPrompt") || !a.delivery?.locationPrompt));
   if (next) await promptPropertyAgentForLocation(store, api, bot, next, timezone, now);
 }
 
@@ -156,9 +156,8 @@ async function sendReply(api: Pick<Api, "sendMessage" | "sendPhoto" | "sendMedia
     return;
   }
   await sendListingCards(api, chatId, reply.listings, datasetDir);
-  const keyboard = new InlineKeyboard();
-  for (const action of reply.actions) keyboard.text(CHAT_ACTION_LABELS[action], `choice:${action}`).row();
-  await api.sendMessage(chatId, reply.text, { reply_markup: keyboard });
+  const keyboard = new InlineKeyboard(reply.actions.map((action) => [InlineKeyboard.text(CHAT_ACTION_LABELS[action], `choice:${action}`)]));
+  await api.sendMessage(chatId, reply.text || "Want to see another option?", { reply_markup: keyboard });
 }
 
 async function sendDraftStep(api: Pick<Api, "sendMessage" | "sendPhoto" | "sendMediaGroup">, chatId: number, step: DraftStep, datasetDir: string): Promise<void> {

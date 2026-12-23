@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
 import { useMemoryMongo } from '../fakes/memory-mongo.ts';
-import { createAgentsStore, fixtureBot, fixtureDataset, fixtureDir, mapping } from './helpers.ts';
+import { createAgentsStore, fixtureBot, fixtureDataset, fixtureDir, mapping, confirmListings } from './helpers.ts';
 import { ensureAgentsIndexes } from '../../src/agents/types.ts';
 import { createEngine } from '../../src/agents/engine.ts';
 import { importDataset } from '../../src/agents/dataset.ts';
@@ -81,6 +81,7 @@ describe('Agent engine', () => {
       }
       expect(await store.appointments.countDocuments({ botId: bot._id })).toBe(0);
       action = call('book_appointment', { listing_id: String(current!._id), date: '2026-12-01', time: '12:00' });
+      await confirmListings(store, bot._id, 'telegram', 'booking', current!._id);
       await send('booking');
       expect(await store.appointments.findOne({ botId: bot._id })).toMatchObject({ listingId: current!._id, state: 'requested' });
     } finally { await f.cleanup(); }
@@ -147,6 +148,7 @@ describe('Agent engine', () => {
         if (tool) { results.push(JSON.parse(tool.content)); return { text: 'Please wait', toolCalls: [] }; }
         return { text: null, toolCalls: [call('book_appointment', { listing_id: String(listing._id), ...attempted[index++] })] };
       } });
+      await confirmListings(store, bot._id, 'telegram', '123', listing._id);
       for (let i = 0; i < 3; i++) await engine.handleMessage({ botId: bot._id, channel: 'telegram', chatId: '123', text: 'book' });
       expect(results[0]).toMatchObject({ ok: false });
       expect(results[1]).toMatchObject({ ok: false });
@@ -191,7 +193,7 @@ describe('Agent engine', () => {
       const reply = await engine.handleMessage({ botId: bot._id, channel: 'console', chatId: 'quote-mismatch', text: 'Show me listings.' });
 
       expect(reply.text).toContain('I can only quote the price and payment terms shown');
-      expect(reply.listings).toHaveLength(2);
+      expect(reply.listings).toHaveLength(1); // One option at a time (ticket 15).
       expect(reply.listings.find((listing) => listing.location === 'Downtown')?.priceText).toBe('AED 4,000');
       expect(reply.listings.find((listing) => listing.location === 'Downtown')?.payment).toBe('monthly');
     } finally { await f.cleanup(); }
@@ -319,6 +321,7 @@ describe('Agent engine', () => {
         return { text: null, toolCalls: [tool] };
       };
       const engine = createEngine({ store, llm, defaultTimezone: 'UTC', now });
+      await confirmListings(store, bot._id, 'console', 'viewing-reply', listing!._id);
       const reply = await engine.handleMessage({ botId: bot._id, channel: 'console', chatId: 'viewing-reply', text: question });
 
       expect(await store.appointments.countDocuments({ botId: bot._id, state: 'requested' })).toBe(1);
@@ -342,7 +345,7 @@ describe('Agent engine', () => {
         : { text: null, toolCalls: [call('search_listings', {})] };
       const engine = createEngine({ store, llm, defaultTimezone: 'UTC', now });
       const reply = await engine.handleMessage({ botId: bot._id, channel: 'console', chatId: 'compare-payment', text: 'What are the payment options for these listings?' });
-      expect(reply.listings).toHaveLength(2);
+      expect(reply.listings).toHaveLength(1); // One card at a time (ticket 15); the grounded comparison text is kept.
       expect(reply.text).toBe(text);
     } finally { await f.cleanup(); }
   });
@@ -630,7 +633,7 @@ describe('Agent engine', () => {
         return { text: 'The Downtown studio is AED 4,000 monthly.', toolCalls: [] };
       } });
       const send = (text: string) => engine.handleMessage({ botId: bot._id, channel: 'console', chatId: 'follow-up', text });
-      expect((await send('Show me options.')).listings).toHaveLength(2);
+      expect((await send('Show me options.')).listings).toHaveLength(1); // One option at a time (ticket 15).
       expect(await send('What was the studio price?')).toEqual({ text: 'The Downtown studio is AED 4,000 monthly.', listings: [] });
       await store.rows.updateOne({ datasetId: dataset._id, location: 'Downtown' }, { $set: { archived: true } });
       expect((await send('Can you repeat the price?')).text).toContain('I can only quote');
@@ -670,6 +673,7 @@ describe('Agent engine', () => {
           ? { text: JSON.parse(last.content).status, toolCalls: [] }
           : { text: null, toolCalls: [call('book_appointment', { listing_id: String(listing._id), date: '2026-12-01', time: '12:00' })] };
       } });
+      await confirmListings(store, bot._id, 'telegram', 'rebook', listing._id);
       const send = (requestId: string) => engine.handleMessage({ botId: bot._id, channel: 'telegram', chatId: 'rebook', text: 'Book this viewing.', requestId });
       expect((await send('31')).text).toBe('requested');
       expect((await send('32')).text).toBe('requested');
@@ -710,6 +714,7 @@ describe('Agent engine', () => {
           })) };
         },
       });
+      await confirmListings(store, bot._id, 'telegram', 'multi-book', marina._id, downtown._id);
       const send = () => engine.handleMessage({ botId: bot._id, channel: 'telegram', chatId: 'multi-book', text: 'Book all three viewings.', requestId: '45' });
       expect((await send()).text).toBe('requested, requested, requested');
       const appointments = await store.appointments.find({ botId: bot._id }).sort({ _id: 1 }).toArray();
@@ -745,6 +750,7 @@ describe('Agent engine', () => {
             : { text: null, toolCalls: [call('book_appointment', { listing_id: String(listing._id), date: '2026-12-01', time })] };
         },
       });
+      await confirmListings(store, bot._id, 'telegram', 'changed-time', listing._id);
       const send = () => engine.handleMessage({ botId: bot._id, channel: 'telegram', chatId: 'changed-time', text: 'Book this viewing.', requestId: '47' });
       const appointments = () => store.appointments.find({ botId: bot._id }).sort({ scheduledFor: 1 }).toArray();
 
@@ -786,6 +792,7 @@ describe('Agent engine', () => {
         await barrier;
         return { text: null, toolCalls: [call('book_appointment', { listing_id: String(listing._id), date: '2026-12-01', time: '12:00' })] };
       } });
+      for (const chatId of ['same-customer', 'different-customer']) await confirmListings(store, bot._id, 'telegram', chatId, listing._id);
       const send = (chatId: string) => engine.handleMessage({ botId: bot._id, channel: 'telegram', chatId, text: 'Book this viewing.', requestId: '46' });
 
       const replies = await Promise.all([send('same-customer'), send('same-customer')]);
@@ -794,6 +801,106 @@ describe('Agent engine', () => {
       expect(await store.appointments.countDocuments({ botId: bot._id })).toBe(1);
       await send('different-customer');
       expect(await store.appointments.countDocuments({ botId: bot._id })).toBe(2);
+    } finally { await f.cleanup(); }
+  });
+  it('shows one option at a time, confirms the choice, and refuses booking until it is confirmed', async () => {
+    const f = await fixtureDir();
+    try {
+      const store = createAgentsStore(database().db);
+      const dataset = await fixtureDataset(store, f.dir);
+      const bot = await fixtureBot(store, dataset._id, 77);
+      await store.rows.insertOne({ datasetId: dataset._id, index: 3, data: { area: 'Marina', type: '2BHK', rent: 'AED 6,500', photos: '', terms: 'yearly' }, location: 'Marina', unitType: '2BHK', price: 6500, images: [] });
+      let mode: 'search' | 'book' = 'search';
+      let bookId = '';
+      const results: any[] = [];
+      const engine = createEngine({ store, defaultTimezone: 'UTC', now, llm: async (r) => {
+        const last = r.messages.at(-1)!;
+        if (last.role === 'tool') { results.push(JSON.parse(last.content)); return { text: 'AED 999 invented', toolCalls: [] }; }
+        return { text: null, toolCalls: [mode === 'search' ? call('search_listings', { location: 'Marina' }) : call('book_appointment', { listing_id: bookId, date: '2026-12-01', time: '12:00' })] };
+      } });
+      const input = (text: string) => engine.handleMessage({ botId: bot._id, channel: 'telegram', chatId: '101', text });
+      const first = await input('Marina');
+      expect(first.listings).toHaveLength(1);
+      expect(first.actions).toEqual(['show_another', 'like_this']);
+      expect(first.text).not.toContain('999');
+      bookId = first.listings[0]!.id;
+      mode = 'book';
+      const refused = await input('book it');
+      expect(results.at(-1)).toMatchObject({ ok: false, needsConfirmation: true });
+      expect(refused.text).toContain('please confirm the Listing');
+      expect(await store.appointments.countDocuments({ botId: bot._id })).toBe(0);
+      const second = await input('No, keep looking');
+      expect(second.listings).toHaveLength(1);
+      expect(second.listings[0]!.id).not.toBe(first.listings[0]!.id);
+      const end = await input('Show another');
+      expect(end).toMatchObject({ listings: [], text: expect.stringContaining('all the options') });
+      const choice = await input('the first one');
+      expect(choice.actions).toEqual(['yes_choice', 'no_choice']);
+      expect(choice.text).toContain(first.listings[0]!.priceText);
+      expect(choice.text).toContain('yearly');
+      expect(await store.appointments.countDocuments({ botId: bot._id })).toBe(0);
+      expect((await input('Yes, that one')).text).toMatch(/viewing/);
+      const state = await store.chatStates.findOne({ botId: bot._id, chatId: '101' });
+      expect(state?.confirmedChoices.map(String)).toEqual([first.listings[0]!.id]);
+      bookId = second.listings[0]!.id;
+      await input('book the other one');
+      expect(results.at(-1)).toMatchObject({ ok: false, needsConfirmation: true });
+      bookId = first.listings[0]!.id;
+      await input('book it');
+      expect(results.at(-1)).toMatchObject({ ok: true, status: 'requested' });
+      expect(await store.appointments.countDocuments({ botId: bot._id })).toBe(1);
+      const history = await store.messages.find({ botId: bot._id, chatId: '101', role: 'bot' }).sort({ createdAt: 1 }).toArray();
+      expect(history.slice(0, 3).map((m) => m.listingIds.map(String))).toEqual([[first.listings[0]!.id], [], [second.listings[0]!.id]]);
+      await engine.resetChat(bot._id, 'telegram', '101');
+      expect(await store.chatStates.countDocuments({ botId: bot._id })).toBe(0);
+    } finally { await f.cleanup(); }
+  });
+  it('lets only the owning Customer request a reschedule and keeps the confirmed time until the Property Agent decides', async () => {
+    const f = await fixtureDir();
+    try {
+      const store = createAgentsStore(database().db);
+      const dataset = await fixtureDataset(store, f.dir);
+      const bot = await fixtureBot(store, dataset._id, 77);
+      const listing = (await store.rows.findOne({ datasetId: dataset._id }))!;
+      const scheduledFor = new Date('2026-12-01T12:00:00Z');
+      const id = (await store.appointments.insertOne({ botId: bot._id, listingId: listing._id, listingSummary: '2BHK in Marina', customer: { channel: 'telegram', chatId: '101', name: null }, scheduledFor, state: 'confirmed', agentNotifiedAt: now(), locationPromptMessageId: null, createdAt: now(), decidedAt: now(), locationSharedAt: null })).insertedId;
+      let date = '2026-12-02';
+      const results: any[] = [];
+      const requested: string[] = [];
+      const offered: string[][] = [];
+      const engine = createEngine({ store, defaultTimezone: 'UTC', now, hooks: { rescheduleRequested: async (a) => { requested.push(String(a._id)); } }, llm: async (r) => {
+        offered.push((r.tools ?? []).map((t) => t.function.name));
+        const last = r.messages.at(-1)!;
+        if (last.role === 'tool') { results.push(JSON.parse(last.content)); return { text: 'Done.', toolCalls: [] }; }
+        return { text: null, toolCalls: [call('request_reschedule', { appointment_id: String(id), date, time: '13:00' })] };
+      } });
+      const send = (chatId: string) => engine.handleMessage({ botId: bot._id, channel: 'telegram', chatId, text: 'Can we move it?' });
+      const stranger = await send('202');
+      expect(offered.at(-1)).not.toContain('request_reschedule');
+      expect(stranger.text).not.toContain('move the viewing was sent');
+      date = '2026-01-01';
+      expect((await send('101')).text).toContain("I couldn't request that change");
+      expect(results.at(-1)).toMatchObject({ ok: false });
+      date = '2026-12-02';
+      const ok = await send('101');
+      expect(results.at(-1)).toMatchObject({ ok: true, status: 'reschedule-requested' });
+      expect(ok.text).toContain('stands while the Property Agent reviews');
+      const pending = (await store.appointments.findOne({ _id: id }))!;
+      expect(pending).toMatchObject({ _id: id, listingId: listing._id, scheduledFor, state: 'reschedule-requested', previousAt: scheduledFor, requestedAt: new Date('2026-12-02T13:00:00Z'), stateBeforeReschedule: 'confirmed' });
+      expect(requested).toEqual([String(id)]);
+      expect(offered.at(-1)).toEqual(expect.arrayContaining(['search_listings', 'book_appointment']));
+      await send('101');
+      expect(offered.at(-1)).not.toContain('request_reschedule');
+      expect(requested).toHaveLength(1);
+      for (const state of ['requested', 'declined'] as const) {
+        await store.appointments.updateOne({ _id: id }, { $set: { state } });
+        await send('101');
+        expect(offered.at(-1)).not.toContain('request_reschedule');
+      }
+      await store.appointments.updateOne({ _id: id }, { $set: { state: 'location-shared' } });
+      await send('101');
+      expect(results.at(-1)).toMatchObject({ ok: true, status: 'reschedule-requested' });
+      expect((await store.appointments.findOne({ _id: id }))?.stateBeforeReschedule).toBe('location-shared');
     } finally { await f.cleanup(); }
   });
   it('keeps grammY out of the engine source', async () => {

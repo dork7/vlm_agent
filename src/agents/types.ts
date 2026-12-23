@@ -100,8 +100,8 @@ export type AgentChatStateDoc = {
   current: ObjectId | null;
   /** Listing the Customer picked and is being asked to confirm. */
   pendingChoice: ObjectId | null;
-  /** Listing the Customer confirmed; book_appointment accepts only this one. */
-  confirmedChoice: ObjectId | null;
+  /** Listings the Customer confirmed since the last search; book_appointment accepts only these. */
+  confirmedChoices: ObjectId[];
 };
 
 /** A Listing the Property Agent is adding in chat; nothing reaches the Dataset before Save (ticket 14). */

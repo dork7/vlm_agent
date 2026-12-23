@@ -97,7 +97,7 @@ describe('end to end with the sample bot', () => {
       // Customer searches on Telegram: reply text plus a card with the Dataset price.
       await tg.text(5001, '2 bed near marina');
       const reply = sent('sendMessage').filter((c) => c.payload.chat_id === 5001).at(-1)!;
-      expect(reply.payload.text).toContain('Want to see another option?');
+      expect(reply.payload.text).toContain('AED 9,800 / month');
       expect(reply.payload.reply_markup.inline_keyboard).toHaveLength(2);
       const cards = [...sent('sendMediaGroup'), ...sent('sendPhoto')];
       expect(cards.length).toBeGreaterThan(0);
