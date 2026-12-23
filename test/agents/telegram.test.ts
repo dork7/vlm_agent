@@ -3,6 +3,12 @@ import { Bot } from 'grammy';
 import { useMemoryMongo } from '../fakes/memory-mongo.ts';
 import { createAgentsStore, fixtureBot, fixtureDir } from './helpers.ts';
 import { createBotManager, installHandlers, notifyPropertyAgent, sendListingCards } from '../../src/agents/telegram.ts';
+import { requestReschedule } from '../../src/agents/appointments.ts';
+import { createEngine } from '../../src/agents/engine.ts';
+import { importDataset } from '../../src/agents/dataset.ts';
+import { readFile, readdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { fixtureDataset } from './helpers.ts';
 import { reconcileDelivery } from '../../src/agents/delivery.ts';
 import type { AppointmentDoc, AgentsStore } from '../../src/agents/types.ts';
 import { ObjectId } from 'mongodb';
@@ -32,7 +38,8 @@ function fakeTelegram() {
   const location = async (from: number, replyTo?: number) => bot.handleUpdate({ update_id: ++next, message: { message_id: next + 100, date: 0, chat: { id: from, type: 'private', first_name: 'Test' }, from: { id: from, is_bot: false, first_name: 'Test' }, location: { latitude: 25.1, longitude: 55.2 }, ...(replyTo ? { reply_to_message: { message_id: replyTo, date: 0, chat: { id: from, type: 'private' } } } : {}) } } as never);
   const callback = async (from: number, id: ObjectId, answer: 'yes' | 'no') => bot.handleUpdate({ update_id: ++next, callback_query: { id: String(next), from: { id: from, is_bot: false, first_name: 'Test' }, chat_instance: 'a', data: `appt:${id}:${answer}`, message: { message_id: 5, date: 0, chat: { id: from, type: 'private', first_name: 'Test' }, text: 'Request' } } } as never);
   const press = async (from: number, data: string) => bot.handleUpdate({ update_id: ++next, callback_query: { id: String(next), from: { id: from, is_bot: false, first_name: 'Test' }, chat_instance: 'a', data, message: { message_id: 6, date: 0, chat: { id: from, type: 'private', first_name: 'Test' }, text: 'Check this pin' } } } as never);
-  return { bot, calls, message, location, callback, press, failNext: (method: string) => failures.set(method, (failures.get(method) ?? 0) + 1), failAfter: (method: string, successfulCalls: number) => { skips.set(method, successfulCalls); failures.set(method, (failures.get(method) ?? 0) + 1); } };
+  const photo = async (from: number, fileId: string) => bot.handleUpdate({ update_id: ++next, message: { message_id: next + 100, date: 0, chat: { id: from, type: 'private', first_name: 'Test' }, from: { id: from, is_bot: false, first_name: 'Test' }, photo: [{ file_id: fileId, file_unique_id: fileId, width: 10, height: 10 }] } } as never);
+  return { bot, calls, message, location, callback, press, photo, failNext: (method: string) => failures.set(method, (failures.get(method) ?? 0) + 1), failAfter: (method: string, successfulCalls: number) => { skips.set(method, successfulCalls); failures.set(method, (failures.get(method) ?? 0) + 1); } };
 }
 /** Taps "Yes, share" under the pin the Property Agent just sent; the Customer gets a pin only after this (ticket 16). */
 async function sharePin(tg: ReturnType<typeof fakeTelegram>, store: AgentsStore, from: number, id: ObjectId) {
@@ -45,7 +52,8 @@ async function appointment(store: AgentsStore, botId: ObjectId, chatId: string):
   return (await store.appointments.insertOne(doc)).insertedId;
 }
 describe('Telegram adapter', () => {
-  const database = useMemoryMongo();
+  // Replica set: chat Listings are saved through the Dataset's inventory transaction.
+  const database = useMemoryMongo({ replicaSet: true });
   it('uses single-use expiring link codes', async () => {
     const f = await fixtureDir();
     try {
@@ -276,6 +284,206 @@ describe('Telegram adapter', () => {
       saved = await store.appointments.findOne({ _id: appointmentId });
       expect(saved?.delivery?.locationPrompt).toMatchObject({ status: 'sent', attempts: 2 });
       expect(saved?.locationPromptMessageId).toBeTypeOf('number');
+    } finally { await f.cleanup(); }
+  });
+  it('shows both times to the Property Agent and keeps the confirmed time until a current reschedule button is pressed', async () => {
+    const f = await fixtureDir();
+    try {
+      const store = createAgentsStore(database().db), doc = await fixtureBot(store, null, 77);
+      const id = await appointment(store, doc._id, '303');
+      const tg = fakeTelegram();
+      const manager = createBotManager({ store, datasetDir: f.dir, defaultTimezone: 'UTC', now, engine: { handleMessage: async () => ({ text: '', listings: [] }) }, createBot: () => tg.bot, launch: async () => {} });
+      await manager.start(doc._id);
+      await tg.callback(77, id, 'yes');
+      const original = (await store.appointments.findOne({ _id: id }))!;
+      expect(original.state).toBe('confirmed');
+
+      const first = await requestReschedule(store, id, new Date('2026-12-02T15:00:00Z'));
+      expect(first.ok).toBe(true);
+      const staleToken = (await store.appointments.findOne({ _id: id }))!.rescheduleToken!;
+      // The bot was running, but the notice also goes out from deliverPending after a restart.
+      await manager.deliverPending(doc._id);
+      const notice = tg.calls.filter((c) => c.method === 'sendMessage' && c.payload.chat_id === 77 && c.payload.text.startsWith('Reschedule request')).at(-1)!;
+      expect(notice.payload.text).toContain('Previous: ');
+      expect(notice.payload.text).toContain('New: ');
+      expect(notice.payload.reply_markup.inline_keyboard[0].map((b: any) => b.callback_data)).toEqual([`resched:${id}:${staleToken}:yes`, `resched:${id}:${staleToken}:no`]);
+      expect((await store.appointments.findOne({ _id: id }))?.delivery?.reschedule).toMatchObject({ status: 'sent', attempts: 1 });
+
+      // Declining keeps the old time and returns to the earlier state.
+      await tg.press(88, `resched:${id}:${staleToken}:no`);
+      expect((await store.appointments.findOne({ _id: id }))?.state).toBe('reschedule-requested');
+      await tg.press(77, `resched:${id}:${staleToken}:no`);
+      let saved = (await store.appointments.findOne({ _id: id }))!;
+      expect(saved).toMatchObject({ _id: id, listingId: original.listingId, state: 'confirmed', scheduledFor: original.scheduledFor, requestedAt: null, rescheduleToken: null });
+      expect(saved.timeHistory).toEqual([expect.objectContaining({ previousAt: original.scheduledFor, requestedAt: new Date('2026-12-02T15:00:00Z'), accepted: false })]);
+      expect(tg.calls.filter((c) => c.method === 'sendMessage' && c.payload.chat_id === 303).at(-1)?.payload.text).toContain('still stands');
+
+      // A second request gets a new token; the earlier button cannot decide it, and the time is unchanged until Confirm.
+      expect((await requestReschedule(store, id, new Date('2026-12-03T09:00:00Z'))).ok).toBe(true);
+      await manager.notifyAppointment((await store.appointments.findOne({ _id: id }))! as AppointmentDoc & { _id: ObjectId }, doc);
+      const token = (await store.appointments.findOne({ _id: id }))!.rescheduleToken!;
+      expect(token).not.toBe(staleToken);
+      await tg.press(77, `resched:${id}:${staleToken}:yes`);
+      saved = (await store.appointments.findOne({ _id: id }))!;
+      expect(saved).toMatchObject({ state: 'reschedule-requested', scheduledFor: original.scheduledFor });
+      await tg.press(77, `resched:${id}:${token}:yes`);
+      await tg.press(77, `resched:${id}:${token}:yes`);
+      saved = (await store.appointments.findOne({ _id: id }))!;
+      expect(saved).toMatchObject({ _id: id, listingId: original.listingId, state: 'confirmed', scheduledFor: new Date('2026-12-03T09:00:00Z') });
+      expect(saved.timeHistory).toHaveLength(2);
+      expect(saved.delivery?.rescheduleDecision).toMatchObject({ status: 'sent', attempts: 1 });
+      const customer = tg.calls.filter((c) => c.method === 'sendMessage' && c.payload.chat_id === 303).map((c) => c.payload.text);
+      expect(customer.filter((t: string) => t.includes('has been moved'))).toHaveLength(1);
+      // The original appointment confirmation never named the requested time.
+      expect(customer.filter((t: string) => t.includes('is confirmed'))).toHaveLength(1);
+    } finally { await f.cleanup(); }
+  });
+  it('does not relay a pin while a reschedule is pending and ignores reschedule requests that are not confirmed', async () => {
+    const f = await fixtureDir();
+    try {
+      const store = createAgentsStore(database().db), doc = await fixtureBot(store, null, 77);
+      const id = await appointment(store, doc._id, '404');
+      expect(await requestReschedule(store, id, new Date('2026-12-05T10:00:00Z'))).toMatchObject({ ok: false, reason: 'invalid', current: 'requested' });
+      const tg = fakeTelegram();
+      installHandlers(tg.bot, { store, botId: doc._id, datasetDir: f.dir, timezone: 'UTC', now, engine: { handleMessage: async () => ({ text: '', listings: [] }) } });
+      await tg.callback(77, id, 'yes');
+      expect((await requestReschedule(store, id, new Date('2026-12-05T10:00:00Z'))).ok).toBe(true);
+      await tg.location(77);
+      expect((await store.appointments.findOne({ _id: id }))?.pendingLocation ?? null).toBeNull();
+      expect(tg.calls.filter((c) => c.method === 'sendLocation')).toHaveLength(0);
+    } finally { await f.cleanup(); }
+  });
+  it('offers a Share location button, prompts for one viewing at a time and lets the agent resend a pin', async () => {
+    const f = await fixtureDir();
+    try {
+      const store = createAgentsStore(database().db), doc = await fixtureBot(store, null, 77);
+      const first = await appointment(store, doc._id, '501');
+      const second = await appointment(store, doc._id, '502');
+      const tg = fakeTelegram();
+      installHandlers(tg.bot, { store, botId: doc._id, datasetDir: f.dir, timezone: 'UTC', now, engine: { handleMessage: async () => ({ text: '', listings: [] }) } });
+      const prompts = () => tg.calls.filter((c) => c.method === 'sendMessage' && c.payload.chat_id === 77 && c.payload.reply_markup?.keyboard);
+      await tg.callback(77, first, 'yes');
+      await tg.callback(77, second, 'yes');
+      expect(prompts()).toHaveLength(1);
+      expect(prompts()[0]!.payload.reply_markup.keyboard[0][0]).toMatchObject({ text: '📍 Share location', request_location: true });
+      expect(prompts()[0]!.payload.text).toContain('Studio for 501');
+      expect((await store.appointments.findOne({ _id: second }))?.locationPromptMessageId).toBeNull();
+
+      // A Share location tap has no reply: it goes to the viewing that was prompted, and is echoed first.
+      await tg.location(77);
+      const echo = tg.calls.filter((c) => c.method === 'sendMessage' && c.payload.chat_id === 77).at(-1)!;
+      expect(echo.payload.text).toContain('Studio for 501');
+      expect(echo.payload.text).toContain('https://maps.google.com/?q=25.1,55.2');
+      const token = (await store.appointments.findOne({ _id: first }))!.pendingLocation!.token;
+      await tg.press(88, `loc:${first}:${token}:yes`);
+      await tg.press(77, `loc:${first}:${token}:again`);
+      expect(tg.calls.filter((c) => c.method === 'sendLocation')).toHaveLength(0);
+      expect(prompts()).toHaveLength(2);
+      await tg.press(77, `loc:${first}:${token}:yes`);
+      expect(tg.calls.filter((c) => c.method === 'sendLocation')).toHaveLength(0);
+
+      await tg.location(77);
+      await sharePin(tg, store, 77, first);
+      expect((await store.appointments.findOne({ _id: first }))?.state).toBe('location-shared');
+      expect(tg.calls.filter((c) => c.method === 'sendLocation').map((c) => c.payload.chat_id)).toEqual([501]);
+      expect(tg.calls.some((c) => c.method === 'sendMessage' && c.payload.chat_id === 77 && c.payload.reply_markup?.remove_keyboard)).toBe(true);
+      // The next waiting viewing is prompted only now.
+      expect(prompts().at(-1)!.payload.text).toContain('Studio for 502');
+      const secondPrompt = (await store.appointments.findOne({ _id: second }))!.locationPromptMessageId!;
+      await tg.location(77, secondPrompt);
+      await sharePin(tg, store, 77, second);
+      expect(tg.calls.filter((c) => c.method === 'sendLocation').map((c) => c.payload.chat_id)).toEqual([501, 502]);
+      // A pin for an already shared viewing is not relayed.
+      await tg.location(77, secondPrompt);
+      expect(tg.calls.filter((c) => c.method === 'sendLocation')).toHaveLength(2);
+    } finally { await f.cleanup(); }
+  });
+  it('lets only the linked Property Agent add a Listing in chat and saves it only after Save', async () => {
+    const f = await fixtureDir();
+    try {
+      const store = createAgentsStore(database().db);
+      const dataset = await fixtureDataset(store, f.dir);
+      const doc = await fixtureBot(store, dataset._id, 77);
+      const tg = fakeTelegram();
+      const jpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+      const handled: string[] = [];
+      installHandlers(tg.bot, { store, botId: doc._id, datasetDir: f.dir, timezone: 'UTC', now, downloadPhoto: async (fileId) => fileId === 'not-a-photo' ? new Uint8Array([1, 2, 3, 4]) : jpeg,
+        engine: { handleMessage: async ({ text }) => { handled.push(text); return { text: 'engine', listings: [] }; } } });
+      const rows = () => store.rows.countDocuments({ datasetId: dataset._id });
+      const before = await rows();
+      const last = (chat: number) => tg.calls.filter((c) => c.method === 'sendMessage' && c.payload.chat_id === chat).at(-1)?.payload.text as string;
+
+      await tg.message(88, '/addproperty');
+      expect(last(88)).toContain('only available');
+      await tg.photo(88, 'p1');
+      expect(await store.listingDrafts.countDocuments({})).toBe(0);
+
+      await tg.message(77, '/addproperty');
+      expect(last(77)).toContain('Enter area');
+      await tg.message(77, 'JVC');
+      await tg.message(77, 'penthouse');
+      expect(last(77)).toContain('unit type');
+      await tg.message(77, 'studio');
+      await tg.message(77, 'free');
+      expect(last(77)).toContain('positive rent');
+      await tg.message(77, 'AED 7,000 / month');
+      expect(last(77)).toContain('Enter terms');
+      await tg.message(77, '/skip');
+      expect(last(77)).toContain('required');
+      await tg.message(77, 'monthly');
+      expect(last(77)).toContain('photos');
+      // The draft survives a restart: a new handler instance resumes it.
+      const resumed = fakeTelegram();
+      installHandlers(resumed.bot, { store, botId: doc._id, datasetDir: f.dir, timezone: 'UTC', now, downloadPhoto: async () => jpeg, engine: { handleMessage: async () => ({ text: '', listings: [] }) } });
+      await resumed.message(77, '/addproperty');
+      expect(resumed.calls.filter((c) => c.method === 'sendMessage').map((c) => c.payload.text).join('\n')).toContain('Resuming');
+      await tg.message(77, '/done');
+      expect(last(77)).toContain('at least one photo');
+      await tg.photo(77, 'not-a-photo');
+      expect(last(77)).toContain("doesn't look like a photo");
+      await tg.photo(77, 'p1');
+      expect(last(77)).toContain('Photo 1 saved');
+      const draft = (await store.listingDrafts.findOne({ botId: doc._id }))!;
+      expect(draft.images).toHaveLength(1);
+      expect(await readFile(join(f.dir, draft.images[0]!))).toEqual(Buffer.from(jpeg));
+      await tg.message(77, '/done');
+      expect(last(77)).toContain('how customers will see');
+      expect(tg.calls.some((c) => c.method === 'sendPhoto' && c.payload.chat_id === 77 && c.payload.caption.includes('AED 7,000 / month'))).toBe(true);
+      expect(await rows()).toBe(before);
+
+      await tg.press(77, 'draft:edit');
+      await tg.message(77, 'rent');
+      await tg.message(77, 'AED 7,500 / month');
+      expect(last(77)).toContain('how customers will see');
+      await tg.press(88, 'draft:save');
+      expect(await rows()).toBe(before);
+      await tg.press(77, 'draft:save');
+      expect(await rows()).toBe(before + 1);
+      expect(await store.listingDrafts.countDocuments({})).toBe(0);
+      const saved = (await store.rows.findOne({ datasetId: dataset._id, source: 'chat' }))!;
+      expect(saved).toMatchObject({ location: 'JVC', unitType: 'studio', price: 7500, workspaceManaged: true, images: draft.images, data: { rent: 'AED 7,500 / month', terms: 'monthly', photos: draft.images[0] } });
+      expect(handled).toEqual([]);
+
+      // Customers find it at once, and a re-import keeps it.
+      const engine = createEngine({ store, defaultTimezone: 'UTC', now, llm: async (r) => r.messages.at(-1)?.role === 'tool' ? { text: 'Here it is.', toolCalls: [] } : { text: null, toolCalls: [{ id: 'c', name: 'search_listings', arguments: JSON.stringify({ location: 'JVC' }) }] } });
+      const found = await engine.handleMessage({ botId: doc._id, channel: 'telegram', chatId: '600', text: 'JVC studio' });
+      expect(found.listings.map((l) => l.id)).toEqual([String(saved._id)]);
+      expect(found.listings[0]!.priceText).toBe('AED 7,500 / month');
+      await importDataset({ store, datasetDir: f.dir, sourceFile: dataset.sourceFile, datasetId: dataset._id });
+      expect(await store.rows.findOne({ _id: saved._id })).toMatchObject({ source: 'chat', location: 'JVC' });
+
+      // Cancelling a half-finished draft writes nothing and removes its photos.
+      await tg.message(77, 'add a new listing');
+      for (const answer of ['Marina', '1BHK', '9000', 'yearly']) await tg.message(77, answer);
+      await tg.photo(77, 'p2');
+      const pending = (await store.listingDrafts.findOne({ botId: doc._id }))!;
+      await tg.message(77, '/cancel');
+      expect(await store.listingDrafts.countDocuments({})).toBe(0);
+      expect(await rows()).toBe(before + 1);
+      expect(await readdir(join(f.dir, 'images'))).not.toContain(pending.images[0]!.slice('images/'.length));
+      // Ordinary messages from the Property Agent still reach the engine.
+      await tg.message(77, 'hello');
+      expect(handled).toEqual(['hello']);
     } finally { await f.cleanup(); }
   });
 });

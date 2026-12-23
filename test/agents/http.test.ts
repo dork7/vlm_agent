@@ -118,4 +118,28 @@ describe('Agents console HTTP', () => {
     expect((await post(url(bot._id), body)).headers.location).toContain('delivery=reconciled');
     expect((await store().appointments.findOne({ _id: insertedId }))?.delivery?.location?.status).toBe('sent');
   });
+  it('shows chat Listings, the requested new time and reschedule notices in the console, and clears chat state with a bot', async () => {
+    await user();
+    const dataset = await fixtureDataset(store(), dir, 'chat-preview.csv');
+    await store().rows.insertOne({ datasetId: dataset._id, index: 0, data: { area: 'JVC', type: 'studio', rent: 'AED 7,000', photos: 'images/chat-1.jpg', terms: 'monthly' }, location: 'JVC', unitType: 'studio', price: 7000, images: ['images/chat-1.jpg'], workspaceManaged: true, source: 'chat' });
+    const datasetPage = await get(`/agents/datasets/${dataset._id}`);
+    expect(datasetPage.body).toContain('Added in chat (1)');
+    expect(datasetPage.body).toContain('JVC');
+    const bot = await fixtureBot(store(), dataset._id, 77);
+    const pending = { status: 'pending' as const, attempts: 0, lastAttemptAt: null, deliveredAt: null, error: null };
+    await store().appointments.insertOne({ botId: bot._id, listingId: bot._id, listingSummary: 'JVC studio', customer: { channel: 'telegram', chatId: '101', name: null }, scheduledFor: new Date('2026-12-01T12:00:00Z'), previousAt: new Date('2026-12-01T12:00:00Z'), requestedAt: new Date('2026-12-02T13:00:00Z'), rescheduleToken: 'abcdefabcdef', stateBeforeReschedule: 'confirmed', state: 'reschedule-requested', agentNotifiedAt: new Date(), locationPromptMessageId: null, createdAt: new Date(), decidedAt: new Date(), locationSharedAt: null, delivery: { reschedule: { ...pending, status: 'failed', attempts: 1 }, rescheduleDecision: pending } });
+    const page = (await get(`/agents/bots/${bot._id}/appointments?state=reschedule-requested`)).body;
+    expect(page).toContain('JVC studio');
+    expect(page).toContain('Requested new time');
+    expect(page).toContain('Agent reschedule notice: failed');
+    expect(page).toContain('Customer reschedule notice: pending');
+    await store().appointments.insertOne({ botId: bot._id, listingId: bot._id, listingSummary: 'Plain viewing', customer: { channel: 'telegram', chatId: '102', name: null }, scheduledFor: new Date('2026-12-01T12:00:00Z'), state: 'confirmed', agentNotifiedAt: new Date(), locationPromptMessageId: null, createdAt: new Date(), decidedAt: new Date(), locationSharedAt: null });
+    const all = (await get(`/agents/bots/${bot._id}/appointments`)).body;
+    expect(all.split('Agent reschedule notice').length - 1).toBe(1);
+    await store().chatStates.insertOne({ botId: bot._id, channel: 'telegram', chatId: '101', queue: [], shown: [], current: null, pendingChoice: null, confirmedChoices: [] });
+    await store().listingDrafts.insertOne({ botId: bot._id, agentId: 77, datasetId: dataset._id, fieldIndex: 0, data: {}, images: [], stage: 'fields' });
+    expect((await post(`/agents/bots/${bot._id}/delete`, {})).statusCode).toBe(303);
+    expect(await store().chatStates.countDocuments({ botId: bot._id })).toBe(0);
+    expect(await store().listingDrafts.countDocuments({ botId: bot._id })).toBe(0);
+  });
 });
