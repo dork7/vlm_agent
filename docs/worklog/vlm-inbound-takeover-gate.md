@@ -11,3 +11,10 @@ Parent: #35. Builds the local verification seam described in [inbound-takeover.m
 - Config: `TAKEOVER_ACK_MINUTES` (default 5). `main.ts` runs escalation every 30 seconds.
 - Tests: `test/agents/takeover.test.ts` (6), plus HTTP and config cases. Typecheck passed. All 48 test files passed when run one at a time (815 tests).
 - Open: the deadline value and after-hours policy are the owner's decision on #35. No Customer reminders exist in Agent Bots yet, so a future reminder path must call `takeover.isGated`.
+
+## 2026-12-24, review fixes
+
+- Review of `7500c20` found four Telegram replies that ran outside the gate: a bad `/link` code, the `/addproperty` or "add a new property" draft refusal, the photo refusal, and the location refusal. A non-agent sender in a gated chat now gets none of these. A text goes to the engine, which logs it and still records an opt-out. A photo or location is logged as `[Photo]` or `[Location]`. A valid link code and the Property Agent's own drafts and pins are unaffected.
+- Triggers: H1 now catches "Can the agent call me tomorrow?" and "Can I speak to the owner?". H4 now catches "Please stop sending me listings". "Don't text me, call me" is now a request for a person, not an opt-out.
+- Docs: escalation happens once per request; the app checks every 30 seconds.
+- Typecheck passed. All 48 test files passed one at a time (821 tests).

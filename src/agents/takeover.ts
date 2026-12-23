@@ -9,11 +9,15 @@ export type TakeoverTrigger = "human-request" | "opt-out";
 
 const OPT_OUT = [
   /^\s*(stop|unsubscribe|opt[- ]?out)[.!]*\s*$/i,
-  /\bstop (messaging|texting|contacting|sending( me)? (messages|texts)|writing to)( me)?\b/i,
-  /\b(do not|don'?t) (message|text|contact|write to) me\b/i,
+  /\bstop (messaging|texting|contacting|writing to)( me)?\b/i,
+  /\bstop sending (me|messages|texts|listings|offers|these|this|anything)\b/i,
+  /\b(do not|don'?t) (contact|bother) me\b/i,
   /\b(unsubscribe|opt me out|opt[- ]out|remove me from (your|this) list|leave me alone)\b/i,
 ];
-const PERSON = String.raw`(a |an |some |your )?(real |actual )?(person|human|someone|somebody|agent|broker|staff member)`;
+/** "Don't text me" alone is an opt-out, but "don't text me, call me" asks to switch to a call. */
+const NO_TEXTS = /\b(do not|don'?t) (message|text|write to) me\b/i;
+const CALL_ME = /\b(call|phone|ring) me\b/i;
+const PERSON = String.raw`(a |an |some |your |the )?(real |actual )?(person|human|someone|somebody|agent|broker|staff member|owner|landlord|manager)`;
 const HUMAN_REQUEST = [
   new RegExp(String.raw`\b(can|could|would|will|may) ${PERSON}\b.*\b(call|phone|ring|contact|speak|talk)\b`, "i"),
   new RegExp(String.raw`\b(speak|talk|chat) (to|with) ${PERSON}\b`, "i"),
@@ -24,6 +28,7 @@ const HUMAN_REQUEST = [
 /** H1 (a person should call) and H4 (stop messaging) triggers from docs/market/inbound-takeover.md. Opt-out wins. */
 export function detectTakeoverTrigger(text: string): TakeoverTrigger | null {
   if (OPT_OUT.some((pattern) => pattern.test(text))) return "opt-out";
+  if (NO_TEXTS.test(text)) return CALL_ME.test(text) ? "human-request" : "opt-out";
   if (HUMAN_REQUEST.some((pattern) => pattern.test(text))) return "human-request";
   return null;
 }

@@ -220,17 +220,20 @@ export function installHandlers(bot: Bot, ctx: HandlerContext): void {
     const current = await freshBot();
     if (!current) return;
     const code = (link?.[1] ?? text).toUpperCase();
+    const isAgent = !!from && current.propertyAgent.telegramId !== null && current.propertyAgent.telegramId === from.id;
+    // #67: a Customer chat under takeover gets no automated reply of any kind, including link and draft refusals.
+    const gated = !isAgent && await takeover.isGated(telegramChat(botId, c.chat.id));
     if (from && current.propertyAgent.linkCode && (link || code === current.propertyAgent.linkCode)) {
       const linked = await store.bots.findOneAndUpdate(
         { _id: botId, "propertyAgent.linkCode": code, "propertyAgent.linkCodeExpiresAt": { $gt: now() } },
         { $set: { "propertyAgent.telegramId": from.id, "propertyAgent.name": [from.first_name, from.last_name].filter(Boolean).join(" ") || null, "propertyAgent.linkCode": null, "propertyAgent.linkCodeExpiresAt": null } },
       );
-      await c.reply(linked ? "You are now the Property Agent for this bot. I will send you viewing requests here." : "That code is invalid or has expired. Ask the operator for a new one.");
-      return;
-    }
-    if (link) { await c.reply("That code is invalid or has expired. Ask the operator for a new one."); return; }
+      if (linked) { await c.reply("You are now the Property Agent for this bot. I will send you viewing requests here."); return; }
+      if (!gated) { await c.reply("That code is invalid or has expired. Ask the operator for a new one."); return; }
+    } else if (link && !gated) { await c.reply("That code is invalid or has expired. Ask the operator for a new one."); return; }
+    // The engine stores the message, records any opt-out and sends nothing while the chat is gated.
+    if (gated) { await answerEngine(c, c.chat.id, text, String(c.message.message_id), customerName(from)); return; }
 
-    const isAgent = !!from && current.propertyAgent.telegramId !== null && current.propertyAgent.telegramId === from.id;
     const takeoverCommand = TAKEOVER_COMMAND.exec(text);
     const resumeCommand = RESUME_COMMAND.exec(text);
     if (isAgent && from && (takeoverCommand || resumeCommand)) {
@@ -250,6 +253,15 @@ export function installHandlers(bot: Bot, ctx: HandlerContext): void {
 
     await answerEngine(c, c.chat.id, text === "/start" ? "Hi" : text, String(c.message.message_id), customerName(from));
   });
+
+  /** For a non-agent sender in a gated chat: logs the inbound message for Chat Logs and reports that nothing may be sent. */
+  async function storeIfGated(current: AgentBotDoc, fromId: number, chatId: number, text: string): Promise<boolean> {
+    if (current.propertyAgent.telegramId !== null && current.propertyAgent.telegramId === fromId) return false;
+    const key = telegramChat(botId, chatId);
+    if (!(await takeover.isGated(key))) return false;
+    await store.messages.insertOne({ ...key, role: "customer", text, listingIds: [], createdAt: now() });
+    return true;
+  }
 
   function propertyAgentActor(current: AgentBotDoc, telegramId: number): TakeoverActor {
     return { kind: "property-agent", id: String(telegramId), name: current.propertyAgent.name ?? `Property Agent ${telegramId}`, admin: false };
@@ -279,6 +291,7 @@ export function installHandlers(bot: Bot, ctx: HandlerContext): void {
     if (!current) return;
     const photo = c.message.photo.at(-1);
     if (!photo) return;
+    if (await storeIfGated(current, c.from.id, c.chat.id, `[Photo]${c.message.caption ? ` ${c.message.caption}` : ""}`)) return;
     const steps = await serial(`draft:${c.from.id}`, () => drafts.handlePhoto(current, c.from.id, photo.file_id, c.api));
     for (const step of steps) await sendDraftStep(c.api, c.from.id, step, datasetDir);
   });
@@ -417,6 +430,7 @@ export function installHandlers(bot: Bot, ctx: HandlerContext): void {
   bot.on("message:location", async (c) => {
     if (!active()) return;
     const current = await freshBot();
+    if (current && await storeIfGated(current, c.from.id, c.chat.id, "[Location]")) return;
     if (!current || current.propertyAgent.telegramId === null || current.propertyAgent.telegramId !== c.from.id) {
       await c.reply("Thanks, but I can only use locations from the Property Agent.");
       return;

@@ -43,6 +43,7 @@ function fakeTransport() {
     toAgent: () => calls.filter((c) => String(c.payload?.chat_id) === String(AGENT_ID)),
     message: (id: number, text: string) => bot.handleUpdate({ update_id: ++next, message: { message_id: ++next, date: 0, chat: chat(id), from: from(id), text } } as never),
     press: (id: number, data: string) => bot.handleUpdate({ update_id: ++next, callback_query: { id: String(++next), from: from(id), chat_instance: 'a', data, message: { message_id: 6, date: 0, chat: chat(id), text: 'Button' } } } as never),
+    photo: (id: number, fileId: string, caption?: string) => bot.handleUpdate({ update_id: ++next, message: { message_id: ++next, date: 0, chat: chat(id), from: from(id), photo: [{ file_id: fileId, file_unique_id: fileId, width: 10, height: 10 }], ...(caption ? { caption } : {}) } } as never),
     location: (id: number) => bot.handleUpdate({ update_id: ++next, message: { message_id: ++next, date: 0, chat: chat(id), from: from(id), location: { latitude: 25.1, longitude: 55.2 } } } as never),
   };
 }
@@ -96,13 +97,13 @@ async function setup(store: AgentsStore, datasetDir: string, datasetId: ObjectId
 
 describe('takeover triggers', () => {
   it('detects H1 requests for a person and H4 opt-outs without catching ordinary chat', () => {
-    for (const text of ['Can a person call me?', 'could someone call me please', 'I want to speak to a human', 'Can I talk to a real agent?', 'please have an agent call me', 'Call me back please']) {
+    for (const text of ['Can a person call me?', 'could someone call me please', 'I want to speak to a human', 'Can I talk to a real agent?', 'please have an agent call me', 'Call me back please', 'Can the agent call me tomorrow?', 'Can I speak to the owner?', "Don't text me, call me", 'do not message me, phone me tomorrow']) {
       expect(detectTakeoverTrigger(text), text).toBe('human-request');
     }
-    for (const text of ['Stop messaging me', 'STOP', 'please stop texting me', "Don't contact me again", 'unsubscribe', 'Leave me alone. Can a person call me?']) {
+    for (const text of ['Stop messaging me', 'STOP', 'please stop texting me', "Don't contact me again", 'unsubscribe', 'Leave me alone. Can a person call me?', 'Please stop sending me listings', 'stop sending listings', "Don't text me"]) {
       expect(detectTakeoverTrigger(text), text).toBe('opt-out');
     }
-    for (const text of ['2 bed in Marina', 'Show another', 'I like this one', 'Is there a bus stop nearby?', 'Can I see it tomorrow at 10?', 'What does the agent fee cover?']) {
+    for (const text of ['2 bed in Marina', 'Show another', 'I like this one', 'Is there a bus stop nearby?', 'Can I see it tomorrow at 10?', 'What does the agent fee cover?', 'Can the owner lower the rent?', 'Does the price stop at 5000?']) {
       expect(detectTakeoverTrigger(text), text).toBeNull();
     }
   });
@@ -314,6 +315,50 @@ describe('conversation-level human takeover', () => {
       await t.tg.message(AGENT_ID, `/resume ${CUSTOMER} 0 too early`);
       expect(t.tg.toAgent().at(-1)!.payload.text).toContain('changed since revision 0');
       expect(t.tg.toCustomer()).toEqual([]);
+    } finally { await f.cleanup(); }
+  });
+
+  type Tg = ReturnType<typeof fakeTransport>;
+  const gatedPaths: Array<[string, (tg: Tg) => Promise<unknown>, string]> = [
+    ['a /link with a bad code', (tg) => tg.message(CUSTOMER, '/link WRONG1'), '/link WRONG1'],
+    ['/addproperty', (tg) => tg.message(CUSTOMER, '/addproperty'), '/addproperty'],
+    ['"add a new property"', (tg) => tg.message(CUSTOMER, 'add a new property'), 'add a new property'],
+    ['a photo', (tg) => tg.photo(CUSTOMER, 'synthetic-photo', 'Is this the building?'), '[Photo] Is this the building?'],
+    ['a location', (tg) => tg.location(CUSTOMER), '[Location]'],
+  ];
+  it.each(gatedPaths)('sends nothing to a gated Customer for %s and logs it in Chat Logs', async (_name, send, logged) => {
+    const f = await fixtureDir();
+    try {
+      const store = createAgentsStore(database().db);
+      const dataset = await fixtureDataset(store, f.dir);
+      const t = await setup(store, f.dir, dataset._id);
+      await store.bots.updateOne({ _id: t.doc._id }, { $set: { 'propertyAgent.linkCode': 'GOOD12', 'propertyAgent.linkCodeExpiresAt': new Date('2026-11-28T10:15:00Z') } });
+      // Ungated, the path answers the Customer: that reply is what the gate must stop.
+      await send(t.tg);
+      expect(t.tg.toCustomer().filter((c) => c.method === 'sendMessage')).toHaveLength(1);
+      await store.messages.deleteMany({});
+      const before = t.tg.toCustomer().length;
+
+      expect((await t.takeover.claim(t.key, A1)).ok).toBe(true);
+      await send(t.tg);
+      expect(t.tg.toCustomer()).toHaveLength(before);
+      expect(t.model.calls()).toBe(0);
+      expect((await t.logs()).map((m) => [m.role, m.text])).toEqual([['customer', logged]]);
+    } finally { await f.cleanup(); }
+  });
+
+  it('still records an opt-out from a gated chat and leaves the Property Agent\'s own draft commands ungated', async () => {
+    const f = await fixtureDir();
+    try {
+      const store = createAgentsStore(database().db);
+      const dataset = await fixtureDataset(store, f.dir);
+      const t = await setup(store, f.dir, dataset._id);
+      expect((await t.takeover.claim(t.key, A1)).ok).toBe(true);
+      await t.tg.message(CUSTOMER, 'Stop messaging me');
+      expect((await t.takeover.get(t.key))!.suppression).toMatchObject({ text: 'Stop messaging me' });
+      expect(t.tg.toCustomer()).toEqual([]);
+      await t.tg.message(AGENT_ID, '/addproperty');
+      expect(t.tg.toAgent().map((c) => c.payload.text)).toContain("Let's add a Listing. I'll ask for each detail in turn.");
     } finally { await f.cleanup(); }
   });
 });
