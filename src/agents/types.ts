@@ -163,6 +163,9 @@ export type AppointmentDoc = {
   pendingLocation?: { latitude: number; longitude: number; token: string } | null;
 };
 
+/** Opaque CRM handoff references for a customer or agent, so their raw IDs never leave the app (#69). */
+export type CrmRefDoc = { kind: "cust" | "agent"; key: string; ref: string; createdAt: Date };
+
 export type AgentsStore = {
   db: Db;
   datasets: Collection<DatasetDoc>;
@@ -172,6 +175,7 @@ export type AgentsStore = {
   chatStates: Collection<AgentChatStateDoc>;
   listingDrafts: Collection<ListingDraftDoc>;
   appointments: Collection<AppointmentDoc>;
+  crmRefs: Collection<CrmRefDoc>;
 };
 
 export function createAgentsStore(db: Db): AgentsStore {
@@ -184,6 +188,7 @@ export function createAgentsStore(db: Db): AgentsStore {
     chatStates: db.collection<AgentChatStateDoc>("agentChatStates"),
     listingDrafts: db.collection<ListingDraftDoc>("agentListingDrafts"),
     appointments: db.collection<AppointmentDoc>("appointments"),
+    crmRefs: db.collection<CrmRefDoc>("crmRefs"),
   };
 }
 
@@ -195,6 +200,7 @@ export async function ensureAgentsIndexes(store: AgentsStore): Promise<void> {
   await store.listingDrafts.createIndex({ botId: 1, agentId: 1 }, { unique: true });
   await store.appointments.createIndex({ botId: 1, state: 1, createdAt: -1 });
   await store.appointments.createIndex({ scheduledFor: 1 });
+  await store.crmRefs.createIndex({ kind: 1, key: 1 }, { unique: true });
   const active = { "customer.channel": { $type: "string" }, state: { $in: ACTIVE_APPOINTMENT_STATES } } as const;
   const legacyDuplicate = await store.appointments.aggregate([
     { $match: active },
