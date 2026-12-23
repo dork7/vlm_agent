@@ -2,7 +2,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { copyFile, readFile } from "node:fs/promises";
 import type { FastifyInstance } from "fastify";
 import { MongoServerError, ObjectId } from "mongodb";
-import { fixtureBot, fixtureDataset, fixtureDir, mapping } from "./agents/helpers.ts";
+import { fixtureBot, fixtureDataset, fixtureDir, mapping, provideFixturePhoto } from "./agents/helpers.ts";
 import { datasetRevision, importDataset, parseDatasetText, searchListings } from "../src/agents/dataset.ts";
 import { createAgents } from "../src/agents/index.ts";
 import { createAgentsStore, ensureAgentsIndexes } from "../src/agents/types.ts";
@@ -370,6 +370,7 @@ describe("property workspace and voice handoff", () => {
   });
 
   it("routes the mock SIP participant to registered tools and displays its requests with existing Telegram records", async () => {
+    await provideFixturePhoto(fixtures.dir);
     const dataset = await fixtureDataset(store, fixtures.dir);
     const bot = await fixtureBot(store, dataset._id);
     const { _id, ...botData } = bot;

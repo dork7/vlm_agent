@@ -93,11 +93,12 @@ async function main() {
     markdownDir: config.markdownDir,
   });
   const listingPolicy = config.listingMaxAgeDays === undefined ? {} : { listingMaxAgeDays: config.listingMaxAgeDays };
+  const datasetDir = pilot?.datasetDir ?? (process.env.DATASET_DIR?.trim() || "./dataset");
   const agents = await createAgents({
     database,
     openRouter: config.openRouter,
     defaultTimezone: config.defaultTimezone,
-    datasetDir: pilot?.datasetDir ?? (process.env.DATASET_DIR?.trim() || "./dataset"),
+    datasetDir,
     ...listingPolicy,
   });
   const bot = createTelegramBot(config.telegram.botToken, core);
@@ -117,6 +118,7 @@ async function main() {
       database,
       defaultTimezone: config.defaultTimezone,
       ...listingPolicy,
+      datasetDir,
       requireCredentials,
       markdownDir: config.markdownDir,
       ...(livekit ? { voice: livekit } : {}),

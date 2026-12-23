@@ -8,8 +8,8 @@
 - `currentListing` now also requires `holds` to be absent. Customer search, listing cards (`getListing`), the engine's shortlist and booking checks, voice search and Appointment availability all use it, so held rows never reach customers. `availableListing` is unchanged, so held rows remain visible in the Properties workspace with a "Held" label.
 - Each committed import stores `report` on the Dataset. It includes `persisted`, `eligible` (counted in the import transaction with the configured freshness window), `held` (row, reference, reasons), `excluded` (withdrawn, stale or archived) and `rejected`. The console routes pass `listingMaxAgeDays` to the importer.
 - The Dataset page shows the import report and lists held rows with their reasons. The Agents index has Eligible, Held, Excluded and Rejected columns.
-- A workspace edit recalculates terms and price holds. A missing photo stays held until a re-import finds the file, because the workspace cannot check files.
-- Workspace-created rows and Chat Listings are never held. They are operator-authored and validated where they are entered.
+- Every workspace create or edit recalculates all three holds. It checks the listed photo files in the Dataset folder, which the dashboard now receives as `datasetDir` (and which must match the pilot's folder). An edit can release a hold or add one, for example when it empties the lease terms or rent, or points at a photo that doesn't exist. If the folder isn't configured, an existing photo hold is kept.
+- An import applies holds to every row it writes, workspace-created rows included. The report lists only rows of the file.
 
 ## Decisions
 
@@ -19,5 +19,11 @@
 
 ## Tests
 
-- New `test/agents/import-holds.test.ts` imports `docs/market/fixtures/synthetic-brokerage-export.csv` at `2026-12-03T08:00:00Z` with the two shipped images and a 30-day window. It asserts 100 persisted, 95 eligible, the SYN-098/099/100 holds with reasons, and SYN-096/097 excluded. It also checks that SYN-001 is returned at AED 3,550/month, that the console and index counts render, that a re-import releases a fixed hold, and that a workspace edit releases a terms hold but not a photo hold.
-- The shared test fixture `test/agents/helpers.ts` now writes the Marina photo it lists. Under the new rule, a missing photo would otherwise hold that row and hide it from the many tests that search for it.
+- New `test/agents/import-holds.test.ts` imports `docs/market/fixtures/synthetic-brokerage-export.csv` at `2026-12-03T08:00:00Z` with the two shipped images and a 30-day window. It asserts 100 persisted, 95 eligible, the SYN-098/099/100 holds with reasons, and SYN-096/097 excluded. It also checks that SYN-001 is returned at AED 3,550/month, that the console and index counts render, that a re-import releases a fixed hold, and that workspace edits release or add holds. A photo hold is kept when an edit points at another missing file.
+- The shared fixture still lists a missing `missing.jpg`. `dataset.test.ts` keeps its missing-image assertion and now also shows that the row is held and released by a re-import. Tests that need both fixture Listings visible call `provideFixturePhoto` first: the engine tests, one partial-failure dataset test and the SIP property-workspace test.
+
+## Review fixes (verify of ad3b425)
+
+- The pilot test regression came from the shared helper creating `images/`. The shared helper is restored, so it no longer does.
+- A workspace edit no longer releases a photo hold just because the path changed. It checks the files.
+- Holds are now recalculated on every workspace save, not only for rows that were already held.

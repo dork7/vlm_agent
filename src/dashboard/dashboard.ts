@@ -17,6 +17,8 @@ export type DashboardOptions = {
   database: Database;
   defaultTimezone: string;
   listingMaxAgeDays?: number;
+  /** The Agents Dataset folder; the Properties workspace checks listed photo files in it. */
+  datasetDir?: string;
   /** Folder of each User's read-only Markdown copies, rewritten after a change; none are written when absent. */
   markdownDir?: string;
   now?: () => Date;
@@ -213,7 +215,7 @@ export const dashboardRoutes: FastifyPluginAsync<DashboardOptions> = async (app,
   // Child plugins share the current User; Users and Runs add their own admin-only check.
   if (!options.pilot) await app.register(usersPortalRoutes, { database, defaultTimezone });
   await app.register(runRoutes, { database, timezoneOf });
-  await app.register(propertyRoutes, { store: createAgentsStore(database.db), timezoneOf, now, listingMaxAgeDays: options.listingMaxAgeDays });
+  await app.register(propertyRoutes, { store: createAgentsStore(database.db), timezoneOf, now, listingMaxAgeDays: options.listingMaxAgeDays, ...(options.datasetDir !== undefined ? { datasetDir: options.datasetDir } : {}) });
   if (options.voice) await app.register(voiceRoutes, { livekit: options.voice });
 };
 

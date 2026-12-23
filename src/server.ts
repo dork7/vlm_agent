@@ -24,7 +24,8 @@ export function buildServer(options: {
 }): FastifyInstance {
   const { pilot } = options;
   if (pilot && (
-    (options.dashboard && options.dashboard.database.db.databaseName !== pilot.databaseName) ||
+    (options.dashboard && (options.dashboard.database.db.databaseName !== pilot.databaseName ||
+      (options.dashboard.datasetDir !== undefined && options.dashboard.datasetDir !== pilot.datasetDir))) ||
     (options.realtime && options.realtime.database.db.databaseName !== pilot.databaseName) ||
     (options.agents && (options.agents.database.db.databaseName !== pilot.databaseName ||
       options.agents.store.db !== options.agents.database.db || options.agents.datasetDir !== pilot.datasetDir)) ||

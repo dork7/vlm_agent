@@ -100,7 +100,7 @@ describe('import holds in the console and workspace', () => {
     store = createAgentsStore(database().db);
     app = buildServer({
       logger: false, inventory: { items: [], apiKey: 'test' },
-      dashboard: { database: database(), defaultTimezone: 'UTC', now, listingMaxAgeDays },
+      dashboard: { database: database(), defaultTimezone: 'UTC', now, listingMaxAgeDays, datasetDir: f.dir },
       agents: {
         database: database(), store, datasetDir: f.dir, defaultTimezone: 'UTC', now, listingMaxAgeDays,
         engine: { handleMessage: async () => ({ text: '', listings: [] }), resetChat: async () => {} },
@@ -127,27 +127,62 @@ describe('import holds in the console and workspace', () => {
     expect(index.body).toContain('<td>95</td><td>3</td><td>2</td><td>0</td>');
   });
 
-  it('lets an operator resolve a terms hold in the workspace but keeps a missing photo held', async () => {
+  const editRow = async (datasetId: ObjectId, reference: string, changes: Record<string, string>) => {
+    const dataset = (await store.datasets.findOne({ _id: datasetId }))!;
+    const row = (await rowOf(store, datasetId, reference))!;
+    const fields = Object.fromEntries(dataset.fields.map((name, i) => [`field${i}`, changes[name] ?? row.data[name] ?? '']));
+    const response = await app.inject({
+      method: 'POST', url: `/properties/${row._id}`, headers: { ...auth, 'content-type': 'application/x-www-form-urlencoded' },
+      payload: new URLSearchParams({ ...fields, revision: datasetRevision(dataset) }).toString(),
+    });
+    expect(response.statusCode).toBe(303);
+    return row._id;
+  };
+  const visible = async (datasetId: ObjectId, id: ObjectId) => getListing(store, datasetId, id.toHexString(), freshness);
+  const holdsOf = async (id: ObjectId) => (await store.rows.findOne({ _id: id }))!.holds;
+
+  it('lets an operator resolve a terms hold in the workspace', async () => {
     const dataset = await importExport(store, f.dir);
     const list = await app.inject({ method: 'GET', url: `/properties?dataset=${dataset._id}&q=Unit%20099`, headers: auth });
     expect(list.body).toContain('Hidden from customers: lease terms are empty');
 
-    const edit = async (reference: string, changes: Record<number, string>) => {
-      const row = (await rowOf(store, dataset._id, reference))!;
-      const fields = Object.fromEntries(dataset.fields.map((name, i) => [`field${i}`, changes[i] ?? row.data[name] ?? '']));
-      const response = await app.inject({
-        method: 'POST', url: `/properties/${row._id}`, headers: { ...auth, 'content-type': 'application/x-www-form-urlencoded' },
-        payload: new URLSearchParams({ ...fields, revision: datasetRevision(dataset) }).toString(),
-      });
-      expect(response.statusCode).toBe(303);
-      return row._id;
-    };
-    const terms = dataset.fields.indexOf('lease_terms');
-    const termsId = await edit('SYN-099', { [terms]: 'Monthly: AED 8,450' });
-    expect(await getListing(store, dataset._id, termsId.toHexString(), freshness)).toMatchObject({ payment: 'Monthly: AED 8,450' });
+    const id = await editRow(dataset._id, 'SYN-099', { lease_terms: 'Monthly: AED 8,450' });
+    expect(await holdsOf(id)).toBeUndefined();
+    expect(await visible(dataset._id, id)).toMatchObject({ payment: 'Monthly: AED 8,450' });
+  });
 
-    const photoId = await edit('SYN-098', { [dataset.fields.indexOf('title')]: 'Fixture Unit 098 edited' });
-    expect((await store.rows.findOne({ _id: photoId }))!.holds).toEqual(['missing_photo']);
-    expect(await getListing(store, dataset._id, photoId.toHexString(), freshness)).toBeNull();
+  it('checks the photo file on every edit before releasing a missing-photo hold', async () => {
+    const dataset = await importExport(store, f.dir);
+    const id = await editRow(dataset._id, 'SYN-098', { title: 'Fixture Unit 098 edited' });
+    expect(await holdsOf(id)).toEqual(['missing_photo']);
+
+    await editRow(dataset._id, 'SYN-098', { photo_files: 'another-missing.png' });
+    expect(await holdsOf(id)).toEqual(['missing_photo']);
+    expect(await visible(dataset._id, id)).toBeNull();
+
+    await editRow(dataset._id, 'SYN-098', { photo_files: 'listing1-b.png' });
+    expect(await holdsOf(id)).toBeUndefined();
+    expect(await visible(dataset._id, id)).toMatchObject({ images: ['images/listing1-b.png'] });
+
+    // Pointing an eligible row at a missing file holds it too.
+    const other = await editRow(dataset._id, 'SYN-002', { photo_files: 'listing1-a.png|gone.png' });
+    expect(await holdsOf(other)).toEqual(['missing_photo']);
+    expect(await visible(dataset._id, other)).toBeNull();
+  });
+
+  it('holds an eligible row when an edit empties its lease terms or rent', async () => {
+    const dataset = await importExport(store, f.dir);
+    const terms = await editRow(dataset._id, 'SYN-002', { lease_terms: '' });
+    expect(await holdsOf(terms)).toEqual(['missing_terms']);
+    expect(await visible(dataset._id, terms)).toBeNull();
+
+    const rent = await editRow(dataset._id, 'SYN-003', { asking_rent: '' });
+    expect(await holdsOf(rent)).toEqual(['unparseable_price']);
+    expect(await visible(dataset._id, rent)).toBeNull();
+    expect(await searchListings(store, dataset._id, { location: 'Synthetic Park', maxPrice: 3650, limit: 20 }, freshness)).toEqual([]);
+
+    const restored = await editRow(dataset._id, 'SYN-003', { asking_rent: 'AED 3,650 / month' });
+    expect(await holdsOf(restored)).toBeUndefined();
+    expect(await visible(dataset._id, restored)).toMatchObject({ price: 3650 });
   });
 });

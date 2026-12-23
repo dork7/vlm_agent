@@ -297,11 +297,12 @@ export async function importDataset(input: ImportInput): Promise<WithId<DatasetD
       const held: HeldRow[] = [];
       for (const row of reconciled) {
         delete row.holds;
-        if (!checked.ok || isWorkspaceCreated(row)) continue;
+        if (!checked.ok) continue;
         const holds = rowHolds(row.data, checked.mapping, rowsMissingPhotos.has(String(row._id)));
         if (!holds.length) continue;
         row.holds = holds;
-        if (!row.sourceRetired) held.push({ row: row.index, ...(row.sourceReference ? { reference: row.sourceReference } : {}), reasons: holds });
+        // The report covers rows of this file; workspace-created rows (index 0) are held but not counted.
+        if (!row.sourceRetired && row.index >= 1) held.push({ row: row.index, ...(row.sourceReference ? { reference: row.sourceReference } : {}), reasons: holds });
       }
       const doc: DatasetDoc = {
         name: input.name?.trim() || existing?.name || basename(sourceFile, extname(sourceFile)),
@@ -333,6 +334,11 @@ export async function importDataset(input: ImportInput): Promise<WithId<DatasetD
   }
 }
 
+/** Whether a photo path from a Listing's images field resolves to a file under the Dataset's images/ folder. */
+export async function listedPhotoExists(datasetDir: string, image: string): Promise<boolean> {
+  return !!(await existingDatasetFile(datasetDir, image.startsWith("images/") ? image : join("images", image)));
+}
+
 /** Count the rows of the source file by outcome, inside the import transaction so the counts match what was committed. */
 async function importReport(
   store: AgentsStore, datasetId: ObjectId, persisted: number, held: HeldRow[], freshness: ListingFreshness, session: ClientSession,
@@ -352,7 +358,7 @@ async function findMissingImages(datasetDir: string, rows: WithId<DatasetRowDoc>
     for (const image of row.images) {
       let exists = checks.get(image);
       if (exists === undefined) {
-        exists = !!(await existingDatasetFile(datasetDir, image.startsWith("images/") ? image : join("images", image)));
+        exists = await listedPhotoExists(datasetDir, image);
         checks.set(image, exists);
       }
       if (exists) continue;
