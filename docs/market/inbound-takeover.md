@@ -26,4 +26,4 @@ Agent Bots now has a conversation-level takeover gate in `src/agents/takeover.ts
 
 `test/agents/takeover.test.ts` uses a fake clock, a fake Telegram transport that records every Bot API call, and two synthetic agents plus an admin. It covers H1 with escalation at the deadline, H4, H5 with a model reply held in flight while A1 claims, stale and foreign claims, and explicit resume. Each case asserts zero transport calls to the Customer while gated, and at most one answer to a fresh message after resume.
 
-**Result (2026-12-24).** `npm run typecheck` passed. Every test file was run on its own: 48 files, 815 tests passed. The six takeover tests fail if the gate check is disabled.
+**Result (2026-12-24).** `npm run typecheck` passed. Every test file was run on its own: 48 files, 815 tests passed. With the gate check disabled, 4 of the 6 takeover tests fail. The other two cover trigger detection and Telegram command authorization.
