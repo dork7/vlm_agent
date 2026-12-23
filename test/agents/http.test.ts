@@ -142,4 +142,25 @@ describe('Agents console HTTP', () => {
     expect(await store().chatStates.countDocuments({ botId: bot._id })).toBe(0);
     expect(await store().listingDrafts.countDocuments({ botId: bot._id })).toBe(0);
   });
+  it('lets a named operator take over a chat from Chat Logs and resume it only with a reason and the current revision (#67)', async () => {
+    await user();
+    const bot = await fixtureBot(store(), null);
+    await store().messages.insertOne({ botId: bot._id, channel: 'telegram', chatId: '101', role: 'customer', text: 'Can a person call me?', listingIds: [], createdAt: new Date() });
+    const logs = `/agents/bots/${bot._id}/logs?channel=telegram&chat=101`;
+    expect((await get(logs)).body).toContain('The bot is answering this chat.');
+    const action = (body: Record<string, string>) => post(`/agents/bots/${bot._id}/takeover`, { channel: 'telegram', chatId: '101', ...body });
+    const claimed = await action({ action: 'claim', revision: '0' });
+    expect(claimed.statusCode).toBe(303);
+    expect(claimed.headers.location).toContain('takeover=claimed');
+    const page = (await get(logs)).body;
+    expect(page).toContain('owned by alice');
+    expect(page).toContain('Can a person call me?');
+    const takeover = (await store().takeovers.findOne({ botId: bot._id, chatId: '101' }))!;
+    expect((await action({ action: 'claim', revision: '0' })).headers.location).toContain('takeover=claimed');
+    expect((await action({ action: 'resume', revision: String(takeover.revision), reason: '' })).headers.location).toContain('takeover=reason-required');
+    expect((await action({ action: 'resume', revision: '0', reason: 'Called back' })).headers.location).toContain('takeover=stale');
+    expect((await action({ action: 'resume', revision: String(takeover.revision), reason: 'Called back' })).headers.location).toContain('takeover=resumed');
+    expect(await store().takeovers.findOne({ botId: bot._id, chatId: '101' })).toMatchObject({ state: 'automated', owner: null });
+    expect((await action({ action: 'bogus', revision: '0' })).statusCode).toBe(400);
+  });
 });

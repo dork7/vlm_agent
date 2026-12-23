@@ -20,6 +20,13 @@ describe("startup configuration", () => {
       expect(() => loadConfig({ ...completeEnv, LISTING_MAX_AGE_DAYS: invalid })).toThrow("LISTING_MAX_AGE_DAYS");
     }
   });
+  it("reads the takeover acknowledgement deadline in minutes, defaulting in the takeover module", () => {
+    expect(loadConfig(completeEnv).takeoverAckDeadlineMs).toBeUndefined();
+    expect(loadConfig({ ...completeEnv, TAKEOVER_ACK_MINUTES: "5" }).takeoverAckDeadlineMs).toBe(300_000);
+    for (const invalid of ["0", "-1", "1.5", "1441", "soon"]) {
+      expect(() => loadConfig({ ...completeEnv, TAKEOVER_ACK_MINUTES: invalid })).toThrow("TAKEOVER_ACK_MINUTES");
+    }
+  });
   it("fails naming every missing required environment variable", () => {
     const { MONGODB_URI, INVENTORY_API_KEY, ...env } = completeEnv;
 

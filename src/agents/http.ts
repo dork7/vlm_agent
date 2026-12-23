@@ -15,6 +15,7 @@ import type { Engine } from "./engine.ts";
 import type { BotManager } from "./telegram.ts";
 import { canRetryNotice, deliveryStatus, reconcileDelivery } from "./delivery.ts";
 import { isPilotOperator, type Pilot } from "./pilot.ts";
+import { createTakeover, type Takeover } from "./takeover.ts";
 import { APPOINTMENT_STATES, DEFAULT_PERSONA, DELIVERY_KINDS, FIELD_ROLES, RESCHEDULE_DELIVERY_KINDS, type AgentBotDoc, type AgentsStore, type DeliveryKind, type FieldMapping } from "./types.ts";
 
 const VIEWS = fileURLToPath(new URL("./views/", import.meta.url));
@@ -34,6 +35,8 @@ export type AgentsOptions = {
   voicePage?: boolean;
   pilot?: Pilot;
   now?: () => Date;
+  /** The per-chat human takeover gate (#67); defaults to one over the same store. */
+  takeover?: Takeover;
 };
 
 declare module "fastify" {
@@ -43,6 +46,21 @@ declare module "fastify" {
   }
 }
 
+const TAKEOVER_MESSAGES: Record<string, string> = {
+  claimed: "You own this chat. Automated replies, cards and notices are paused.",
+  resumed: "Automation resumed. The bot answers the customer's next message.",
+  cleared: "Opt-out cleared. Automation stays paused until someone resumes it.",
+  "owned-by-other": "Someone else owns this chat. Nothing changed.",
+  stale: "This chat changed since the page loaded. Nothing changed; check it and try again.",
+  "reason-required": "Give a reason for resuming automation.",
+  "not-paused": "This chat is not paused.",
+  "not-owner": "Only the chat's owner or an admin can resume it.",
+  suppressed: "The customer opted out. Clear the opt-out with renewed permission before resuming.",
+  "admin-only": "Only an admin can clear an opt-out.",
+  "note-required": "Record the customer's renewed permission to clear the opt-out.",
+  "not-suppressed": "This chat has no opt-out to clear.",
+};
+
 /** The token with all but its last four characters hidden. */
 export function maskToken(token: string): string {
   return token ? `••••••••${token.slice(-4)}` : "";
@@ -50,6 +68,7 @@ export function maskToken(token: string): string {
 
 export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, options) => {
   const { database, store, engine, manager, datasetDir, defaultTimezone, listingMaxAgeDays, now = () => new Date() } = options;
+  const takeover = options.takeover ?? createTakeover({ store, now });
 
   app.decorateRequest("user", null as unknown as UserDoc);
   app.addContentTypeParser("application/x-www-form-urlencoded", { parseAs: "string" }, (_request, body, done) => {
@@ -170,7 +189,7 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
     const bot = await ownBot(request.params.id);
     if (!bot) return notFound(reply);
     await manager?.stop(bot._id);
-    await Promise.all([store.bots.deleteOne({ _id: bot._id }), store.messages.deleteMany({ botId: bot._id }), store.chatStates.deleteMany({ botId: bot._id }), store.listingDrafts.deleteMany({ botId: bot._id }), store.appointments.deleteMany({ botId: bot._id })]);
+    await Promise.all([store.bots.deleteOne({ _id: bot._id }), store.messages.deleteMany({ botId: bot._id }), store.chatStates.deleteMany({ botId: bot._id }), store.listingDrafts.deleteMany({ botId: bot._id }), store.appointments.deleteMany({ botId: bot._id }), store.takeovers.deleteMany({ botId: bot._id })]);
     return reply.redirect("/agents", 303);
   });
 
@@ -226,12 +245,15 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
   });
 
   // ---- Chat logs ----
-  app.get<{ Params: { id: string }; Querystring: { page?: string; chat?: string } }>("/bots/:id/logs", async (request, reply) => {
+  app.get<{ Params: { id: string }; Querystring: { page?: string; chat?: string; channel?: string; takeover?: string } }>("/bots/:id/logs", async (request, reply) => {
     const bot = await ownBot(request.params.id);
     if (!bot) return notFound(reply);
     const pageNumber = Math.max(1, Math.floor(Number(request.query.page)) || 1);
     const chat = request.query.chat?.trim() ?? "";
-    const filter = { botId: bot._id, ...(chat ? { chatId: chat } : {}) };
+    const channel = request.query.channel?.trim() ?? "";
+    const filter = { botId: bot._id, ...(chat ? { chatId: chat } : {}), ...(chat && channel ? { channel } : {}) };
+    const chatTakeover = chat && channel ? await takeover.get({ botId: bot._id, channel, chatId: chat }) : null;
+    const takeoverMessage = TAKEOVER_MESSAGES[request.query.takeover ?? ""];
     const [total, messages, chats] = await Promise.all([
       store.messages.countDocuments(filter),
       store.messages.find(filter).sort({ createdAt: -1, _id: -1 }).skip((pageNumber - 1) * PAGE_SIZE).limit(PAGE_SIZE).toArray(),
@@ -246,7 +268,27 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
       const row = rows.find((r) => r._id.equals(id));
       return row ? `${row.location} · ${row.unitType} · ${dataset?.mapping ? row.data[dataset.mapping.price] : row.price}${row.sourceRetired ? " · Withdrawn" : row.archived ? " · Archived" : ""}` : "(listing unavailable)";
     };
-    return page(reply, "logs", { bot, messages, chats, chat, total, pageNumber, pages: Math.max(1, Math.ceil(total / PAGE_SIZE)), listingLabel });
+    return page(reply, "logs", { bot, messages, chats, chat, channel, chatTakeover, takeoverMessage, total, pageNumber, pages: Math.max(1, Math.ceil(total / PAGE_SIZE)), listingLabel });
+  });
+
+  // ---- Human takeover (#67) ----
+  app.post<{ Params: { id: string }; Body: Form }>("/bots/:id/takeover", async (request, reply) => {
+    const bot = await ownBot(request.params.id);
+    if (!bot) return notFound(reply);
+    const channel = field(request.body, "channel");
+    const chatId = field(request.body, "chatId");
+    const action = field(request.body, "action");
+    const revision = Number(field(request.body, "revision"));
+    if (!channel || !chatId || !["claim", "resume", "clear"].includes(action) || !Number.isSafeInteger(revision) || revision < 0) {
+      return badRequest(reply, "Choose a chat and a valid takeover action.");
+    }
+    const key = { botId: bot._id, channel, chatId };
+    const actor = { kind: "operator" as const, id: String(request.user._id), name: request.user.username, admin: request.user.isAdmin === true };
+    const result = action === "claim" ? await takeover.claim(key, actor, revision)
+      : action === "resume" ? await takeover.resume(key, actor, { reason: field(request.body, "reason"), revision })
+      : await takeover.clearSuppression(key, actor, { note: field(request.body, "note"), revision });
+    const outcome = result.ok ? ({ claim: "claimed", resume: "resumed", clear: "cleared" } as Record<string, string>)[action] : result.reason;
+    return reply.redirect(`/agents/bots/${bot._id}/logs?channel=${encodeURIComponent(channel)}&chat=${encodeURIComponent(chatId)}&takeover=${outcome}`, 303);
   });
 
   // ---- Appointments ----

@@ -8,7 +8,8 @@ import { existingDatasetFile } from "./dataset.ts";
 import { canRetryNotice, finishDelivery, startDelivery } from "./delivery.ts";
 import { CHAT_ACTION_LABELS, type ChatAction, type ChatReply, type Engine } from "./engine.ts";
 import { createListingDrafts, type DownloadPhoto, type DraftStep } from "./listing-drafts.ts";
-import type { AgentBotDoc, AgentsStore, AppointmentDoc, DeliveryKind, Listing } from "./types.ts";
+import { createTakeover, detectTakeoverTrigger, type ChatKey, type Takeover, type TakeoverTrigger } from "./takeover.ts";
+import type { AgentBotDoc, AgentTakeoverDoc, AgentsStore, AppointmentDoc, DeliveryKind, Listing, TakeoverActor } from "./types.ts";
 
 const FAILURE = "Sorry, I couldn't process that. Please try again.";
 const APPOINTMENT_BUTTON = /^appt:([0-9a-f]{24}):(yes|no)$/;
@@ -16,6 +17,9 @@ const RESCHEDULE_BUTTON = /^resched:([0-9a-f]{24}):([0-9a-f]{12}):(yes|no)$/;
 const LOCATION_BUTTON = /^loc:([0-9a-f]{24}):([0-9a-f]{12}):(yes|again)$/;
 const CHOICE_BUTTON = /^choice:(show_another|like_this|yes_choice|no_choice)$/;
 const LINK_COMMAND = /^\/link(?:@\w+)?\s+(\S+)/i;
+const TAKEOVER_BUTTON = /^takeover:(-?\d{1,20}):(\d{1,9})$/;
+const TAKEOVER_COMMAND = /^\/takeover(?:@\w+)?\s+(-?\d{1,20})(?:\s+(\d{1,9}))?\s*$/i;
+const RESUME_COMMAND = /^\/resume(?:@\w+)?\s+(-?\d{1,20})\s+(\d{1,9})\s+(.+)$/is;
 export const TELEGRAM_CHANNEL = "telegram";
 
 export type HandlerContext = {
@@ -29,6 +33,8 @@ export type HandlerContext = {
   downloadPhoto?: DownloadPhoto;
   /** Whether the bot is meant to be answering; a stopped bot ignores any update still in flight. */
   isActive?: () => boolean;
+  /** The per-chat human takeover gate (#67); defaults to one over the same store. */
+  takeover?: Takeover;
 };
 
 /** The caption of a Listing's card, straight from its Dataset row. */
@@ -38,8 +44,9 @@ export function cardCaption(listing: Listing): string {
 }
 
 /** Sends each Listing as a photo (album when it has several) with its caption; a Listing without a readable image is text only. */
-export async function sendListingCards(api: Pick<Api, "sendMessage" | "sendPhoto" | "sendMediaGroup">, chatId: number, listings: Listing[], datasetDir: string): Promise<void> {
+export async function sendListingCards(api: Pick<Api, "sendMessage" | "sendPhoto" | "sendMediaGroup">, chatId: number, listings: Listing[], datasetDir: string, allowed: () => Promise<boolean> = async () => true): Promise<void> {
   for (const listing of listings) {
+    if (!(await allowed())) return;
     const caption = cardCaption(listing);
     const files: string[] = [];
     for (const image of listing.images.slice(0, 10)) {
@@ -57,7 +64,9 @@ export async function sendListingCards(api: Pick<Api, "sendMessage" | "sendPhoto
 }
 
 const when = (a: AppointmentDoc, tz: string) => `${a.listingSummary} on ${formatInstant(a.scheduledFor, tz)}`;
-type DeliveryResult = "sent" | "failed" | "needs-review" | "unavailable";
+/** "paused": the Customer's chat is under human takeover, so the notice stays pending for a later retry. */
+type DeliveryResult = "sent" | "failed" | "needs-review" | "unavailable" | "paused";
+const telegramChat = (botId: ObjectId, chatId: string | number): ChatKey => ({ botId, channel: TELEGRAM_CHANNEL, chatId: String(chatId) });
 
 async function deliver(
   store: AgentsStore, id: ObjectId, kind: DeliveryKind, now: () => Date,
@@ -77,11 +86,12 @@ async function deliver(
   return await finishDelivery(store, id, kind, attempt, "sent", now, null, evidence ?? {}) ? "sent" : "unavailable";
 }
 
-function tellCustomer(
+async function tellCustomer(
   store: AgentsStore, api: Pick<Api, "sendMessage">, appointment: AppointmentDoc & { _id: ObjectId },
-  kind: "decision" | "locationNotice" | "rescheduleDecision", timezone: string, now: () => Date,
+  kind: "decision" | "locationNotice" | "rescheduleDecision", timezone: string, now: () => Date, takeover: Takeover,
 ): Promise<DeliveryResult> {
-  if (appointment.customer.channel !== TELEGRAM_CHANNEL) return Promise.resolve("unavailable");
+  if (appointment.customer.channel !== TELEGRAM_CHANNEL) return "unavailable";
+  if (await takeover.isGated(telegramChat(appointment.botId, appointment.customer.chatId))) return "paused";
   const viewing = when(appointment, timezone);
   const moved = appointment.timeHistory?.at(-1);
   const text = kind === "rescheduleDecision"
@@ -149,13 +159,15 @@ async function promptNextLocation(store: AgentsStore, api: Pick<Api, "sendMessag
 }
 
 /** Sends an engine reply: the option card first, then the text with any suggested actions as buttons. */
-async function sendReply(api: Pick<Api, "sendMessage" | "sendPhoto" | "sendMediaGroup">, chatId: number, reply: ChatReply, datasetDir: string): Promise<void> {
+async function sendReply(api: Pick<Api, "sendMessage" | "sendPhoto" | "sendMediaGroup">, chatId: number, reply: ChatReply, datasetDir: string, allowed: () => Promise<boolean>): Promise<void> {
+  if (reply.suppressed) return;
   if (!reply.actions?.length) {
-    if (reply.text) await api.sendMessage(chatId, reply.text);
-    await sendListingCards(api, chatId, reply.listings, datasetDir);
+    if (reply.text && await allowed()) await api.sendMessage(chatId, reply.text);
+    await sendListingCards(api, chatId, reply.listings, datasetDir, allowed);
     return;
   }
-  await sendListingCards(api, chatId, reply.listings, datasetDir);
+  await sendListingCards(api, chatId, reply.listings, datasetDir, allowed);
+  if (!(await allowed())) return;
   const keyboard = new InlineKeyboard(reply.actions.map((action) => [InlineKeyboard.text(CHAT_ACTION_LABELS[action], `choice:${action}`)]));
   await api.sendMessage(chatId, reply.text || "Want to see another option?", { reply_markup: keyboard });
 }
@@ -172,6 +184,9 @@ const mapLink = (latitude: number, longitude: number) => `https://maps.google.co
 /** Wires one grammY bot to the engine, the linking code and the Property Agent's buttons, location pins and Listing drafts. */
 export function installHandlers(bot: Bot, ctx: HandlerContext): void {
   const { store, engine, botId, datasetDir, timezone, now = () => new Date() } = ctx;
+  const takeover = ctx.takeover ?? createTakeover({ store, now });
+  /** Checked right before each send to a Customer chat, so a claim made mid-reply stops the rest (H5). */
+  const openFor = (chatId: number | string) => async () => !(await takeover.isGated(telegramChat(botId, chatId)));
   const chains = new Map<string, Promise<unknown>>();
   const serial = <T>(key: string, job: () => Promise<T>): Promise<T> => {
     const run = (chains.get(key) ?? Promise.resolve()).then(job, job);
@@ -186,12 +201,14 @@ export function installHandlers(bot: Bot, ctx: HandlerContext): void {
   const drafts = createListingDrafts({ store, botId, datasetDir, ...(ctx.downloadPhoto ? { downloadPhoto: ctx.downloadPhoto } : {}) });
   const customerName = (from: { first_name?: string; last_name?: string } | undefined) => [from?.first_name, from?.last_name].filter(Boolean).join(" ") || null;
   const answerEngine = (c: Context, chatId: number, text: string, requestId: string, name: string | null) => serial(String(chatId), async () => {
+    const allowed = openFor(chatId);
     try {
-      await c.api.sendChatAction(chatId, "typing").catch(() => undefined);
+      // The engine registers H1/H4 triggers; no typing indicator is shown to a chat that is, or is about to be, paused.
+      if (!detectTakeoverTrigger(text) && await allowed()) await c.api.sendChatAction(chatId, "typing").catch(() => undefined);
       const reply = await engine.handleMessage({ botId, channel: TELEGRAM_CHANNEL, chatId: String(chatId), text, requestId, customerName: name });
-      await sendReply(c.api, chatId, reply, datasetDir);
+      await sendReply(c.api, chatId, reply, datasetDir, allowed);
     } catch {
-      await c.api.sendMessage(chatId, FAILURE).catch(() => undefined);
+      if (await allowed().catch(() => false)) await c.api.sendMessage(chatId, FAILURE).catch(() => undefined);
     }
   });
 
@@ -213,6 +230,16 @@ export function installHandlers(bot: Bot, ctx: HandlerContext): void {
     }
     if (link) { await c.reply("That code is invalid or has expired. Ask the operator for a new one."); return; }
 
+    const isAgent = !!from && current.propertyAgent.telegramId !== null && current.propertyAgent.telegramId === from.id;
+    const takeoverCommand = TAKEOVER_COMMAND.exec(text);
+    const resumeCommand = RESUME_COMMAND.exec(text);
+    if (isAgent && from && (takeoverCommand || resumeCommand)) {
+      const actor = propertyAgentActor(current, from.id);
+      if (takeoverCommand) await c.reply(await claimText(takeoverCommand[1]!, actor, takeoverCommand[2] === undefined ? undefined : Number(takeoverCommand[2])));
+      else await c.reply(await resumeText(resumeCommand![1]!, actor, Number(resumeCommand![2]), resumeCommand![3]!));
+      return;
+    }
+
     if (from && c.chat.type === "private") {
       const draftReply = await serial(`draft:${from.id}`, () => drafts.handleText(current, from.id, text));
       if (draftReply) {
@@ -223,6 +250,28 @@ export function installHandlers(bot: Bot, ctx: HandlerContext): void {
 
     await answerEngine(c, c.chat.id, text === "/start" ? "Hi" : text, String(c.message.message_id), customerName(from));
   });
+
+  function propertyAgentActor(current: AgentBotDoc, telegramId: number): TakeoverActor {
+    return { kind: "property-agent", id: String(telegramId), name: current.propertyAgent.name ?? `Property Agent ${telegramId}`, admin: false };
+  }
+  async function claimText(chatId: string, actor: TakeoverActor, revision?: number) {
+    const result = await takeover.claim(telegramChat(botId, chatId), actor, revision);
+    if (result.ok) return `You now own chat ${chatId}. Automated replies are paused there. Reply to the customer yourself. When automation should continue, send /resume ${chatId} ${result.takeover.revision} <reason>.`;
+    return result.reason === "owned-by-other"
+      ? `Chat ${chatId} is already owned by ${result.takeover?.owner?.name ?? "someone else"}. Nothing changed.`
+      : `That takeover button is no longer current for chat ${chatId}. Nothing changed.`;
+  }
+  async function resumeText(chatId: string, actor: TakeoverActor, revision: number, reason: string) {
+    const result = await takeover.resume(telegramChat(botId, chatId), actor, { reason, revision });
+    if (result.ok) return `Automation resumed for chat ${chatId}. The bot answers the customer's next message.`;
+    return ({
+      "reason-required": "Give a reason after the revision number.",
+      "not-paused": `Chat ${chatId} is not paused.`,
+      stale: `Chat ${chatId} changed since revision ${revision}. Check it and use revision ${result.takeover?.revision ?? "?"}.`,
+      "not-owner": `Only ${result.takeover?.owner?.name ?? "the owner"} or an admin can resume chat ${chatId}.`,
+      suppressed: `The customer in chat ${chatId} opted out. Only an admin can lift that, after recording renewed permission.`,
+    } as const)[result.reason];
+  }
 
   bot.on("message:photo", async (c) => {
     if (!active()) return;
@@ -257,6 +306,15 @@ export function installHandlers(bot: Bot, ctx: HandlerContext): void {
     const current = await freshBot();
     const isAgent = !!current && current.propertyAgent.telegramId !== null && current.propertyAgent.telegramId === c.from.id;
 
+    const take = TAKEOVER_BUTTON.exec(data);
+    if (take) {
+      if (!isAgent || !current) { await c.answerCallbackQuery({ text: "Only the Property Agent can take over this chat." }).catch(() => undefined); return; }
+      const text = await claimText(take[1]!, propertyAgentActor(current, c.from.id), Number(take[2]));
+      await c.answerCallbackQuery({ text: text.slice(0, 200) }).catch(() => undefined);
+      await c.api.sendMessage(c.from.id, text).catch(() => undefined);
+      return;
+    }
+
     const pin = LOCATION_BUTTON.exec(data);
     if (pin) {
       if (!isAgent || !current) { await c.answerCallbackQuery({ text: "Only the Property Agent can use this." }).catch(() => undefined); return; }
@@ -283,7 +341,7 @@ export function installHandlers(bot: Bot, ctx: HandlerContext): void {
       const a = moved.appointment;
       await c.answerCallbackQuery({ text: confirm ? "Moved" : "Kept the original time" }).catch(() => undefined);
       await c.editMessageText(`${confirm ? "✅ Moved" : "❌ Kept the original time"}: ${when(a, timezone)}`).catch(() => undefined);
-      await tellCustomer(store, c.api, a, "rescheduleDecision", timezone, now);
+      await tellCustomer(store, c.api, a, "rescheduleDecision", timezone, now, takeover);
       return;
     }
 
@@ -308,7 +366,7 @@ export function installHandlers(bot: Bot, ctx: HandlerContext): void {
     await c.answerCallbackQuery({ text: confirm ? "Confirmed" : "Declined" }).catch(() => undefined);
     await c.editMessageText(`${confirm ? "✅ Confirmed" : "❌ Declined"}: ${when(a, timezone)}`).catch(() => undefined);
     try {
-      await tellCustomer(store, c.api, a, "decision", timezone, now);
+      await tellCustomer(store, c.api, a, "decision", timezone, now, takeover);
     } finally {
       if (confirm) {
         const prompted = await store.appointments.findOne({ ...awaitingLocation(botId), _id: { $ne: a._id }, locationPromptMessageId: { $ne: null } });
@@ -331,6 +389,11 @@ export function installHandlers(bot: Bot, ctx: HandlerContext): void {
       await store.appointments.updateOne({ _id: id, state: "confirmed" }, { $set: { locationPromptMessageId: prompt.message_id } });
       return;
     }
+    if (await takeover.isGated(telegramChat(botId, appointment.customer.chatId))) {
+      // The pin stays held; the viewing state is untouched. Tap Yes again once automation resumes, or send it yourself.
+      await c.answerCallbackQuery({ text: "This chat is with a person. The location was not sent." }).catch(() => undefined);
+      return;
+    }
     await c.answerCallbackQuery({ text: "Sharing the location" }).catch(() => undefined);
     if (appointment.delivery?.location?.status !== "sent") {
       const result = await deliver(store, appointment._id, "location", now, async () => {
@@ -346,7 +409,7 @@ export function installHandlers(bot: Bot, ctx: HandlerContext): void {
     }
     const moved = await transitionAppointment(store, appointment._id, "location-shared", { pendingLocation: null }, now);
     if (!moved.ok) return;
-    await tellCustomer(store, c.api, moved.appointment, "locationNotice", timezone, now);
+    await tellCustomer(store, c.api, moved.appointment, "locationNotice", timezone, now, takeover);
     await c.api.sendMessage(agentId, `Location sent to the customer for ${when(appointment, timezone)}.`, { reply_markup: { remove_keyboard: true } });
     await promptNextLocation(store, c.api, current, timezone, now);
   }
@@ -400,6 +463,7 @@ export type ManagerOptions = {
   now?: () => Date;
   downloadPhoto?: DownloadPhoto;
   createBot?: (token: string) => Bot;
+  takeover?: Takeover;
   /** Checks the token and begins receiving updates; resolves once running, rejects on a bad token. */
   launch?: (bot: Bot) => Promise<void>;
   shutdown?: (bot: Bot) => Promise<void>;
@@ -416,6 +480,7 @@ export function createBotManager(options: ManagerOptions) {
     void bot.start({ drop_pending_updates: false }).catch(() => undefined);
   });
   const shutdown = options.shutdown ?? (async (bot: Bot) => { if (bot.isRunning()) await bot.stop(); });
+  const takeover = options.takeover ?? createTakeover({ store, now });
   const running = new Map<string, Bot>();
   const status = new Map<string, BotStatus>();
 
@@ -436,7 +501,7 @@ export function createBotManager(options: ManagerOptions) {
       const doc = await store.bots.findOne({ _id: id });
       if (!doc) { status.set(key, { state: "error", error: "That Agent Bot does not exist." }); return status.get(key)!; }
       const bot = createBot(doc.token);
-      installHandlers(bot, { store, engine: options.engine, botId: id, datasetDir: options.datasetDir, timezone: defaultTimezone, now, ...(options.downloadPhoto ? { downloadPhoto: options.downloadPhoto } : {}), isActive: () => running.get(key) === bot });
+      installHandlers(bot, { store, engine: options.engine, botId: id, datasetDir: options.datasetDir, timezone: defaultTimezone, now, ...(options.downloadPhoto ? { downloadPhoto: options.downloadPhoto } : {}), isActive: () => running.get(key) === bot, takeover });
       try {
         running.set(key, bot);
         await launch(bot);
@@ -490,8 +555,37 @@ export function createBotManager(options: ManagerOptions) {
       if (recipient === "agent") return notifyPropertyAgent(store, bot.api, doc, appointment, defaultTimezone, now);
       if (recipient === "locationPrompt") return promptPropertyAgentForLocation(store, bot.api, doc, appointment, defaultTimezone, now);
       if (recipient === "reschedule") return notifyReschedule(store, bot.api, doc, appointment, defaultTimezone, now);
-      if (recipient === "decision" || recipient === "locationNotice" || recipient === "rescheduleDecision") return tellCustomer(store, bot.api, appointment, recipient, defaultTimezone, now);
+      if (recipient === "decision" || recipient === "locationNotice" || recipient === "rescheduleDecision") return tellCustomer(store, bot.api, appointment, recipient, defaultTimezone, now, takeover);
       return "unavailable";
+    },
+
+    /** Raises a Customer's request for a person (H1) or opt-out (H4) with the Property Agent, never with the Customer. */
+    async notifyTakeover(doc: AgentTakeoverDoc, trigger: TakeoverTrigger, botDoc: AgentBotDoc & { _id: ObjectId }): Promise<void> {
+      const bot = running.get(String(botDoc._id));
+      const agentId = botDoc.propertyAgent.telegramId;
+      if (!bot || agentId === null || doc.channel !== TELEGRAM_CHANNEL) return;
+      const due = doc.ackDueAt ? ` Please take it over by ${formatInstant(doc.ackDueAt, defaultTimezone)}.` : "";
+      const text = trigger === "opt-out"
+        ? `Opt-out from customer ${doc.chatId}. Automated messages to this chat are suppressed. Only an admin can lift this after recording renewed permission.${due}`
+        : `Customer ${doc.chatId} asked for a person. Automated replies are paused for this chat.${due}`;
+      await bot.api.sendMessage(agentId, text, {
+        reply_markup: new InlineKeyboard().text("Take over this chat", `takeover:${doc.chatId}:${doc.revision}`),
+      }).catch(() => undefined);
+    },
+
+    /** Escalates unacknowledged requests to the Property Agent as duty owner. The chats stay paused. */
+    async escalateOverdue(): Promise<AgentTakeoverDoc[]> {
+      const escalated = await takeover.escalateOverdue();
+      for (const doc of escalated) {
+        const bot = running.get(String(doc.botId));
+        const botDoc = await store.bots.findOne({ _id: doc.botId });
+        const agentId = botDoc?.propertyAgent.telegramId ?? null;
+        if (!bot || agentId === null || doc.channel !== TELEGRAM_CHANNEL) continue;
+        await bot.api.sendMessage(agentId, `Nobody has taken over customer ${doc.chatId} yet. The chat stays paused until someone does and resumes it.`, {
+          reply_markup: new InlineKeyboard().text("Take over this chat", `takeover:${doc.chatId}:${doc.revision}`),
+        }).catch(() => undefined);
+      }
+      return escalated;
     },
 
     /** Sends the Property Agent every request and reschedule request made while the bot was stopped. */

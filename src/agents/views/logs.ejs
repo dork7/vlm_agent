@@ -3,7 +3,29 @@
 <p><a href="/agents/bots/<%= bot._id %>">← Bot</a></p>
 <% if (chats.length) { %>
 <p class="row-actions"><a href="/agents/bots/<%= bot._id %>/logs"<%= chat ? '' : ' aria-current=page' %>>All chats</a>
-<% for (const c of chats) { %><a href="/agents/bots/<%= bot._id %>/logs?chat=<%= encodeURIComponent(c._id.chatId) %>"><%= c._id.channel %> <%= c._id.chatId %> (<%= c.count %>)</a><% } %></p>
+<% for (const c of chats) { %><a href="/agents/bots/<%= bot._id %>/logs?channel=<%= encodeURIComponent(c._id.channel) %>&chat=<%= encodeURIComponent(c._id.chatId) %>"><%= c._id.channel %> <%= c._id.chatId %> (<%= c.count %>)</a><% } %></p>
+<% } %>
+<% if (takeoverMessage) { %><p role="status"><%= takeoverMessage %></p><% } %>
+<% if (chat && channel) { const t = chatTakeover; const rev = t ? t.revision : 0; %>
+<section aria-label="Human takeover">
+  <h2>Human takeover</h2>
+  <p>
+    <% if (!t || t.state === 'automated') { %>The bot is answering this chat.
+    <% } else if (t.state === 'requested') { %>Paused: waiting for a person since <%= shown(t.requestedAt) %><% if (t.ackDueAt) { %>, take over by <%= shown(t.ackDueAt) %><% } %><% if (t.escalatedAt) { %> (escalated <%= shown(t.escalatedAt) %>)<% } %>.
+    <% } else { %>Paused: owned by <%= t.owner.name %> since <%= shown(t.claimedAt) %>.<% } %>
+    <% if (t && t.suppression) { %><strong>Customer opted out on <%= shown(t.suppression.at) %>.</strong><% } %>
+  </p>
+  <div class="row-actions">
+  <% if (!t || t.state !== 'claimed') { %>
+    <form method="post" action="/agents/bots/<%= bot._id %>/takeover"><input type="hidden" name="channel" value="<%= channel %>"><input type="hidden" name="chatId" value="<%= chat %>"><input type="hidden" name="revision" value="<%= rev %>"><input type="hidden" name="action" value="claim"><button>Take over this chat</button></form>
+  <% } %>
+  <% if (t && t.suppression) { %>
+    <form method="post" action="/agents/bots/<%= bot._id %>/takeover"><input type="hidden" name="channel" value="<%= channel %>"><input type="hidden" name="chatId" value="<%= chat %>"><input type="hidden" name="revision" value="<%= rev %>"><input type="hidden" name="action" value="clear"><label>Renewed permission <input name="note" required></label> <button>Clear opt-out</button></form>
+  <% } else if (t && t.state !== 'automated') { %>
+    <form method="post" action="/agents/bots/<%= bot._id %>/takeover"><input type="hidden" name="channel" value="<%= channel %>"><input type="hidden" name="chatId" value="<%= chat %>"><input type="hidden" name="revision" value="<%= rev %>"><input type="hidden" name="action" value="resume"><label>Reason <input name="reason" required></label> <button>Resume automation</button></form>
+  <% } %>
+  </div>
+</section>
 <% } %>
 <% if (messages.length === 0) { %><p>No messages yet.</p><% } else { %>
 <div class="table-scroll"><table>
@@ -19,7 +41,7 @@
   </tbody>
 </table></div>
 <p class="row-actions">Page <%= pageNumber %> of <%= pages %>
-  <% if (pageNumber > 1) { %><a rel="prev" href="?page=<%= pageNumber - 1 %><%= chat ? '&chat=' + encodeURIComponent(chat) : '' %>">Newer</a><% } %>
-  <% if (pageNumber < pages) { %><a rel="next" href="?page=<%= pageNumber + 1 %><%= chat ? '&chat=' + encodeURIComponent(chat) : '' %>">Older</a><% } %></p>
+  <% if (pageNumber > 1) { %><a rel="prev" href="?page=<%= pageNumber - 1 %><%= chat ? '&chat=' + encodeURIComponent(chat) : '' %><%= channel ? '&channel=' + encodeURIComponent(channel) : '' %>">Newer</a><% } %>
+  <% if (pageNumber < pages) { %><a rel="next" href="?page=<%= pageNumber + 1 %><%= chat ? '&chat=' + encodeURIComponent(chat) : '' %><%= channel ? '&channel=' + encodeURIComponent(channel) : '' %>">Older</a><% } %></p>
 <% } %>
 <%- include("../../dashboard/views/footer") %>

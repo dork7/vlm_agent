@@ -104,6 +104,34 @@ export type AgentChatStateDoc = {
   confirmedChoices: ObjectId[];
 };
 
+/** Who acts on a chat's takeover: a named console operator or the bot's linked Property Agent (#67). */
+export type TakeoverActor = { kind: "operator" | "property-agent"; id: string; name: string; admin: boolean };
+
+/** One chat's human takeover gate (#67). Anything other than "automated", or any suppression, blocks automated sends. */
+export type AgentTakeoverDoc = {
+  _id?: ObjectId;
+  botId: ObjectId;
+  channel: string;
+  chatId: string;
+  /** "requested": paused, waiting for a person to claim it. "claimed": a person owns the chat. */
+  state: "automated" | "requested" | "claimed";
+  owner: TakeoverActor | null;
+  /** Bumped on every change; actions carry the revision they were offered at so a stale one is rejected. */
+  revision: number;
+  requestedAt: Date | null;
+  /** When the request must be acknowledged (claimed) by; null once claimed. */
+  ackDueAt: Date | null;
+  escalatedAt: Date | null;
+  claimedAt: Date | null;
+  /** Opt-out (H4). While set, resume is refused until an admin records renewed permission. */
+  suppression: { at: Date; text: string } | null;
+  events: Array<{
+    type: "requested" | "opt-out" | "claimed" | "claim-rejected" | "escalated" | "resumed" | "resume-rejected" | "suppression-cleared";
+    at: Date; actor?: string; actorName?: string; note?: string;
+  }>;
+  updatedAt: Date;
+};
+
 /** A Listing the Property Agent is adding in chat; nothing reaches the Dataset before Save (ticket 14). */
 export type ListingDraftDoc = {
   _id?: ObjectId;
@@ -172,6 +200,7 @@ export type AgentsStore = {
   chatStates: Collection<AgentChatStateDoc>;
   listingDrafts: Collection<ListingDraftDoc>;
   appointments: Collection<AppointmentDoc>;
+  takeovers: Collection<AgentTakeoverDoc>;
 };
 
 export function createAgentsStore(db: Db): AgentsStore {
@@ -184,6 +213,7 @@ export function createAgentsStore(db: Db): AgentsStore {
     chatStates: db.collection<AgentChatStateDoc>("agentChatStates"),
     listingDrafts: db.collection<ListingDraftDoc>("agentListingDrafts"),
     appointments: db.collection<AppointmentDoc>("appointments"),
+    takeovers: db.collection<AgentTakeoverDoc>("agentTakeovers"),
   };
 }
 
@@ -193,6 +223,8 @@ export async function ensureAgentsIndexes(store: AgentsStore): Promise<void> {
   await store.messages.createIndex({ botId: 1, createdAt: -1 });
   await store.chatStates.createIndex({ botId: 1, channel: 1, chatId: 1 }, { unique: true });
   await store.listingDrafts.createIndex({ botId: 1, agentId: 1 }, { unique: true });
+  await store.takeovers.createIndex({ botId: 1, channel: 1, chatId: 1 }, { unique: true });
+  await store.takeovers.createIndex({ state: 1, ackDueAt: 1 });
   await store.appointments.createIndex({ botId: 1, state: 1, createdAt: -1 });
   await store.appointments.createIndex({ scheduledFor: 1 });
   const active = { "customer.channel": { $type: "string" }, state: { $in: ACTIVE_APPOINTMENT_STATES } } as const;
