@@ -11,9 +11,12 @@ export async function fixtureDir() {
   return { dir, write: (name: string, content: string) => writeFile(join(dir, name), content), cleanup: () => rm(dir, { recursive: true, force: true }) };
 }
 export const mapping = { location: 'area', unit_type: 'type', price: 'rent', images: 'photos', payment: 'terms' };
-export const csv = 'area,type,rent,photos,terms\nMarina,2 bed,"AED 5,500",missing.jpg,monthly|yearly\nDowntown,studio,"AED 4,000",,monthly';
+export const csv = 'area,type,rent,photos,terms\nMarina,2 bed,"AED 5,500",marina.jpg,monthly|yearly\nDowntown,studio,"AED 4,000",,monthly';
 export async function fixtureDataset(store: AgentsStore, dir: string, filename = 'homes.csv') {
   await writeFile(join(dir, filename), csv);
+  // The listed photo must exist, or the import holds the row (#68).
+  await mkdir(join(dir, 'images'), { recursive: true });
+  await writeFile(join(dir, 'images', 'marina.jpg'), 'synthetic image');
   return importDataset({ store, datasetDir: dir, sourceFile: filename, mapping });
 }
 export async function fixtureBot(store: AgentsStore, datasetId: ObjectId | null, agentId: number | null = null) {

@@ -9,7 +9,7 @@ import { authenticate, challenge, crossOrigin } from "../dashboard/auth.ts";
 import { badRequest, field, notFound, parseId, type Form } from "../dashboard/http.ts";
 import type { Database, UserDoc } from "../db.ts";
 import { formatInstant } from "../time.ts";
-import { DatasetError, existingDatasetFile, guessMapping, importDataset, parseDatasetText, saveUpload } from "./dataset.ts";
+import { DatasetError, HOLD_LABELS, existingDatasetFile, guessMapping, importDataset, parseDatasetText, saveUpload } from "./dataset.ts";
 import { currentListingIds } from "./appointments.ts";
 import type { Engine } from "./engine.ts";
 import type { BotManager } from "./telegram.ts";
@@ -313,7 +313,7 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
         if (!content.trim()) return fail("Choose a file in the dataset folder, or upload a CSV or JSON file.");
         sourceFile = await saveUpload(datasetDir, filename || "dataset.csv", content);
       }
-      const dataset = await importDataset({ store, datasetDir, sourceFile, ...(name ? { name } : {}), now });
+      const dataset = await importDataset({ store, datasetDir, sourceFile, ...(name ? { name } : {}), listingMaxAgeDays, now });
       return reply.redirect(`/agents/datasets/${dataset._id}`, 303);
     } catch (error) {
       if (error instanceof DatasetError) return fail(error.message, error.status);
@@ -341,7 +341,7 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
     const bots = await store.bots.find({ datasetId: dataset._id }).toArray();
     const chatListings = await store.rows.find({ datasetId: dataset._id, source: "chat" }).sort({ _id: -1 }).limit(50).toArray();
     return page(reply, "dataset", {
-      dataset, preview, fields, chatListings, fileError, roles: FIELD_ROLES, bots, imported: extra.imported === true,
+      dataset, preview, fields, chatListings, fileError, roles: FIELD_ROLES, holdLabels: HOLD_LABELS, bots, imported: extra.imported === true,
       selected: extra.selected ?? dataset.mapping ?? guessMapping(fields), errors: extra.errors ?? [],
       referenceField: extra.referenceField ?? dataset.referenceField ?? "",
     }, extra.code ?? 200);
@@ -356,7 +356,7 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
     const selected = Object.fromEntries(FIELD_ROLES.map((role) => [role, field(request.body, role)])) as Partial<FieldMapping>;
     const referenceField = typeof request.body?.reference_field === "string" ? field(request.body, "reference_field") : dataset.referenceField;
     try {
-      await importDataset({ store, datasetDir, sourceFile: dataset.sourceFile, mapping: selected, ...(referenceField !== undefined ? { referenceField } : {}), datasetId: _id, now });
+      await importDataset({ store, datasetDir, sourceFile: dataset.sourceFile, mapping: selected, ...(referenceField !== undefined ? { referenceField } : {}), datasetId: _id, listingMaxAgeDays, now });
     } catch (error) {
       if (error instanceof DatasetError) return datasetPage(reply, request.params.id, { errors: [error.message], selected, referenceField, code: error.status });
       request.log.error({ err: error }, "Dataset publication failed");
@@ -370,7 +370,7 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
     const dataset = _id ? await store.datasets.findOne({ _id }) : null;
     if (!dataset || !_id) return notFound(reply);
     try {
-      await importDataset({ store, datasetDir, sourceFile: dataset.sourceFile, datasetId: _id, now });
+      await importDataset({ store, datasetDir, sourceFile: dataset.sourceFile, datasetId: _id, listingMaxAgeDays, now });
     } catch (error) {
       if (error instanceof DatasetError) return datasetPage(reply, request.params.id, { errors: [error.message], code: error.status });
       request.log.error({ err: error }, "Dataset publication failed");

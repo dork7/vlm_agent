@@ -1,6 +1,6 @@
 import type { FastifyPluginAsync, FastifyReply } from "fastify";
 import type { UserDoc } from "../db.ts";
-import { availableListing, datasetRevision, mappedListingData, readInventorySnapshot, sourceRowKey, toListing, writeWorkspaceInventory } from "../agents/dataset.ts";
+import { HOLD_LABELS, availableListing, datasetRevision, rowHolds, mappedListingData, readInventorySnapshot, sourceRowKey, toListing, writeWorkspaceInventory } from "../agents/dataset.ts";
 import { currentListingIds, transitionAppointment } from "../agents/appointments.ts";
 import { APPOINTMENT_STATES, type AgentsStore, type DatasetDoc, type DatasetRowDoc } from "../agents/types.ts";
 import type { ClientSession, WithId } from "mongodb";
@@ -56,7 +56,8 @@ export const propertyRoutes: FastifyPluginAsync<{
       const total = await store.rows.countDocuments(query, { session });
       const properties = rows.map((row) => ({ ...toListing(row, dataset.mapping),
         title: titleField ? row.data[titleField]?.trim() || row.location : row.location,
-        archived: row.archived || row.sourceRetired, retired: row.sourceRetired, ref: row.sourceReference ?? row._id.toHexString().slice(-6),
+        archived: row.archived || row.sourceRetired, retired: row.sourceRetired,
+        held: (row.holds ?? []).map((reason) => HOLD_LABELS[reason]), ref: row.sourceReference ?? row._id.toHexString().slice(-6),
       }));
       return { datasets, dataset, properties, total };
     });
@@ -112,8 +113,12 @@ export const propertyRoutes: FastifyPluginAsync<{
       const saved = await writeWorkspaceInventory(store, dataset, async (session) => {
         if (property && id) {
           const sourceKey = property.sourceKey ?? (!property.workspaceManaged ? sourceRowKey(property.data) : undefined);
+          // The operator's edit resolves terms and price holds; a missing photo stays held until a re-import finds the file.
+          const missingPhoto = !!property.holds?.includes("missing_photo") && property.images.join("|") === images.join("|");
+          const holds = rowHolds(data, mapping, missingPhoto);
           const result = await store.rows.updateOne({ _id: id, datasetId: dataset._id, sourceRetired: { $ne: true } }, {
-            $set: { ...details, ...(sourceKey ? { sourceKey } : {}) },
+            $set: { ...details, ...(sourceKey ? { sourceKey } : {}), ...(holds.length && property.holds?.length ? { holds } : {}) },
+            ...(holds.length && property.holds?.length ? {} : { $unset: { holds: "" } }),
           }, { session });
           return !!result.matchedCount;
         }

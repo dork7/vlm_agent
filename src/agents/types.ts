@@ -7,6 +7,24 @@ export type FieldMapping = Record<FieldRole, string>;
 
 export type MissingImage = { row: number; path: string };
 
+/** Why an imported row is kept out of customer search, cards and booking until an operator resolves it. */
+export const HOLD_REASONS = ["missing_photo", "missing_terms", "unparseable_price"] as const;
+export type HoldReason = (typeof HOLD_REASONS)[number];
+export type HeldRow = { row: number; reference?: string; reasons: HoldReason[] };
+
+/** Counts from the last committed import of the source file. */
+export type ImportReport = {
+  /** Rows of the source file stored by the import. */
+  persisted: number;
+  /** Persisted rows customers can find at import time: current, fresh and not held. */
+  eligible: number;
+  held: HeldRow[];
+  /** Persisted rows excluded as withdrawn or stale (and not held). */
+  excluded: number;
+  /** Rows of the file the importer refused to store. Structural errors reject the whole file, so a stored import has none. */
+  rejected: number;
+};
+
 export type DatasetDoc = {
   _id?: ObjectId;
   name: string;
@@ -18,6 +36,8 @@ export type DatasetDoc = {
   referenceField?: string;
   rowCount: number;
   missingImages: MissingImage[];
+  /** Absent on Datasets imported before import holds existed. */
+  report?: ImportReport;
   importedAt: Date;
   /** Identifies the committed inventory independently of the wall clock. */
   publicationId?: ObjectId;
@@ -44,6 +64,8 @@ export type DatasetRowDoc = {
   sourceKey?: string;
   sourceReference?: string;
   sourceRetired?: boolean;
+  /** Set by import when the row needs operator review; held rows never reach customers. Absent when there is nothing to hold. */
+  holds?: HoldReason[];
   /** "chat" marks a Listing the Property Agent added through the bot. */
   source?: "import" | "chat";
 };

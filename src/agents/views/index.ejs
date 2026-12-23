@@ -21,12 +21,13 @@
 <h2>Datasets</h2>
 <% if (datasets.length === 0) { %><p>No Datasets yet.</p><% } else { %>
 <div class="table-scroll"><table>
-  <thead><tr><th>Name</th><th>File</th><th>Rows</th><th>Mapping</th><th>Missing images</th></tr></thead>
+  <thead><tr><th>Name</th><th>File</th><th>Rows</th><th>Eligible</th><th>Held</th><th>Excluded</th><th>Rejected</th><th>Mapping</th><th>Missing images</th></tr></thead>
   <tbody>
   <% for (const d of datasets) { %>
     <tr>
       <td><a href="/agents/datasets/<%= d._id %>"><%= d.name %></a></td>
       <td><%= d.sourceFile %></td><td><%= d.rowCount %></td>
+      <td><%= d.report?.eligible ?? "—" %></td><td><%= d.report?.held.length ?? "—" %></td><td><%= d.report?.excluded ?? "—" %></td><td><%= d.report?.rejected ?? "—" %></td>
       <td><%= d.mapping ? "Set" : "Needs mapping" %></td><td><%= d.missingImages.length %></td>
     </tr>
   <% } %>

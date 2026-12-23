@@ -36,13 +36,13 @@ describe('Dataset import and search', () => {
     expect(write).toHaveBeenCalledTimes(1);
   });
 
-  it('imports CSV, normalizes unit types, reports missing images, and keeps exact price/payment', async () => {
+  it('imports CSV, normalizes unit types, and keeps exact price/payment', async () => {
     const f = await fixtureDir();
     try {
       const store = createAgentsStore(database().db);
       const dataset = await fixtureDataset(store, f.dir);
       expect(dataset.rowCount).toBe(2);
-      expect(dataset.missingImages).toEqual([{ row: 1, path: 'missing.jpg' }]);
+      expect(dataset.missingImages).toEqual([]);
       const found = await searchListings(store, dataset._id, { location: 'MARINA', unitType: '2BR', maxPrice: 6000 });
       expect(found).toHaveLength(1);
       expect(found[0]).toMatchObject({ unitType: '2BHK', price: 5500, priceText: 'AED 5,500', payment: 'monthly|yearly' });
