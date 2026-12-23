@@ -100,6 +100,7 @@ async function main() {
     defaultTimezone: config.defaultTimezone,
     datasetDir,
     ...listingPolicy,
+    ...(config.customerDataRetentionDays ? { customerDataRetentionDays: config.customerDataRetentionDays } : {}),
   });
   const bot = createTelegramBot(config.telegram.botToken, core);
   try {

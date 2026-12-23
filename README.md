@@ -98,6 +98,10 @@ Appointment history uses the saved Listing summary, viewing time and booking sta
 
 Open **Appointments** for the monthly schedule in your dashboard timezone. It includes existing Telegram requests and new phone requests, with channel and status on each entry. Confirm or decline phone requests in the calendar. Telegram requests continue through the linked Property Agent's buttons and location relay.
 
+### Customer data purge
+
+Admins can open **Purge customer data** (`/agents/purge`) to remove one Customer's stored copies across every bot by channel and chat ID. A preview shows the counts first. Appointments are de-identified by default and can be deleted instead. The audit entry holds counts only. Optional age-based cleanup runs only when `CUSTOMER_DATA_RETENTION_DAYS` is set to a positive whole number of days; it is off by default. See [pilot-data-inventory.md](docs/market/pilot-data-inventory.md#synthetic-deletion-rehearsal-71).
+
 ### Inbound phone setup
 
 1. In the web service environment, set `PROPERTY_VOICE_BOT_ID` to an existing Agent Bot ID with a mapped Dataset and set a random `PROPERTY_VOICE_SECRET` (for example, generate one with `openssl rand -hex 32`). Use the normal isolated Mongo database and `npm ci`. Startup adds the calendar and SIP deduplication indexes to the existing Appointment collection.

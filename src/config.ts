@@ -8,6 +8,8 @@ export type Config = {
   defaultTimezone: string;
   markdownDir: string;
   listingMaxAgeDays?: number;
+  /** Age-based cleanup of Agent Bot customer data (#71); unset means off. No retention period is decided in code. */
+  customerDataRetentionDays?: number;
   telegram: { botToken: string; mode: TelegramMode };
   mongo: { uri: string; dbName: string };
   /** With `local`, an OpenAI-compatible server on this machine whose models are tried after every OpenRouter one. */
@@ -78,6 +80,12 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     throw new ConfigError("LISTING_MAX_AGE_DAYS must be a positive whole number of days.");
   }
 
+  const configuredRetention = value("CUSTOMER_DATA_RETENTION_DAYS");
+  const customerDataRetentionDays = configuredRetention ? Number(configuredRetention) : undefined;
+  if (configuredRetention && (!/^\d+$/.test(configuredRetention) || !Number.isSafeInteger(customerDataRetentionDays) || Number(customerDataRetentionDays) <= 0)) {
+    throw new ConfigError("CUSTOMER_DATA_RETENTION_DAYS must be a positive whole number of days.");
+  }
+
   return {
     port,
     host: value("HOST") ?? "127.0.0.1",
@@ -85,6 +93,7 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     defaultTimezone,
     markdownDir: value("MARKDOWN_DIR") ?? "./markdown",
     ...(listingMaxAgeDays !== undefined ? { listingMaxAgeDays } : {}),
+    ...(customerDataRetentionDays !== undefined ? { customerDataRetentionDays } : {}),
     telegram: { botToken: required("TELEGRAM_BOT_TOKEN"), mode: telegramMode(value) },
     mongo: { uri: required("MONGODB_URI"), dbName: value("MONGODB_DB") ?? "voice_notes_bot" },
     openRouter: {

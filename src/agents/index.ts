@@ -4,6 +4,7 @@ import { createAgentLlm, type AgentLlm } from "./llm.ts";
 import { createBotManager } from "./telegram.ts";
 import { createAgentsStore, ensureAgentsIndexes } from "./types.ts";
 import { seedSampleData } from "./sample.ts";
+import { scheduleRetentionCleanup } from "./purge.ts";
 import type { AgentsOptions } from "./http.ts";
 
 /** Builds the Agent Bots module: its store, engine, Telegram manager and the options for the `/agents` console. */
@@ -12,6 +13,8 @@ export async function createAgents(options: {
   openRouter: { apiKey: string; baseUrl: string; models: string[] };
   defaultTimezone: string;
   listingMaxAgeDays?: number;
+  /** Age-based customer data cleanup; off unless set (#71). */
+  customerDataRetentionDays?: number;
   datasetDir: string;
   llm?: AgentLlm;
 }) {
@@ -30,9 +33,10 @@ export async function createAgents(options: {
   });
   manager.current = createBotManager({ store, engine, datasetDir: options.datasetDir, defaultTimezone: options.defaultTimezone });
   await seedSampleData(store, options.datasetDir);
+  const stopCleanup = options.customerDataRetentionDays ? scheduleRetentionCleanup(store, options.customerDataRetentionDays) : () => {};
   const routes: AgentsOptions = {
     database: options.database, store, engine, manager: manager.current,
     datasetDir: options.datasetDir, defaultTimezone: options.defaultTimezone, listingMaxAgeDays: options.listingMaxAgeDays,
   };
-  return { store, engine, manager: manager.current, routes };
+  return { store, engine, manager: manager.current, routes, stopCleanup };
 }
