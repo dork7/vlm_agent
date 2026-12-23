@@ -33,5 +33,13 @@
   <thead><tr><% for (const f of fields) { %><th><%= f %></th><% } %></tr></thead>
   <tbody><% for (const row of preview) { %><tr><% for (const f of fields) { %><td><%= row[f] %></td><% } %></tr><% } %></tbody>
 </table></div>
+<% if (chatListings.length) { %>
+<h2>Added in chat (<%= chatListings.length %>)</h2>
+<p class="meta">Listings the Property Agent added through the bot. They stay in the Dataset when it is re-imported.</p>
+<div class="table-scroll"><table>
+  <thead><tr><th>Source</th><% for (const f of fields) { %><th><%= f %></th><% } %></tr></thead>
+  <tbody><% for (const row of chatListings) { %><tr><td>chat<%= row.archived ? ' (archived)' : '' %></td><% for (const f of fields) { %><td><%= row.data[f] %></td><% } %></tr><% } %></tbody>
+</table></div>
+<% } %>
 <form method="post" action="/agents/datasets/<%= dataset._id %>/delete"><button type="submit">Delete Dataset</button></form>
 <%- include("../../dashboard/views/footer") %>

@@ -23,3 +23,10 @@ export async function fixtureBot(store: AgentsStore, datasetId: ObjectId | null,
   return { ...doc, _id: insertedId };
 }
 export { createAgentsStore };
+/** Records that a Customer chose and confirmed these Listings, which the one-at-a-time flow requires before booking (ticket 15). */
+export async function confirmListings(store: AgentsStore, botId: ObjectId, channel: string, chatId: string, ...listingIds: ObjectId[]) {
+  await store.chatStates.updateOne({ botId, channel, chatId }, {
+    $set: { confirmedChoices: listingIds, pendingChoice: null },
+    $setOnInsert: { queue: [], shown: listingIds, current: listingIds.at(-1) ?? null },
+  }, { upsert: true });
+}

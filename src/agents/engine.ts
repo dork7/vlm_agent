@@ -1,11 +1,11 @@
 import { ObjectId } from "mongodb";
 import type { Tool } from "../llm/openrouter.ts";
 import { instantToWallClock, todayIn, formatInstant } from "../time.ts";
-import { parseViewingTime } from "./appointments.ts";
+import { parseViewingTime, requestReschedule } from "./appointments.ts";
 import { currentListing, getListing, listingFollowUp, listingFreshness, searchListings, toListing } from "./dataset.ts";
 import { asksPaymentTerms, checkListingQuotes, formatListingRent } from "./quotes.ts";
 import type { AgentChatMessage, AgentLlm } from "./llm.ts";
-import { ACTIVE_APPOINTMENT_STATES, DELIVERY_KINDS, type AgentBotDoc, type AgentsStore, type AppointmentDoc, type DatasetDoc, type Listing } from "./types.ts";
+import { ACTIVE_APPOINTMENT_STATES, DELIVERY_KINDS, type AgentBotDoc, type AgentChatStateDoc, type AgentsStore, type AppointmentDoc, type DatasetDoc, type Listing } from "./types.ts";
 
 export type EngineOptions = {
   store: AgentsStore;
@@ -16,11 +16,24 @@ export type EngineOptions = {
   hooks?: {
     /** Called once a viewing request is saved, so the channel can tell the Property Agent. Failures are the hook's to handle. */
     appointmentRequested?: (appointment: AppointmentDoc & { _id: ObjectId }, bot: AgentBotDoc & { _id: ObjectId }) => Promise<void>;
+    /** Called once a reschedule request is saved, so the channel can show the Property Agent both times. */
+    rescheduleRequested?: (appointment: AppointmentDoc & { _id: ObjectId }, bot: AgentBotDoc & { _id: ObjectId }) => Promise<void>;
   };
 };
 
 export type ChatInput = { botId: ObjectId; channel: string; chatId: string; text: string; customerName?: string | null; requestId?: string };
-export type ChatReply = { text: string; listings: Listing[] };
+/** Suggested next steps a channel can render as buttons; each label also works as typed text. */
+export type ChatAction = "show_another" | "like_this" | "yes_choice" | "no_choice";
+export const CHAT_ACTION_LABELS: Record<ChatAction, string> = { show_another: "Show another", like_this: "I like this one", yes_choice: "Yes, that one", no_choice: "No, keep looking" };
+export type ChatReply = { text: string; listings: Listing[]; actions?: ChatAction[] };
+
+/** Most options one search offers, one at a time (ticket 15). */
+const MAX_QUEUE = 5;
+const SHOW_ANOTHER = /^(show another|next|more|show more|another|another one|no,? keep looking|keep looking|show others)[.!]?$/i;
+const LIKE_THIS = /^(i like this one|i like this|i like it|this one)[.!]?$/i;
+const CONFIRM_CHOICE = /^(yes|yes,? that one|yes please|correct|that's right|that is right)[.!]?$/i;
+const ORDINALS: Record<string, number> = { first: 0, second: 1, third: 2, fourth: 3, fifth: 4, "1st": 0, "2nd": 1, "3rd": 2, "4th": 3, "5th": 4 };
+const PICK_ORDINAL = /^(?:i (?:like|want|choose|pick|will take|'ll take) )?(?:the )?(first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th)(?: one| option)?[.!]?$/i;
 
 const MAX_HISTORY = 20;
 const MAX_ROUNDS = 6;
@@ -70,6 +83,23 @@ export function createEngine(options: EngineOptions) {
     },
   };
 
+  const rescheduleTool: Tool = {
+    type: "function",
+    function: {
+      name: "request_reschedule",
+      description: "Ask the Property Agent to move one of this Customer's confirmed viewings to a new date and time. The old time stands until the Property Agent accepts.",
+      parameters: {
+        type: "object",
+        properties: {
+          appointment_id: { type: "string", description: "One of this Customer's reschedulable appointment ids" },
+          date: { type: "string", description: "YYYY-MM-DD in the bot's timezone" },
+          time: { type: "string", description: "HH:MM, 24-hour, in the bot's timezone" },
+        },
+        required: ["appointment_id", "date", "time"],
+      },
+    },
+  };
+
   const systemPrompt = (bot: AgentBotDoc, dataset: DatasetDoc | null, locations: string[], unitTypes: string[]) => {
     const today = todayIn(now(), defaultTimezone);
     const clock = instantToWallClock(now(), defaultTimezone);
@@ -85,7 +115,9 @@ export function createEngine(options: EngineOptions) {
         "- Listing photos and a price card are attached automatically for the listings your search returns, so do not paste image links; you may refer to them briefly.",
         "- If the location or unit type is missing, ask for it before searching.",
         "- If nothing current matches, offer to have a Property Agent check availability without promising a match or a callback. Label any alternatives as such.",
-        "- When the customer likes a listing, offer to schedule a viewing. Collect a date and time, then call book_appointment. If it fails, tell the customer why and ask again.",
+        "- Search results are offered to the customer one at a time by code. Ask whether they want another option. When they choose one, the choice is confirmed with them before a viewing is offered. Do not book a listing they have not confirmed.",
+        "- When the customer has confirmed a listing and gives a date and time, call book_appointment. If it fails, tell the customer why and ask again.",
+        "- To move a confirmed viewing, call request_reschedule with one of this customer's appointment ids. If they have several, ask which one. The old time stands until the Property Agent accepts.",
         "- You cannot confirm, decline or share the exact location of a viewing; only the Property Agent can. After booking say the request is waiting for the Property Agent.",
         `- Today is ${today.weekday} ${today.date}, now ${clock.time}, timezone ${defaultTimezone}. Resolve words like "tomorrow" to a real date.`,
       ].join("\n"),
@@ -118,7 +150,8 @@ export function createEngine(options: EngineOptions) {
     const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
     const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
     const skip = new Set(Array.isArray(args.skip_ids) ? args.skip_ids.map(String) : []);
-    const limit = Math.min(num(args.limit) ?? bot.persona.maxResults, bot.persona.maxResults);
+    // The queue offers at most this many options, one at a time.
+    const limit = Math.max(1, Math.min(num(args.limit) ?? bot.persona.maxResults, bot.persona.maxResults, MAX_QUEUE));
     const filters = {
       location: str(args.location), unitType: str(args.unit_type), minPrice: num(args.min_price), maxPrice: num(args.max_price),
       sort: args.sort === "price_desc" ? ("price_desc" as const) : ("price_asc" as const),
@@ -162,6 +195,11 @@ export function createEngine(options: EngineOptions) {
     if (!listing) return { ok: false, error: listingFollowUp, unavailableListing: true };
     if (!(at instanceof Date)) return { ok: false, error: at.error };
     if (at.getTime() <= now().getTime()) return { ok: false, error: "That time is in the past. Please choose a future date and time." };
+    // Ticket 15: code, not the LLM, enforces that the Customer confirmed this Listing first.
+    const chat = await store.chatStates.findOne({ botId: bot._id, channel: input.channel, chatId: input.chatId });
+    if (!chat?.confirmedChoices?.some((id) => id.equals(listingId))) {
+      return { ok: false, error: "The Customer must choose and confirm this Listing in this chat before a viewing can be requested.", needsConfirmation: true };
+    }
     const customer = { channel: input.channel, chatId: input.chatId, name: input.customerName ?? null };
     const activeKey = { ...customerKey, listingId, scheduledFor: at, state: { $in: ACTIVE_APPOINTMENT_STATES } };
     const appointmentId = new ObjectId();
@@ -190,10 +228,94 @@ export function createEngine(options: EngineOptions) {
     }
   }
 
+  async function reschedule(bot: AgentBotDoc & { _id: ObjectId }, input: ChatInput, args: Record<string, unknown>) {
+    const id = String(args.appointment_id ?? "");
+    if (!/^[0-9a-f]{24}$/i.test(id)) return { ok: false, error: "Choose one of this Customer's confirmed viewings." };
+    const appointment = await store.appointments.findOne({ _id: new ObjectId(id), botId: bot._id, "customer.channel": input.channel, "customer.chatId": input.chatId });
+    if (!appointment || (appointment.state !== "confirmed" && appointment.state !== "location-shared")) {
+      return { ok: false, error: "That is not a confirmed viewing belonging to this Customer." };
+    }
+    const at = parseViewingTime(String(args.date ?? ""), String(args.time ?? ""), defaultTimezone);
+    if (!(at instanceof Date)) return { ok: false, error: at.error };
+    if (at.getTime() <= now().getTime()) return { ok: false, error: "That time is in the past. Please choose a future date and time." };
+    const moved = await requestReschedule(store, appointment._id, at);
+    if (!moved.ok) return { ok: false, error: "That viewing cannot be moved to that time right now." };
+    try { await hooks?.rescheduleRequested?.(moved.appointment, bot); } catch { /* delivery is tracked by the channel */ }
+    return {
+      ok: true, status: "reschedule-requested",
+      note: `The current time, ${formatInstant(appointment.scheduledFor, defaultTimezone)}, stands while the Property Agent reviews ${formatInstant(at, defaultTimezone)}.`,
+    };
+  }
+
+  type ChatKey = { botId: ObjectId; channel: string; chatId: string };
+  const emptyChat = (key: ChatKey): AgentChatStateDoc => ({ ...key, queue: [], shown: [], current: null, pendingChoice: null, confirmedChoices: [] });
+  async function saveChat(key: ChatKey, previous: AgentChatStateDoc | null, changes: Partial<AgentChatStateDoc>) {
+    const { _id: _ignored, ...base } = { ...emptyChat(key), ...previous } as AgentChatStateDoc & { _id?: ObjectId };
+    await store.chatStates.replaceOne(key, { ...base, ...changes, ...key }, { upsert: true });
+  }
+  async function saveTurn(key: ChatKey, text: string, reply: string, listings: Listing[]) {
+    const askedAt = now();
+    await store.messages.insertMany([
+      { ...key, role: "customer", text, listingIds: [], createdAt: askedAt },
+      { ...key, role: "bot", text: reply, listingIds: listings.map((l) => new ObjectId(l.id)), createdAt: new Date(askedAt.getTime() + 1) },
+    ]);
+  }
+  const currentFor = async (bot: AgentBotDoc, id: ObjectId | null | undefined) => {
+    const listing = id && bot.datasetId ? await getListing(store, bot.datasetId, String(id), freshness()) : null;
+    return listing ? { ...listing, priceText: formatListingRent(listing.priceText) } : null;
+  };
+  const describeChoice = (l: Listing) => `${l.unitType} in ${l.location}${l.priceText ? ` at ${l.priceText}` : ""}. Payment terms: ${l.payment.trim() || "not specified"}`;
+
+  /** Show another, pick and confirm are answered in code so the LLM cannot skip the confirmation (ticket 15). */
+  async function choiceStep(bot: AgentBotDoc & { _id: ObjectId }, key: ChatKey, chat: AgentChatStateDoc | null, text: string): Promise<ChatReply | null> {
+    if (!chat?.shown.length) return null;
+    const said = text.trim();
+    if (SHOW_ANOTHER.test(said)) {
+      let queue = chat.queue;
+      let next: Listing | null = null;
+      let nextId: ObjectId | undefined;
+      while (!next && queue.length) {
+        nextId = queue[0]!;
+        queue = queue.slice(1);
+        next = await currentFor(bot, nextId);
+      }
+      if (!next || !nextId) {
+        await saveChat(key, chat, { queue: [], pendingChoice: null });
+        return { text: "Those are all the options in this search. You can pick one you have already seen, for example \"the first one\", or tell me a new area, unit type or budget.", listings: [] };
+      }
+      await saveChat(key, chat, { queue, shown: [...chat.shown, nextId], current: nextId, pendingChoice: null, confirmedChoices: [] });
+      return { text: "Want to see another option?", listings: [next], actions: ["show_another", "like_this"] };
+    }
+    const ordinal = PICK_ORDINAL.exec(said)?.[1]?.toLowerCase();
+    if (LIKE_THIS.test(said) || ordinal) {
+      const id = ordinal ? chat.shown[ORDINALS[ordinal]!] : chat.current;
+      const listing = await currentFor(bot, id);
+      if (!listing || !id) return { text: "I can only confirm an option I have shown you that is still available. Ask to see another option or start a new search.", listings: [] };
+      await saveChat(key, chat, { pendingChoice: id });
+      return { text: `So you would like the ${describeChoice(listing)}. Is that right?`, listings: [], actions: ["yes_choice", "no_choice"] };
+    }
+    if (chat.pendingChoice && CONFIRM_CHOICE.test(said)) {
+      const listing = await currentFor(bot, chat.pendingChoice);
+      const confirmed = chat.confirmedChoices ?? [];
+      await saveChat(key, chat, { pendingChoice: null, confirmedChoices: listing && !confirmed.some((id) => id.equals(chat.pendingChoice!)) ? [...confirmed, chat.pendingChoice] : confirmed });
+      return listing
+        ? { text: `Great, the ${listing.unitType} in ${listing.location}. Would you like to arrange a viewing? Tell me a day and time.`, listings: [] }
+        : { text: `${listingFollowUp} Tell me what you would like to search for.`, listings: [] };
+    }
+    return null;
+  }
+
   return {
     async handleMessage(input: ChatInput): Promise<ChatReply> {
       const bot = await store.bots.findOne({ _id: input.botId });
       if (!bot) throw new EngineError("That Agent Bot does not exist.");
+      const chatKey: ChatKey = { botId: bot._id, channel: input.channel, chatId: input.chatId };
+      const chat = await store.chatStates.findOne(chatKey);
+      const step = await choiceStep(bot, chatKey, chat, input.text);
+      if (step) {
+        await saveTurn(chatKey, input.text, step.text, step.listings);
+        return step;
+      }
       const dataset = bot.datasetId ? await store.datasets.findOne({ _id: bot.datasetId }) : null;
       const searchable = dataset?.mapping && bot.datasetId;
       const listingFilter = { datasetId: searchable || undefined, ...currentListing(freshness()) };
@@ -207,7 +329,12 @@ export function createEngine(options: EngineOptions) {
         ...context.messages,
         { role: "user", content: input.text },
       ];
-      const tools = [...(searchable ? [searchTool] : []), ...(bot.datasetId ? [bookTool] : [])];
+      const reschedulable = await store.appointments.find({ ...{ botId: bot._id, "customer.channel": input.channel, "customer.chatId": input.chatId }, state: { $in: ["confirmed", "location-shared"] } })
+        .sort({ scheduledFor: 1 }).limit(10).toArray();
+      if (reschedulable.length) {
+        messages.splice(1, 0, { role: "system", content: `This customer's reschedulable viewings: ${reschedulable.map((a) => `id ${a._id}: ${a.listingSummary}, ${formatInstant(a.scheduledFor, defaultTimezone)}`).join(" | ")}. Never use an appointment id outside this list.` });
+      }
+      const tools = [...(searchable ? [searchTool] : []), ...(bot.datasetId ? [bookTool] : []), ...(reschedulable.length ? [rescheduleTool] : [])];
       const askedAt = now();
       let shown: Listing[] = [];
       let text: string | null = null;
@@ -215,6 +342,9 @@ export function createEngine(options: EngineOptions) {
       let exactMatch: boolean | undefined;
       let unavailableViewing = false;
       let requestedViewing = false;
+      let searched = false;
+      let needsConfirmation = false;
+      let rescheduleText: string | null = null;
 
       for (let round = 0; round < MAX_ROUNDS && text === null; round++) {
         const reply = await llm({ messages, tools, ...(bot.persona.model ? { model: bot.persona.model } : {}), temperature: bot.persona.temperature });
@@ -231,6 +361,7 @@ export function createEngine(options: EngineOptions) {
             const found = await runSearch(bot, args);
             exactMatch = found.exactMatch;
             shown = found.listings;
+            searched = true;
             for (const listing of shown) context.listings.set(listing.id, listing);
             result = found.result;
           } else if (call.name === "book_appointment" && bot.datasetId) {
@@ -238,7 +369,12 @@ export function createEngine(options: EngineOptions) {
             viewingResults.push(booking.note ?? booking.error);
             unavailableViewing ||= booking.unavailableListing === true;
             requestedViewing ||= booking.ok;
+            needsConfirmation ||= booking.needsConfirmation === true;
             result = booking;
+          } else if (call.name === "request_reschedule" && reschedulable.length) {
+            const moved = await reschedule(bot, input, args);
+            rescheduleText = moved.ok ? `Your request to move the viewing was sent. ${moved.note}` : `I couldn't request that change: ${moved.error}`;
+            result = moved;
           } else result = { error: `Unknown tool ${call.name}.` };
           messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify(result) });
         }
@@ -270,17 +406,39 @@ export function createEngine(options: EngineOptions) {
       if (!needsCurrentListing && !valid && viewingResults.length > 0) {
         text = [...new Set(viewingResults), text].join("\n\n");
       }
+      let actions: ChatAction[] | undefined;
+      if (searched && shown.length) {
+        // One option at a time: the rest wait in the chat's queue for "Show another".
+        const [first, ...rest] = shown;
+        shown = [first!];
+        await saveChat(chatKey, chat, {
+          queue: rest.map((l) => new ObjectId(l.id)), shown: [new ObjectId(first!.id)], current: new ObjectId(first!.id), pendingChoice: null, confirmedChoices: [],
+        });
+        // The reply text keeps its grounded wording; the buttons offer the next option or this one.
+        actions = ["show_another", "like_this"];
+      } else if (needsConfirmation && !requestedViewing) {
+        const current = chat?.current ? await currentFor(bot, chat.current) : null;
+        text = current
+          ? `Before I request a viewing, please confirm the Listing you want: is it the ${describeChoice(current)}?`
+          : "Please choose a Listing and confirm it first. Then I can arrange a viewing.";
+        if (current) {
+          await saveChat(chatKey, chat, { pendingChoice: chat!.current });
+          actions = ["yes_choice", "no_choice"];
+        }
+      }
+      if (rescheduleText) text = rescheduleText;
       const finalText = (text ?? "").trim() || "Sorry, I couldn't work that out. Could you say it another way?";
       await store.messages.insertMany([
         { botId: bot._id, channel: input.channel, chatId: input.chatId, role: "customer", text: input.text, listingIds: [], createdAt: askedAt },
         { botId: bot._id, channel: input.channel, chatId: input.chatId, role: "bot", text: finalText, listingIds: shown.map((l) => new ObjectId(l.id)), createdAt: new Date(askedAt.getTime() + 1) },
       ]);
-      return { text: finalText, listings: shown };
+      return { text: finalText, listings: shown, ...(actions ? { actions } : {}) };
     },
 
     /** Forgets one chat's history (the console's Reset); other chats and bots are untouched. */
     async resetChat(botId: ObjectId, channel: string, chatId: string): Promise<void> {
       await store.messages.deleteMany({ botId, channel, chatId });
+      await store.chatStates.deleteOne({ botId, channel, chatId });
     },
   };
 }

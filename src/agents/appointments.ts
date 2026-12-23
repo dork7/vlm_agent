@@ -1,7 +1,8 @@
+import { randomBytes } from "node:crypto";
 import { ObjectId } from "mongodb";
 import { instantToWallClock, wallClockToInstant } from "../time.ts";
 import { currentListing, listingFreshness } from "./dataset.ts";
-import type { AgentsStore, AppointmentDoc, AppointmentState } from "./types.ts";
+import type { AgentsStore, AppointmentDoc, AppointmentState, DeliveryStatus } from "./types.ts";
 
 /** The only moves an Appointment can make; nothing else, and nobody but the Property Agent, advances it past "requested". */
 const TRANSITIONS: Record<AppointmentState, AppointmentState[]> = {
@@ -9,9 +10,15 @@ const TRANSITIONS: Record<AppointmentState, AppointmentState[]> = {
   confirmed: ["location-shared"],
   declined: [],
   "location-shared": [],
+  // Entered and left only through requestReschedule and decideReschedule.
+  "reschedule-requested": [],
 };
 
-export type Transition = { ok: true; appointment: AppointmentDoc & { _id: ObjectId } } | { ok: false; reason: "not-found" | "invalid"; current?: AppointmentState };
+export type Transition = { ok: true; appointment: AppointmentDoc & { _id: ObjectId } } | { ok: false; reason: "not-found" | "invalid" | "conflict"; current?: AppointmentState };
+
+const RESCHEDULABLE = ["confirmed", "location-shared"] as const;
+const pendingDelivery = (): DeliveryStatus => ({ status: "pending", attempts: 0, lastAttemptAt: null, deliveredAt: null, error: null });
+const isDuplicateKey = (error: unknown) => !!error && typeof error === "object" && "code" in error && error.code === 11000;
 
 export async function currentListingIds(
   store: AgentsStore,
@@ -49,6 +56,55 @@ export async function transitionAppointment(
   if (moved) return { ok: true, appointment: moved as AppointmentDoc & { _id: ObjectId } };
   const current = await store.appointments.findOne({ _id: id });
   return current ? { ok: false, reason: "invalid", current: current.state } : { ok: false, reason: "not-found" };
+}
+
+/**
+ * Asks to move a confirmed viewing. The Appointment keeps its identity, listing and current time; it only
+ * records the requested time until the Property Agent decides, so it never shows as confirmed at the new time early.
+ */
+export async function requestReschedule(store: AgentsStore, id: ObjectId, at: Date): Promise<Transition> {
+  const current = await store.appointments.findOne({ _id: id });
+  if (!current) return { ok: false, reason: "not-found" };
+  if (current.state !== "confirmed" && current.state !== "location-shared") return { ok: false, reason: "invalid", current: current.state };
+  if (current.scheduledFor.getTime() === at.getTime()) return { ok: false, reason: "invalid", current: current.state };
+  const moved = await store.appointments.findOneAndUpdate(
+    { _id: id, state: current.state },
+    { $set: {
+      state: "reschedule-requested", previousAt: current.scheduledFor, requestedAt: at,
+      rescheduleToken: randomBytes(6).toString("hex"), stateBeforeReschedule: current.state,
+      "delivery.reschedule": pendingDelivery(), "delivery.rescheduleDecision": pendingDelivery(),
+    } },
+    { returnDocument: "after" },
+  );
+  return moved ? { ok: true, appointment: moved } : { ok: false, reason: "invalid", current: current.state };
+}
+
+/** The Property Agent's answer to a reschedule: accept moves to the requested time, decline keeps the old one. Either way the earlier state returns. */
+export async function decideReschedule(store: AgentsStore, id: ObjectId, token: string, accept: boolean, now: () => Date = () => new Date()): Promise<Transition> {
+  const current = await store.appointments.findOne({ _id: id });
+  if (!current) return { ok: false, reason: "not-found" };
+  if (current.state !== "reschedule-requested" || current.rescheduleToken !== token || !current.previousAt || !current.requestedAt) {
+    return { ok: false, reason: "invalid", current: current.state };
+  }
+  const decidedAt = now();
+  const restored = RESCHEDULABLE.find((state) => state === current.stateBeforeReschedule) ?? "confirmed";
+  try {
+    const moved = await store.appointments.findOneAndUpdate(
+      { _id: id, state: "reschedule-requested", rescheduleToken: token },
+      {
+        $set: { state: restored, scheduledFor: accept ? current.requestedAt : current.scheduledFor, requestedAt: null, rescheduleToken: null, stateBeforeReschedule: null },
+        $push: { timeHistory: { previousAt: current.previousAt, requestedAt: current.requestedAt, decidedAt, accepted: accept } },
+      },
+      { returnDocument: "after" },
+    );
+    if (moved) return { ok: true, appointment: moved };
+  } catch (error) {
+    // Another open viewing of the same Listing for this Customer already holds the requested time.
+    if (isDuplicateKey(error)) return { ok: false, reason: "conflict", current: current.state };
+    throw error;
+  }
+  const after = await store.appointments.findOne({ _id: id });
+  return after ? { ok: false, reason: "invalid", current: after.state } : { ok: false, reason: "not-found" };
 }
 
 /** Resolves a date and time on the bot's wall clock so past Appointments can also be looked up. */
