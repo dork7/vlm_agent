@@ -849,7 +849,7 @@ describe('Agent engine', () => {
       await input('book it');
       expect(results.at(-1)).toMatchObject({ ok: true, status: 'requested' });
       expect(await store.appointments.countDocuments({ botId: bot._id })).toBe(1);
-      const history = await store.messages.find({ botId: bot._id, chatId: '101', role: 'bot' }).sort({ createdAt: 1 }).toArray();
+      const history = await store.messages.find({ botId: bot._id, chatId: '101', role: 'bot' }).sort({ _id: 1 }).toArray();
       expect(history.slice(0, 3).map((m) => m.listingIds.map(String))).toEqual([[first.listings[0]!.id], [], [second.listings[0]!.id]]);
       await engine.resetChat(bot._id, 'telegram', '101');
       expect(await store.chatStates.countDocuments({ botId: bot._id })).toBe(0);

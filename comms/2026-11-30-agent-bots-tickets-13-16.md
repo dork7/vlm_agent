@@ -35,3 +35,12 @@ Task: Codex implements four follow-up tickets in `.scratch/realestate-agent-bots
 - Ticket 16: done. Added fake Telegram tests for reply keyboard, multiple waiting Appointments, pin review, stranger press, removal and already-shared refusal. Harness renders the reply button.
 - The harness's `MOCK_LLM=1` mode now requests Dataset searches, bookings and reschedules, so the new flows can be tried without OpenRouter. The Property Agent pane accepts JPEG photo uploads.
 - Verification: `npx tsc --noEmit` passed; `npx vitest run test/agents/pure.test.ts` passed (3 tests); `git diff --check` passed. `npx vitest run test/agents` could not run the Mongo-backed files `dataset.test.ts`, `engine.test.ts`, `telegram.test.ts`, `http.test.ts`, and `e2e.test.ts` because of the `listen EPERM` sandbox restriction. No live Telegram or OpenRouter calls were made. No commit or push.
+
+## 2026-12-24: Rebase onto main for issue #66 (claude)
+PR #65 conflicted with main in 18 files. The four tickets were rebuilt on `dork7/agent-bots-tickets-13-16-rebased` on top of main's quote grounding (#19), replay protection (#30/#31), delivery claims (#32/#33), index compatibility (#62) and stable listing references (#63/#64).
+- Some decisions above no longer hold after the rebase. Chat Listings are now saved through main's workspace inventory write as `workspaceManaged` rows with `source: "chat"`, so `importDataset` is unchanged. The Dataset page keeps its file preview and adds an "Added in chat" table.
+- `ACTIVE_APPOINTMENT_STATES` and the active-booking index are unchanged. `reschedule-requested` is outside them, and reschedule notices use the new delivery kinds `reschedule` and `rescheduleDecision`.
+- The search reply keeps main's grounded text. The engine limits the reply to one card and adds Show another / I like this one actions. The booking guard runs after listing and time validation and accepts any Listing confirmed since the last search (`confirmedChoices`).
+- The pin is echoed as a map link, not with sendLocation, and is relayed through main's `deliver("location")`. Only one location prompt is out at a time.
+- The voice login wording from PR #65 was dropped because main already has the current wording.
+- Existing tests changed only where a ticket contradicts them: booking tests seed a confirmed choice, multi-card assertions expect one card, and pin tests tap Yes, share.

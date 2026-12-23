@@ -31,3 +31,8 @@
 - Bound each reschedule button to a unique request token so an old button cannot decide a later request for the same Appointment. A pin replied to an expired location prompt now gets a clear refusal instead of falling through to another Appointment. Added regression checks to the Telegram adapter tests.
 - Corrected saved photo paths for chat-added Listings so Customer cards can load their images from `dataset/images/`.
 - Bound each location approval to the pin the Property Agent saw, so an old approval button cannot share a replacement pin.
+
+## 2026-12-24: Rebase of tickets 13–16 onto main (issue #66)
+- Rebuilt PR #65 on current main and kept main's quote grounding, replay protection, delivery claims, index compatibility and stable listing references. The details are in `comms/2026-11-30-agent-bots-tickets-13-16.md`.
+- Reschedule keeps the Appointment `_id`, `listingId` and `scheduledFor` until the Property Agent confirms a token-bound button. The new delivery kinds `reschedule` and `rescheduleDecision` are tracked and can be retried.
+- Chat Listings live in `src/agents/listing-drafts.ts` and are saved through `writeWorkspaceInventory`, so re-import retains them.
