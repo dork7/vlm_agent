@@ -23,6 +23,8 @@ const HUMAN_REQUEST = [
   new RegExp(String.raw`\b(speak|talk|chat) (to|with) ${PERSON}\b`, "i"),
   new RegExp(String.raw`\b(have|get|want|need) ${PERSON}( to)? (call|phone|ring|contact)\b`, "i"),
   /\b(call me|phone me|ring me)( back)?\s*(please|pls|\?|$)/i,
+  /\b(need|want) (a |an |some |to speak to a |to talk to a )?(real |actual )?(human|person)\b/i,
+  /^\s*(a )?(human|real person|person)( please| pls)?[.!?]*\s*$/i,
 ];
 
 /** H1 (a person should call) and H4 (stop messaging) triggers from docs/market/inbound-takeover.md. Opt-out wins. */

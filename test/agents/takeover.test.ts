@@ -28,8 +28,11 @@ function fakeTransport() {
   bot.botInfo = { id: 123456, is_bot: true, first_name: 'Homes', username: 'homes_bot', can_join_groups: true, can_read_all_group_messages: false, supports_inline_queries: false } as never;
   const calls: Array<{ method: string; payload: any }> = [];
   let next = 1000;
+  /** Runs before a call is answered, so a test can change state mid-flow. */
+  let onCall: (method: string, payload: any) => Promise<void> = async () => {};
   bot.api.config.use(async (_prev, method, payload) => {
     calls.push({ method, payload });
+    await onCall(method, payload);
     const p = payload as Record<string, any>;
     if (method === 'sendMessage') return { ok: true, result: { message_id: next++, date: 0, chat: { id: p.chat_id, type: 'private', first_name: 'Test' }, text: p.text } } as never;
     return { ok: true, result: true } as never;
@@ -38,6 +41,7 @@ function fakeTransport() {
   const chat = (id: number) => ({ id, type: 'private', first_name: 'Test' });
   return {
     bot, calls,
+    beforeCall: (hook: (method: string, payload: any) => Promise<void>) => { onCall = hook; },
     /** Calls that reached the Customer's chat. */
     toCustomer: () => calls.filter((c) => String(c.payload?.chat_id) === String(CUSTOMER)),
     toAgent: () => calls.filter((c) => String(c.payload?.chat_id) === String(AGENT_ID)),
@@ -97,13 +101,13 @@ async function setup(store: AgentsStore, datasetDir: string, datasetId: ObjectId
 
 describe('takeover triggers', () => {
   it('detects H1 requests for a person and H4 opt-outs without catching ordinary chat', () => {
-    for (const text of ['Can a person call me?', 'could someone call me please', 'I want to speak to a human', 'Can I talk to a real agent?', 'please have an agent call me', 'Call me back please', 'Can the agent call me tomorrow?', 'Can I speak to the owner?', "Don't text me, call me", 'do not message me, phone me tomorrow']) {
+    for (const text of ['Can a person call me?', 'could someone call me please', 'I want to speak to a human', 'Can I talk to a real agent?', 'please have an agent call me', 'Call me back please', 'Can the agent call me tomorrow?', 'Can I speak to the owner?', "Don't text me, call me", 'do not message me, phone me tomorrow', 'I need a human', 'I want a real person', 'Human please']) {
       expect(detectTakeoverTrigger(text), text).toBe('human-request');
     }
     for (const text of ['Stop messaging me', 'STOP', 'please stop texting me', "Don't contact me again", 'unsubscribe', 'Leave me alone. Can a person call me?', 'Please stop sending me listings', 'stop sending listings', "Don't text me"]) {
       expect(detectTakeoverTrigger(text), text).toBe('opt-out');
     }
-    for (const text of ['2 bed in Marina', 'Show another', 'I like this one', 'Is there a bus stop nearby?', 'Can I see it tomorrow at 10?', 'What does the agent fee cover?', 'Can the owner lower the rent?', 'Does the price stop at 5000?']) {
+    for (const text of ['2 bed in Marina', 'Show another', 'I like this one', 'Is there a bus stop nearby?', 'Can I see it tomorrow at 10?', 'What does the agent fee cover?', 'Can the owner lower the rent?', 'Does the price stop at 5000?', 'Is the building pet friendly for humans and dogs?']) {
       expect(detectTakeoverTrigger(text), text).toBeNull();
     }
   });
@@ -359,6 +363,49 @@ describe('conversation-level human takeover', () => {
       expect(t.tg.toCustomer()).toEqual([]);
       await t.tg.message(AGENT_ID, '/addproperty');
       expect(t.tg.toAgent().map((c) => c.payload.text)).toContain("Let's add a Listing. I'll ask for each detail in turn.");
+    } finally { await f.cleanup(); }
+  });
+
+  it('logs button presses from a gated Customer, including forged draft: and takeover: data, and answers none of them', async () => {
+    const f = await fixtureDir();
+    try {
+      const store = createAgentsStore(database().db);
+      const t = await setup(store, f.dir);
+      expect((await t.takeover.claim(t.key, A1)).ok).toBe(true);
+      const owned = (await t.takeover.get(t.key))!;
+      const callsBefore = t.tg.calls.length;
+      await t.tg.press(CUSTOMER, 'draft:save');
+      await t.tg.press(CUSTOMER, `takeover:${CUSTOMER}:${owned.revision}`);
+      await t.tg.press(CUSTOMER, 'choice:show_another');
+      expect(t.tg.calls.slice(callsBefore)).toEqual([]);
+      expect(t.model.calls()).toBe(0);
+      expect((await t.logs()).map((m) => m.text)).toEqual(['[Button] draft:save', `[Button] takeover:${CUSTOMER}:${owned.revision}`, '[Button] Show another']);
+      expect(await t.takeover.get(t.key)).toMatchObject({ revision: owned.revision, owner: { id: String(AGENT_ID) } });
+    } finally { await f.cleanup(); }
+  });
+
+  it('does not send a viewing location when the chat is claimed between the gate check and the send', async () => {
+    const f = await fixtureDir();
+    try {
+      const store = createAgentsStore(database().db);
+      const t = await setup(store, f.dir);
+      const pending = () => ({ status: 'pending' as const, attempts: 0, lastAttemptAt: null, deliveredAt: null, error: null });
+      const confirmed = (await store.appointments.insertOne({
+        botId: t.doc._id, listingId: new ObjectId(), listingSummary: 'studio in Downtown', customer: { channel: 'telegram', chatId: String(CUSTOMER), name: null },
+        scheduledFor: new Date('2026-12-02T12:00:00Z'), state: 'confirmed', agentNotifiedAt: t.clock.now(), locationPromptMessageId: null, createdAt: t.clock.now(), decidedAt: t.clock.now(), locationSharedAt: null,
+        delivery: { agent: pending(), decision: pending(), location: pending(), locationNotice: pending() }, pendingLocation: { latitude: 25.1, longitude: 55.2, token: 'abcdefabcdef' },
+      })).insertedId;
+      // A1 claims the chat the moment the bot acknowledges the "Yes, share" tap, after the first gate check.
+      t.tg.beforeCall(async (method, payload) => {
+        if (method === 'answerCallbackQuery' && payload.text === 'Sharing the location') await t.takeover.claim(t.key, A1);
+      });
+      await t.tg.press(AGENT_ID, `loc:${confirmed}:abcdefabcdef:yes`);
+      expect(t.tg.calls.filter((c) => c.method === 'sendLocation')).toEqual([]);
+      expect(t.tg.toCustomer()).toEqual([]);
+      expect(t.tg.toAgent().at(-1)!.payload.text).toBe('This chat is with a person. The location was not sent.');
+      expect(await store.appointments.findOne({ _id: confirmed })).toMatchObject({
+        state: 'confirmed', pendingLocation: { token: 'abcdefabcdef' }, delivery: { location: { status: 'failed', error: 'Not sent: the chat was taken over by a person.' } },
+      });
     } finally { await f.cleanup(); }
   });
 });

@@ -68,6 +68,9 @@ const when = (a: AppointmentDoc, tz: string) => `${a.listingSummary} on ${format
 type DeliveryResult = "sent" | "failed" | "needs-review" | "unavailable" | "paused";
 const telegramChat = (botId: ObjectId, chatId: string | number): ChatKey => ({ botId, channel: TELEGRAM_CHANNEL, chatId: String(chatId) });
 
+/** Thrown inside a send closure when the Customer's chat was taken over after the earlier gate check. */
+class ChatPaused extends Error {}
+
 async function deliver(
   store: AgentsStore, id: ObjectId, kind: DeliveryKind, now: () => Date,
   send: () => Promise<void | Pick<Partial<AppointmentDoc>, "agentNotifiedAt" | "locationPromptMessageId">>,
@@ -78,6 +81,11 @@ async function deliver(
   try {
     evidence = await send();
   } catch (error) {
+    if (error instanceof ChatPaused) {
+      // Nothing reached Telegram. "failed" keeps the notice retryable once the chat is resumed.
+      await finishDelivery(store, id, kind, attempt, "failed", now, "Not sent: the chat was taken over by a person.");
+      return "paused";
+    }
     const rejected = error instanceof GrammyError && error.error_code >= 400 && error.error_code < 500;
     const status = rejected ? "failed" : "needs-review";
     await finishDelivery(store, id, kind, attempt, status, now, rejected ? "Telegram rejected the message." : "Telegram delivery could not be verified.");
@@ -299,6 +307,11 @@ export function installHandlers(bot: Bot, ctx: HandlerContext): void {
   bot.on("callback_query:data", async (c) => {
     const data = c.callbackQuery.data;
     if (!active()) { await c.answerCallbackQuery().catch(() => undefined); return; }
+    // #67: a button press from a gated Customer chat, including a forged draft: or takeover: one, is logged and gets no answer.
+    const pressedIn = c.chat?.id ?? c.from.id;
+    const pressedBy = await freshBot();
+    const choiceLabel = CHOICE_BUTTON.exec(data)?.[1];
+    if (pressedBy && await storeIfGated(pressedBy, c.from.id, pressedIn, `[Button] ${choiceLabel ? CHAT_ACTION_LABELS[choiceLabel as ChatAction] : data}`.slice(0, 200))) return;
 
     if (data.startsWith("draft:")) {
       const current = await freshBot();
@@ -410,8 +423,15 @@ export function installHandlers(bot: Bot, ctx: HandlerContext): void {
     await c.answerCallbackQuery({ text: "Sharing the location" }).catch(() => undefined);
     if (appointment.delivery?.location?.status !== "sent") {
       const result = await deliver(store, appointment._id, "location", now, async () => {
+        // Re-checked here: the chat may have been claimed after the check above.
+        if (await takeover.isGated(telegramChat(botId, appointment.customer.chatId))) throw new ChatPaused();
         await c.api.sendLocation(Number(appointment.customer.chatId), held.latitude, held.longitude);
       }).catch(() => "needs-review" as const);
+      if (result === "paused") {
+        // The pin stays held for after the chat is resumed, as when the gate was closed before the tap.
+        await c.api.sendMessage(agentId, "This chat is with a person. The location was not sent.");
+        return;
+      }
       if (result !== "sent") {
         await store.appointments.updateOne({ _id: id, "pendingLocation.token": token }, { $set: { pendingLocation: null } });
         await c.api.sendMessage(agentId, result === "failed"

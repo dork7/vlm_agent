@@ -18,3 +18,11 @@ Parent: #35. Builds the local verification seam described in [inbound-takeover.m
 - Triggers: H1 now catches "Can the agent call me tomorrow?" and "Can I speak to the owner?". H4 now catches "Please stop sending me listings". "Don't text me, call me" is now a request for a person, not an opt-out.
 - Docs: escalation happens once per request; the app checks every 30 seconds.
 - Typecheck passed. All 48 test files passed one at a time (821 tests).
+
+## 2026-12-24, merge with main and follow-ups
+
+- Merged main at `13210e9` (CRM handoff export, #79). The conflicts were additive, in the `http.ts` imports and the `AgentsStore` collections. Both the takeover collection and the CRM refs collection were kept.
+- A button press from a gated Customer chat, including forged `draft:` or `takeover:` data, is now logged as `[Button] ...` and gets no callback answer.
+- The location delivery re-checks the gate inside its send closure. If the chat is claimed after the first check, the pin stays held, the delivery is recorded as failed with a takeover note, and the Property Agent is told nothing was sent.
+- "I need a human", "I want a real person" and "Human please" are now requests for a person.
+- Typecheck passed. All 49 test files passed one at a time (838 tests).
