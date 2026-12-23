@@ -7,3 +7,4 @@ node_modules/
 /encrypted(3).fhc
 /yarn.lock
 /comms/*.log
+/eval-out/

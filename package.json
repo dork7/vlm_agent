@@ -13,7 +13,8 @@
     "voice-agent:dev": "tsx --env-file-if-exists=.env src/voice/agent.ts dev",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:slow": "SLOW_TESTS=1 vitest run slow.test"
+    "test:slow": "SLOW_TESTS=1 vitest run slow.test",
+    "eval:agents": "tsx src/eval/cli.ts"
   },
   "dependencies": {
     "@fastify/websocket": "11.3.8",
