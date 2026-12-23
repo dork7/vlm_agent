@@ -1,7 +1,14 @@
 import { readFile } from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
 import { useMemoryMongo } from '../fakes/memory-mongo.ts';
-import { createAgentsStore, fixtureBot, fixtureDataset, fixtureDir, mapping, confirmListings } from './helpers.ts';
+import { createAgentsStore, fixtureBot, fixtureDataset as importFixture, fixtureDir, mapping, confirmListings, provideFixturePhoto } from './helpers.ts';
+import type { AgentsStore } from '../../src/agents/types.ts';
+
+// These conversations need both fixture Listings visible, so the Marina photo is supplied (#68 holds rows with missing photos).
+async function fixtureDataset(store: AgentsStore, dir: string, filename?: string) {
+  await provideFixturePhoto(dir);
+  return importFixture(store, dir, filename);
+}
 import { ensureAgentsIndexes } from '../../src/agents/types.ts';
 import { createEngine } from '../../src/agents/engine.ts';
 import { importDataset } from '../../src/agents/dataset.ts';

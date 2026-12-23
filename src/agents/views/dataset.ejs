@@ -5,6 +5,22 @@
 <% if (errors.length) { %><ul class="err-list err"><% for (const e of errors) { %><li><%= e %></li><% } %></ul><% } %>
 <% if (fileError) { %><p class="err"><%= fileError %></p><% } %>
 <p class="meta">File <code><%= dataset.sourceFile %></code> · <%= dataset.rowCount %> rows imported · <%= shown(dataset.importedAt) %></p>
+<% if (dataset.report) { const r = dataset.report; %>
+<h2>Import report</h2>
+<table class="import-report">
+  <tbody>
+    <tr><th scope="row">Persisted</th><td><%= r.persisted %></td></tr>
+    <tr><th scope="row">Eligible for customers</th><td><%= r.eligible %></td></tr>
+    <tr><th scope="row">Held for review</th><td><%= r.held.length %></td></tr>
+    <tr><th scope="row">Excluded (withdrawn, stale or archived)</th><td><%= r.excluded %></td></tr>
+    <tr><th scope="row">Rejected</th><td><%= r.rejected %></td></tr>
+  </tbody>
+</table>
+<% if (r.held.length) { %>
+<p class="warn">Held rows stay out of customer search, cards and booking until the source file or the Properties workspace fixes them:</p>
+<ul class="held-rows"><% for (const h of r.held) { %><li>Row <%= h.row %><% if (h.reference) { %> (<%= h.reference %>)<% } %>: <%= h.reasons.map((reason) => holdLabels[reason]).join("; ") %></li><% } %></ul>
+<% } %>
+<% } %>
 <% if (!dataset.mapping) { %><p class="warn">Choose the field for each role below before bots can use this Dataset.</p><% } %>
 <h2>Field mapping</h2>
 <form method="post" action="/agents/datasets/<%= dataset._id %>/mapping">

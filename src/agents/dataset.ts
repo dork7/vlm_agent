@@ -12,6 +12,9 @@ import {
   type DatasetRowDoc,
   type FieldMapping,
   type FieldRole,
+  type HeldRow,
+  type HoldReason,
+  type ImportReport,
   type Listing,
   type MissingImage,
 } from "./types.ts";
@@ -32,8 +35,16 @@ export function listingFreshness(maxAgeDays: number | undefined, at: Date) {
 
 type ListingFreshness = ReturnType<typeof listingFreshness>;
 
-/** Withdrawal takes precedence over age. With the pilot limit enabled, active rows become stale when outside the window. */
+/** Rows without an import hold. A held row stays in the workspace but never reaches customers. */
+const unheldListing = { holds: { $exists: false } } as const;
+
+/** Withdrawal takes precedence over age. With the pilot limit enabled, active rows become stale when outside the window. Held rows are never current. */
 export function currentListing(freshness?: ListingFreshness) {
+  return { ...currentSourceListing(freshness), ...unheldListing };
+}
+
+/** Source availability alone: not archived, retired, withdrawn or (with a window) stale. Ignores import holds. */
+function currentSourceListing(freshness?: ListingFreshness) {
   if (!freshness) return { ...availableListing, "data.status": { $nin: [withdrawnStatus, staleStatus] } };
   return {
     ...availableListing,
@@ -162,7 +173,24 @@ export type ImportInput = {
   referenceField?: string;
   /** Re-import into this existing Dataset, replacing its rows. */
   datasetId?: ObjectId;
+  /** The pilot freshness window, used to count eligible rows in the import report. */
+  listingMaxAgeDays?: number | undefined;
   now?: () => Date;
+};
+
+/** Why a row of the source file must wait for operator review before customers can see it. */
+export function rowHolds(data: Record<string, string>, mapping: FieldMapping, missingPhoto: boolean): HoldReason[] {
+  const holds: HoldReason[] = [];
+  if (missingPhoto) holds.push("missing_photo");
+  if (!(data[mapping.payment] ?? "").trim()) holds.push("missing_terms");
+  if (parsePrice(data[mapping.price] ?? "") === null) holds.push("unparseable_price");
+  return holds;
+}
+
+export const HOLD_LABELS: Record<HoldReason, string> = {
+  missing_photo: "a listed photo file is missing",
+  missing_terms: "lease terms are empty",
+  unparseable_price: "the price is not a number",
 };
 
 export function sourceRowKey(data: Record<string, string>): string {
@@ -265,7 +293,17 @@ export async function importDataset(input: ImportInput): Promise<WithId<DatasetD
       const reconciled = checked.ok
         ? reconcileRows(_id, records, retained, checked.mapping, referenceField, existing?.referenceField)
         : [];
-      const missingImages = await findMissingImages(datasetDir, reconciled);
+      const { missingImages, rowsMissingPhotos } = await findMissingImages(datasetDir, reconciled);
+      const held: HeldRow[] = [];
+      for (const row of reconciled) {
+        delete row.holds;
+        if (!checked.ok) continue;
+        const holds = rowHolds(row.data, checked.mapping, rowsMissingPhotos.has(String(row._id)));
+        if (!holds.length) continue;
+        row.holds = holds;
+        // The report covers rows of this file; workspace-created rows (index 0) are held but not counted.
+        if (!row.sourceRetired && row.index >= 1) held.push({ row: row.index, ...(row.sourceReference ? { reference: row.sourceReference } : {}), reasons: holds });
+      }
       const doc: DatasetDoc = {
         name: input.name?.trim() || existing?.name || basename(sourceFile, extname(sourceFile)),
         sourceFile, fields, mapping: checked.ok ? checked.mapping : null,
@@ -278,6 +316,7 @@ export async function importDataset(input: ImportInput): Promise<WithId<DatasetD
         }));
         await store.rows.bulkWrite(operations, { session });
       }
+      if (checked.ok) doc.report = await importReport(store, _id, records.length, held, listingFreshness(input.listingMaxAgeDays, importedAt), session);
       if (existing) {
         const result = await store.datasets.replaceOne(filter, doc, { session });
         if (!result.matchedCount) throw new DatasetError("The Dataset changed during this import. Review the current Dataset and try again.", 409);
@@ -295,21 +334,39 @@ export async function importDataset(input: ImportInput): Promise<WithId<DatasetD
   }
 }
 
-async function findMissingImages(datasetDir: string, rows: WithId<DatasetRowDoc>[]): Promise<MissingImage[]> {
+/** Whether a photo path from a Listing's images field resolves to a file under the Dataset's images/ folder. */
+export async function listedPhotoExists(datasetDir: string, image: string): Promise<boolean> {
+  return !!(await existingDatasetFile(datasetDir, image.startsWith("images/") ? image : join("images", image)));
+}
+
+/** Count the rows of the source file by outcome, inside the import transaction so the counts match what was committed. */
+async function importReport(
+  store: AgentsStore, datasetId: ObjectId, persisted: number, held: HeldRow[], freshness: ListingFreshness, session: ClientSession,
+): Promise<ImportReport> {
+  // Rows of this file: workspace-created rows use index 0 and withdrawn source rows are retired.
+  const fileRows = { datasetId, index: { $gte: 1 }, sourceRetired: { $ne: true } };
+  const eligible = await store.rows.countDocuments({ ...fileRows, ...currentListing(freshness) }, { session });
+  return { persisted, eligible, held, excluded: persisted - eligible - held.length, rejected: 0 };
+}
+
+/** Missing images of rows still in the file, for the report, and the IDs of every row that lists a missing image, for holds. */
+async function findMissingImages(datasetDir: string, rows: WithId<DatasetRowDoc>[]) {
   const checks = new Map<string, boolean>();
-  const missing: MissingImage[] = [];
+  const missingImages: MissingImage[] = [];
+  const rowsMissingPhotos = new Set<string>();
   for (const row of rows) {
-    if (row.archived || row.sourceRetired) continue;
     for (const image of row.images) {
       let exists = checks.get(image);
       if (exists === undefined) {
-        exists = !!(await existingDatasetFile(datasetDir, image.startsWith("images/") ? image : join("images", image)));
+        exists = await listedPhotoExists(datasetDir, image);
         checks.set(image, exists);
       }
-      if (!exists) missing.push({ row: row.index, path: image });
+      if (exists) continue;
+      rowsMissingPhotos.add(String(row._id));
+      if (!row.archived && !row.sourceRetired) missingImages.push({ row: row.index, path: image });
     }
   }
-  return missing;
+  return { missingImages, rowsMissingPhotos };
 }
 
 function isWorkspaceCreated(row: DatasetRowDoc): boolean {

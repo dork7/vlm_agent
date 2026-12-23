@@ -16,6 +16,14 @@ export async function fixtureDataset(store: AgentsStore, dir: string, filename =
   await writeFile(join(dir, filename), csv);
   return importDataset({ store, datasetDir: dir, sourceFile: filename, mapping });
 }
+/**
+ * Supplies the photo the fixture's Marina row lists. Without it the import holds that row (#68),
+ * so call this in tests that need every fixture Listing to be customer-visible.
+ */
+export async function provideFixturePhoto(dir: string) {
+  await mkdir(join(dir, 'images'), { recursive: true });
+  await writeFile(join(dir, 'images', 'missing.jpg'), 'synthetic image');
+}
 export async function fixtureBot(store: AgentsStore, datasetId: ObjectId | null, agentId: number | null = null) {
   const at = new Date('2026-11-28T00:00:00Z');
   const doc: AgentBotDoc = { name: 'Homes', token: '123456:abcdefghij', datasetId, persona: DEFAULT_PERSONA, guide: 'Ask for area and type.', enabled: false, propertyAgent: { telegramId: agentId, name: agentId ? 'Agent' : null, linkCode: null, linkCodeExpiresAt: null }, createdAt: at, updatedAt: at };

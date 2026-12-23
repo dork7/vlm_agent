@@ -146,6 +146,10 @@ _Avoid_: Database, inventory (Inventory already means something else)
 One Dataset row shown to a Customer, with photos, price and payment options.
 _Avoid_: Property, row, item
 
+**Held Listing**:
+A Dataset row the import keeps out of customer search, cards and booking because its price does not parse to a number, its lease terms are empty, or a listed photo file is missing. It stays visible in the Properties workspace with its reason until the source file or a workspace edit fixes it.
+_Avoid_: Rejected row (rejected rows are not stored at all)
+
 **Conversation Guide**:
 The Markdown file describing how an Agent Bot talks and what it asks; the model follows it freely.
 _Avoid_: Script, prompt, flow

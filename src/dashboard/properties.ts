@@ -1,6 +1,6 @@
 import type { FastifyPluginAsync, FastifyReply } from "fastify";
 import type { UserDoc } from "../db.ts";
-import { availableListing, datasetRevision, mappedListingData, readInventorySnapshot, sourceRowKey, toListing, writeWorkspaceInventory } from "../agents/dataset.ts";
+import { HOLD_LABELS, availableListing, datasetRevision, listedPhotoExists, rowHolds, mappedListingData, readInventorySnapshot, sourceRowKey, toListing, writeWorkspaceInventory } from "../agents/dataset.ts";
 import { currentListingIds, transitionAppointment } from "../agents/appointments.ts";
 import { APPOINTMENT_STATES, type AgentsStore, type DatasetDoc, type DatasetRowDoc } from "../agents/types.ts";
 import type { ClientSession, WithId } from "mongodb";
@@ -12,7 +12,9 @@ export const propertyRoutes: FastifyPluginAsync<{
   timezoneOf(user: UserDoc): string;
   now(): Date;
   listingMaxAgeDays?: number;
-}> = async (app, { store, timezoneOf, now, listingMaxAgeDays }) => {
+  /** The Agents Dataset folder, used to check the photo files a Listing lists. */
+  datasetDir?: string;
+}> = async (app, { store, timezoneOf, now, listingMaxAgeDays, datasetDir }) => {
   const page = (reply: FastifyReply, view: string, data: Record<string, unknown>) =>
     render(reply, view, { workspace: true, activeSection: view === "property" ? "properties" : view, ...data });
   const editor = (reply: FastifyReply, dataset: WithId<DatasetDoc>, values: Record<string, string>, id: string | null, errors: Record<string, string> = {}, retired = false) =>
@@ -56,7 +58,8 @@ export const propertyRoutes: FastifyPluginAsync<{
       const total = await store.rows.countDocuments(query, { session });
       const properties = rows.map((row) => ({ ...toListing(row, dataset.mapping),
         title: titleField ? row.data[titleField]?.trim() || row.location : row.location,
-        archived: row.archived || row.sourceRetired, retired: row.sourceRetired, ref: row.sourceReference ?? row._id.toHexString().slice(-6),
+        archived: row.archived || row.sourceRetired, retired: row.sourceRetired,
+        held: (row.holds ?? []).map((reason) => HOLD_LABELS[reason]), ref: row.sourceReference ?? row._id.toHexString().slice(-6),
       }));
       return { datasets, dataset, properties, total };
     });
@@ -108,16 +111,23 @@ export const propertyRoutes: FastifyPluginAsync<{
       if (invalidImage) errors[mapping.images] = "Use paths relative to the image folder, such as marina/front.jpg.";
       if (Object.keys(errors).length) return editor(reply.code(400), dataset, data, id?.toHexString() ?? null, errors);
 
+      // Every save applies the import holds (#68), so an edit can release or add one.
+      const missingPhoto = datasetDir === undefined
+        // Without the Dataset folder the files cannot be checked, so an existing photo hold is kept.
+        ? !!property?.holds?.includes("missing_photo")
+        : (await Promise.all(images.map((image) => listedPhotoExists(datasetDir, image)))).includes(false);
+      const holds = rowHolds(data, mapping, missingPhoto);
       const details = { data, location, unitType, price, images, workspaceManaged: true } satisfies Partial<DatasetRowDoc>;
       const saved = await writeWorkspaceInventory(store, dataset, async (session) => {
         if (property && id) {
           const sourceKey = property.sourceKey ?? (!property.workspaceManaged ? sourceRowKey(property.data) : undefined);
           const result = await store.rows.updateOne({ _id: id, datasetId: dataset._id, sourceRetired: { $ne: true } }, {
-            $set: { ...details, ...(sourceKey ? { sourceKey } : {}) },
+            $set: { ...details, ...(sourceKey ? { sourceKey } : {}), ...(holds.length ? { holds } : {}) },
+            ...(holds.length ? {} : { $unset: { holds: "" } }),
           }, { session });
           return !!result.matchedCount;
         }
-        await store.rows.insertOne({ ...details, datasetId: dataset._id, index: 0 }, { session });
+        await store.rows.insertOne({ ...details, ...(holds.length ? { holds } : {}), datasetId: dataset._id, index: 0 }, { session });
         return true;
       });
       if (!saved) return problem(reply.code(409), "The listing changed. Refresh Properties and try again.");

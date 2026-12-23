@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { readFile } from "node:fs/promises";
+import { copyFile, readFile } from "node:fs/promises";
 import type { FastifyInstance } from "fastify";
 import { MongoServerError, ObjectId } from "mongodb";
-import { fixtureBot, fixtureDataset, fixtureDir, mapping } from "./agents/helpers.ts";
+import { fixtureBot, fixtureDataset, fixtureDir, mapping, provideFixturePhoto } from "./agents/helpers.ts";
 import { datasetRevision, importDataset, parseDatasetText, searchListings } from "../src/agents/dataset.ts";
 import { createAgents } from "../src/agents/index.ts";
 import { createAgentsStore, ensureAgentsIndexes } from "../src/agents/types.ts";
@@ -248,6 +248,8 @@ describe("property workspace and voice handoff", () => {
     const fields = {
       location: "community", unit_type: "bedrooms", price: "asking_rent", images: "photo_files", payment: "lease_terms",
     };
+    // The export lists this shipped photo; without it the import holds both rows (#68).
+    await copyFile(new URL("../dataset/images/listing1-a.png", import.meta.url), `${fixtures.dir}/images/listing1-a.png`);
     await write([marina, creek]);
     const dataset = await importDataset({ store, datasetDir: fixtures.dir, sourceFile, mapping: fields, now });
     const bot = await fixtureBot(store, dataset._id);
@@ -368,6 +370,7 @@ describe("property workspace and voice handoff", () => {
   });
 
   it("routes the mock SIP participant to registered tools and displays its requests with existing Telegram records", async () => {
+    await provideFixturePhoto(fixtures.dir);
     const dataset = await fixtureDataset(store, fixtures.dir);
     const bot = await fixtureBot(store, dataset._id);
     const { _id, ...botData } = bot;

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { MongoNetworkError, MongoServerError, ObjectId } from 'mongodb';
 import { useMemoryMongo } from '../fakes/memory-mongo.ts';
-import { createAgentsStore, fixtureDir, fixtureDataset, mapping, csv } from './helpers.ts';
+import { createAgentsStore, fixtureDir, fixtureDataset, mapping, csv, provideFixturePhoto } from './helpers.ts';
 import { availableListing, getListing, importDataset, parseDatasetText, searchListings, writeWorkspaceInventory } from '../../src/agents/dataset.ts';
 
 const transactionRejection = "Transaction numbers are only allowed on a replica set member or mongos";
@@ -43,6 +43,12 @@ describe('Dataset import and search', () => {
       const dataset = await fixtureDataset(store, f.dir);
       expect(dataset.rowCount).toBe(2);
       expect(dataset.missingImages).toEqual([{ row: 1, path: 'missing.jpg' }]);
+      // The missing photo holds the Marina row (#68) until a re-import finds the file.
+      expect(dataset.report?.held).toEqual([{ row: 1, reasons: ['missing_photo'] }]);
+      expect(await searchListings(store, dataset._id, { location: 'MARINA' })).toEqual([]);
+      await provideFixturePhoto(f.dir);
+      const refreshed = await importDataset({ store, datasetDir: f.dir, sourceFile: 'homes.csv', datasetId: dataset._id });
+      expect(refreshed.missingImages).toEqual([]);
       const found = await searchListings(store, dataset._id, { location: 'MARINA', unitType: '2BR', maxPrice: 6000 });
       expect(found).toHaveLength(1);
       expect(found[0]).toMatchObject({ unitType: '2BHK', price: 5500, priceText: 'AED 5,500', payment: 'monthly|yearly' });
@@ -128,6 +134,7 @@ describe('Dataset import and search', () => {
     const fixture = await fixtureDir();
     const store = createAgentsStore(database().db);
     const readStore = createAgentsStore(database().db);
+    await provideFixturePhoto(fixture.dir);
     const committed = await fixtureDataset(store, fixture.dir);
     const before = await searchListings(readStore, committed._id, {});
     const staged = barrier();
@@ -244,7 +251,8 @@ describe('Dataset import and search', () => {
         try {
           added = await writeWorkspaceInventory(workspace, existing, (session) => workspace.rows.insertOne({
             datasetId: existing._id, workspaceManaged: true, index: 0, location: "Old workspace", unitType: "Studio", price: 4800, images: [],
-            data: { area: "Old workspace", district: "New workspace", type: "Studio", rent: "4800", photos: "", terms: "" },
+            // Terms are filled in so the re-import does not hold this row (#68).
+            data: { area: "Old workspace", district: "New workspace", type: "Studio", rent: "4800", photos: "", terms: "monthly" },
           }, { session }));
         } finally {
           resume.resolve();
