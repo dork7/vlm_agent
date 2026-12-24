@@ -18,3 +18,5 @@ The verify run found a gap: the mismatch guard only worked while the old salt do
 - `legacySalt` never creates a salt while markers exist. That covers the lazy path too.
 - The `.env.example` placeholder is refused only in production; in development it counts as unset. The pilot docs say to set `NODE_ENV=production`.
 - Tests: refuse a different or mistyped secret after migration; refuse a missing secret outside production without creating a salt; refuse a fresh salt with no check stored; allow a key change with no markers; placeholder accepted in development and refused in production, in both `loadConfig` and `prepareOptOutSecret`. Against 210ecfb, 5 tests fail.
+
+Verification after the follow-up: `npm run typecheck` exit 0. Every test file run on its own: 59 files, all exit 0, 969 tests passing (`opt-out-followups` now has 15).
