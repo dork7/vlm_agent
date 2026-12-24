@@ -17,7 +17,7 @@ import { canRetryNotice, deliveryStatus, reconcileDelivery } from "./delivery.ts
 import { isPilotOperator, type Pilot } from "./pilot.ts";
 import { APPOINTMENT_MODES, PURGE_COLLECTIONS, PurgeError, countSubjectCopies, parseSubject, purgeCustomer, type AppointmentMode } from "./purge.ts";
 import { createTakeover, type Takeover } from "./takeover.ts";
-import { buildCrmExport, CONSENT_UNDEFINED, toCsv, type ConsentSource } from "./crm-handoff.ts";
+import { buildCrmExport, CONSENT_UNDEFINED, deleteBotCrmRefs, toCsv, type ConsentSource } from "./crm-handoff.ts";
 import { APPOINTMENT_STATES, DEFAULT_PERSONA, DELIVERY_KINDS, FIELD_ROLES, RESCHEDULE_DELIVERY_KINDS, type AgentBotDoc, type AgentsStore, type DeliveryKind, type FieldMapping } from "./types.ts";
 
 const VIEWS = fileURLToPath(new URL("./views/", import.meta.url));
@@ -193,7 +193,7 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
     const bot = await ownBot(request.params.id);
     if (!bot) return notFound(reply);
     await manager?.stop(bot._id);
-    await Promise.all([store.bots.deleteOne({ _id: bot._id }), store.messages.deleteMany({ botId: bot._id }), store.chatStates.deleteMany({ botId: bot._id }), store.listingDrafts.deleteMany({ botId: bot._id }), store.appointments.deleteMany({ botId: bot._id }), store.takeovers.deleteMany({ botId: bot._id })]);
+    await Promise.all([store.bots.deleteOne({ _id: bot._id }), store.messages.deleteMany({ botId: bot._id }), store.chatStates.deleteMany({ botId: bot._id }), store.listingDrafts.deleteMany({ botId: bot._id }), store.appointments.deleteMany({ botId: bot._id }), store.takeovers.deleteMany({ botId: bot._id }), deleteBotCrmRefs(store, bot._id)]);
     return reply.redirect("/agents", 303);
   });
 

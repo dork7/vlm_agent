@@ -3,7 +3,7 @@
 <% if (consentNotice) { %><p class="warn"><strong>Export blocked:</strong> <%= consentNotice %></p><% } %>
 <p><%= result.rows.length %> rows ready, <%= result.blocked.length %> rows blocked.</p>
 <p class="row-actions"><a href="/agents/crm-handoff.csv" download>Download CSV</a></p>
-<p>One row per viewing revision. Contact details, chat text, location pins and credentials are never exported. Values outside the approved ID or enum formats, including spreadsheet formulas, block the row.</p>
+<p>One row per viewing revision, for every Appointment. Contact details, chat text, location pins and credentials are never exported. Values outside the approved ID or enum formats, including spreadsheet formulas, block the row.</p>
 <% if (result.blocked.length) { %>
 <h2>Blocked rows</h2>
 <div class="table-scroll"><table>

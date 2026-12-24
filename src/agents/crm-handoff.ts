@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import type { ObjectId } from "mongodb";
+import type { Filter, ObjectId } from "mongodb";
 import type { AgentBotDoc, AgentsStore, AppointmentDoc } from "./types.ts";
 
 /**
@@ -115,18 +115,49 @@ export async function opaqueRef(store: AgentsStore, kind: "cust" | "agent", key:
 export type BlockedRow = { viewing_ref: string; revision: string; reasons: string[] };
 export type CrmExport = { rows: CrmRow[]; blocked: BlockedRow[]; consentDefined: boolean };
 
-/** Builds the export for every Appointment; rows that fail validation or lack consent are listed as blocked, not exported. */
-export async function buildCrmExport(store: AgentsStore, options: { consent?: ConsentSource; limit?: number } = {}): Promise<CrmExport> {
-  const appointments = await store.appointments.find().sort({ createdAt: 1, _id: 1 }).limit(options.limit ?? 5000).toArray();
+/**
+ * Builds the export for every Appointment, oldest first; rows that fail validation or lack consent are listed as
+ * blocked, not exported. Appointments are read in batches by (createdAt, _id), so none is dropped however many
+ * there are (#80). References are cached for the run, so a repeat customer costs one lookup.
+ */
+export async function buildCrmExport(store: AgentsStore, options: { consent?: ConsentSource; batchSize?: number } = {}): Promise<CrmExport> {
+  const batchSize = Math.max(1, options.batchSize ?? 500);
+  const result: CrmExport = { rows: [], blocked: [], consentDefined: options.consent !== undefined };
+  const refs = new Map<string, Promise<string>>();
+  const ref = (kind: "cust" | "agent", key: string) => {
+    const id = `${kind}\u0000${key}`;
+    let found = refs.get(id);
+    if (!found) refs.set(id, (found = opaqueRef(store, kind, key)));
+    return found;
+  };
+  let after: { createdAt: Date; _id: ObjectId } | null = null;
+  for (;;) {
+    const filter: Filter<AppointmentDoc> = after ? { $or: [{ createdAt: { $gt: after.createdAt } }, { createdAt: after.createdAt, _id: { $gt: after._id } }] } : {};
+    const appointments: Array<AppointmentDoc & { _id: ObjectId }> = await store.appointments.find(filter).sort({ createdAt: 1, _id: 1 }).limit(batchSize).toArray();
+    if (!appointments.length) break;
+    const last: AppointmentDoc & { _id: ObjectId } = appointments.at(-1)!;
+    after = { createdAt: last.createdAt, _id: last._id };
+    await exportBatch(store, appointments, options.consent, ref, result);
+    if (appointments.length < batchSize) break;
+  }
+  return result;
+}
+
+async function exportBatch(
+  store: AgentsStore,
+  appointments: Array<AppointmentDoc & { _id: ObjectId }>,
+  consentSource: ConsentSource | undefined,
+  ref: (kind: "cust" | "agent", key: string) => Promise<string>,
+  result: CrmExport,
+): Promise<void> {
   const botIds = [...new Map(appointments.map((a) => [String(a.botId), a.botId])).values()];
   const listingIds = [...new Map(appointments.map((a) => [String(a.listingId), a.listingId])).values()];
   const [bots, listings] = await Promise.all([
-    botIds.length ? store.bots.find({ _id: { $in: botIds } }, { projection: { propertyAgent: 1 } }).toArray() : [],
-    listingIds.length ? store.rows.find({ _id: { $in: listingIds } }, { projection: { sourceReference: 1 } }).toArray() : [],
+    store.bots.find({ _id: { $in: botIds } }, { projection: { propertyAgent: 1 } }).toArray(),
+    store.rows.find({ _id: { $in: listingIds } }, { projection: { sourceReference: 1 } }).toArray(),
   ]);
   const botById = new Map(bots.map((b) => [String(b._id), b as Pick<AgentBotDoc, "propertyAgent"> & { _id: ObjectId }]));
   const referenceById = new Map(listings.map((l) => [String(l._id), l.sourceReference?.trim() || null]));
-  const result: CrmExport = { rows: [], blocked: [], consentDefined: options.consent !== undefined };
   for (const a of appointments) {
     const bot = botById.get(String(a.botId));
     const reference = referenceById.get(String(a.listingId)) ?? null;
@@ -135,21 +166,26 @@ export async function buildCrmExport(store: AgentsStore, options: { consent?: Co
       schema_version: String(CRM_SCHEMA_VERSION),
       office_ref: `office-${a.botId}`,
       viewing_ref: `view-${a._id}`,
-      customer_ref: await opaqueRef(store, "cust", `${a.botId}:${a.customer.channel}:${a.customer.chatId}`),
+      customer_ref: await ref("cust", `${a.botId}:${a.customer.channel}:${a.customer.chatId}`),
       external_listing_id: reference ? `stock:${reference}` : "",
       inquiry_source: inquirySource(a.customer.channel),
-      agent_ref: agentId !== null ? await opaqueRef(store, "agent", `${a.botId}:${agentId}`) : "",
+      agent_ref: agentId !== null ? await ref("agent", `${a.botId}:${agentId}`) : "",
     };
     for (const { revision, status } of viewingRevisions(a)) {
       const partial = { ...base, revision: String(revision), viewing_status: status };
-      const consent = options.consent ? await options.consent(partial) : null;
+      const consent = consentSource ? await consentSource(partial) : null;
       const row: CrmRow = { ...partial, consent_ref: consent ?? "" };
-      const reasons = validateCrmRow(row).map((reason) => (reason === "no consent reference" && !options.consent ? "consent source not defined" : reason));
+      const reasons = validateCrmRow(row).map((reason) => (reason === "no consent reference" && !consentSource ? "consent source not defined" : reason));
       if (reasons.length) result.blocked.push({ viewing_ref: row.viewing_ref, revision: row.revision, reasons });
       else result.rows.push(row);
     }
   }
-  return result;
+}
+
+/** Removes every CRM reference keyed under a bot, so raw chat and Telegram IDs do not outlive it (#80). */
+export async function deleteBotCrmRefs(store: AgentsStore, botId: ObjectId): Promise<number> {
+  // Keys are `${botId}:...` for both kinds; bot IDs are ObjectId hex, so no escaping is needed.
+  return (await store.crmRefs.deleteMany({ key: { $regex: `^${botId.toHexString()}:` } })).deletedCount;
 }
 
 /** UTF-8 CSV, header first. Values are validated before this, so none need quoting; quote anyway for safety. */
