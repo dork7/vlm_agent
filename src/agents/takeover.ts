@@ -175,11 +175,32 @@ export function createTakeover(options: { store: AgentsStore; now?: () => Date; 
       return reject("stale");
     },
 
+    /**
+     * What Chat Logs shows (#96): the takeover record, or, when a purge removed it, the opt-out marker it left behind.
+     * `fromMarker` is true when only the marker keeps the chat suppressed.
+     */
+    async status(key: ChatKey): Promise<{ takeover: AgentTakeoverDoc | null; fromMarker: boolean }> {
+      const doc = await get(key);
+      if (doc) return { takeover: doc, fromMarker: false };
+      const marker = await findOptOut(store.db, key);
+      if (!marker) return { takeover: null, fromMarker: false };
+      // The record ensure() would create from this marker; revision 0 matches the record a claim or clear then writes.
+      return {
+        takeover: {
+          ...keyOf(key), state: "requested", owner: null, revision: 0, requestedAt: marker.at, ackDueAt: null, escalatedAt: null,
+          claimedAt: null, suppression: { at: marker.at, text: "" }, events: [{ type: "opt-out", at: marker.at }], updatedAt: marker.at,
+        },
+        fromMarker: true,
+      };
+    },
+
     /** Only an admin, recording the renewed permission, can lift an opt-out. Automation still needs a separate explicit resume. */
     async clearSuppression(key: ChatKey, actor: TakeoverActor, input: { note: string; revision: number }): Promise<ClearResult> {
       const note = input.note.trim();
       if (!actor.admin) return { ok: false, reason: "admin-only", takeover: await get(key) };
       if (!note) return { ok: false, reason: "note-required", takeover: await get(key) };
+      // #96: a chat kept suppressed only by its opt-out marker gets its record back first, so the clear has one to lift.
+      if (!(await get(key)) && await findOptOut(store.db, key)) await ensure(key);
       const at = now();
       const cleared = await store.takeovers.findOneAndUpdate({ ...keyOf(key), suppression: { $ne: null }, revision: input.revision }, {
         $set: { suppression: null, updatedAt: at }, $inc: { revision: 1 }, $push: { events: event("suppression-cleared", at, { actor, note }) },

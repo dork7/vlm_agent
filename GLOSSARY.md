@@ -184,4 +184,4 @@ A person owning one Customer chat while the Agent Bot is paused there. It starts
 _Avoid_: Handoff alone, bot stop (stopping an Agent Bot pauses every chat)
 
 **Opt-out**:
-A Customer's request to stop automated messages, recorded as suppression on their chat. Only an admin who records renewed permission can lift it, and automation still needs an explicit resume. A purge keeps it as an opt-out marker, a salted hash of the bot, channel and chat ID with no message text, so the chat stays suppressed if the Customer writes again.
+A Customer's request to stop automated messages, recorded as suppression on their chat. Only an admin who records renewed permission can lift it, and automation still needs an explicit resume. A purge keeps it as an opt-out marker, a keyed hash of the bot, channel and chat ID with no message text, so the chat stays suppressed if the Customer writes again. The key is the deployment secret `OPT_OUT_MARKER_SECRET`, not stored in the database (#96).

@@ -256,7 +256,10 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
     const chat = request.query.chat?.trim() ?? "";
     const channel = request.query.channel?.trim() ?? "";
     const filter = { botId: bot._id, ...(chat ? { chatId: chat } : {}), ...(chat && channel ? { channel } : {}) };
-    const chatTakeover = chat && channel ? await takeover.get({ botId: bot._id, channel, chatId: chat }) : null;
+    // #96: after a purge the opt-out lives on in a marker, not the takeover record; show it either way.
+    const status = chat && channel ? await takeover.status({ botId: bot._id, channel, chatId: chat }) : { takeover: null, fromMarker: false };
+    const chatTakeover = status.takeover;
+    const optOutFromMarker = status.fromMarker;
     const takeoverMessage = TAKEOVER_MESSAGES[request.query.takeover ?? ""];
     const [total, messages, chats] = await Promise.all([
       store.messages.countDocuments(filter),
@@ -272,7 +275,7 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
       const row = rows.find((r) => r._id.equals(id));
       return row ? `${row.location} · ${row.unitType} · ${dataset?.mapping ? row.data[dataset.mapping.price] : row.price}${row.sourceRetired ? " · Withdrawn" : row.archived ? " · Archived" : ""}` : "(listing unavailable)";
     };
-    return page(reply, "logs", { bot, messages, chats, chat, channel, chatTakeover, takeoverMessage, total, pageNumber, pages: Math.max(1, Math.ceil(total / PAGE_SIZE)), listingLabel });
+    return page(reply, "logs", { bot, messages, chats, chat, channel, chatTakeover, optOutFromMarker, takeoverMessage, total, pageNumber, pages: Math.max(1, Math.ceil(total / PAGE_SIZE)), listingLabel });
   });
 
   // ---- Human takeover (#67) ----

@@ -1,3 +1,4 @@
+import { MIN_OPT_OUT_SECRET_LENGTH, OPT_OUT_SECRET_ENV, OPT_OUT_SECRET_PLACEHOLDER } from "./agents/opt-out-marker.ts";
 import { isValidTimezone } from "./time.ts";
 
 export type Config = {
@@ -12,6 +13,9 @@ export type Config = {
   customerDataRetentionDays?: number;
   /** Agent Bots takeover acknowledgement deadline (#67), from TAKEOVER_ACK_MINUTES; 5 minutes when unset. */
   takeoverAckDeadlineMs?: number;
+  /** Key for opt-out markers (#96), from OPT_OUT_MARKER_SECRET; required when NODE_ENV=production. */
+  optOutMarkerSecret?: string;
+  production: boolean;
   telegram: { botToken: string; mode: TelegramMode };
   mongo: { uri: string; dbName: string };
   /** With `local`, an OpenAI-compatible server on this machine whose models are tried after every OpenRouter one. */
@@ -92,8 +96,25 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
     throw new ConfigError("TAKEOVER_ACK_MINUTES must be a whole number of minutes from 1 to 1440.");
   }
 
+  // #96: the opt-out marker key is a deployment secret, never stored in the database it protects.
+  const production = value("NODE_ENV") === "production";
+  const configuredSecret = value(OPT_OUT_SECRET_ENV);
+  if (configuredSecret === OPT_OUT_SECRET_PLACEHOLDER && production) {
+    throw new ConfigError(`${OPT_OUT_SECRET_ENV} is still the .env.example placeholder; generate one with: openssl rand -hex 32`);
+  }
+  // Outside production a copied .env.example works: the placeholder counts as unset and the stored salt is used.
+  const optOutMarkerSecret = configuredSecret === OPT_OUT_SECRET_PLACEHOLDER ? undefined : configuredSecret;
+  if (!optOutMarkerSecret && production) {
+    throw new ConfigError(`${OPT_OUT_SECRET_ENV} is required in production; generate one with: openssl rand -hex 32 (see docs/agents-pilot-setup.md, "Opt-out marker secret").`);
+  }
+  if (optOutMarkerSecret && optOutMarkerSecret.length < MIN_OPT_OUT_SECRET_LENGTH) {
+    throw new ConfigError(`${OPT_OUT_SECRET_ENV} must be at least ${MIN_OPT_OUT_SECRET_LENGTH} characters; generate one with: openssl rand -hex 32`);
+  }
+
   return {
     port,
+    production,
+    ...(optOutMarkerSecret ? { optOutMarkerSecret } : {}),
     host: value("HOST") ?? "127.0.0.1",
     dashboardRequireLogin: login === "true",
     defaultTimezone,
