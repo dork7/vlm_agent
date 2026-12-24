@@ -1,10 +1,11 @@
 // Broker-recovery facilitator fixtures (#72, from #42). Synthetic only: every ref, person and message is fictional.
 // The twelve cases R01–R12 follow docs/market/broker-recovery.md. Seed them only into an isolated fixture database.
 import { randomBytes } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { realpathSync } from "node:fs";
+import { chmod, mkdir, writeFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { ObjectId, type Db } from "mongodb";
-import type { Database } from "../../db.ts";
+import { connectDatabase, type Database } from "../../db.ts";
 import { hashPassword } from "../../users.ts";
 import { mappedListingData } from "../dataset.ts";
 import {
@@ -257,11 +258,27 @@ export const CASES: CaseSpec[] = [
 
 export class FixtureSafetyError extends Error {}
 
+export function assertFixtureDatabaseName(name: string): void {
+  if (!/^vlm_fixture_[a-z0-9_]+$/.test(name)) {
+    throw new FixtureSafetyError(`Refusing to seed "${name}": the database name must start with vlm_fixture_.`);
+  }
+}
+
+/**
+ * Checks the URI and database name before connecting: connectDatabase creates indexed collections,
+ * so a refused name must never reach it.
+ */
+export async function connectFixtureDatabase(
+  uri: string, name: string, connect: (uri: string, name: string) => Promise<Database> = connectDatabase,
+): Promise<Database> {
+  assertLocalMongoUri(uri);
+  assertFixtureDatabaseName(name);
+  return connect(uri, name);
+}
+
 /** Refuses anything but a dedicated fixture database that is empty or was seeded by this script. */
 export async function assertFixtureDatabase(db: Db): Promise<void> {
-  if (!/^vlm_fixture_[a-z0-9_]+$/.test(db.databaseName)) {
-    throw new FixtureSafetyError(`Refusing to seed "${db.databaseName}": the database name must start with vlm_fixture_.`);
-  }
+  assertFixtureDatabaseName(db.databaseName);
   if (await db.collection(META_COLLECTION).findOne({ fixture: "broker-recovery" })) return;
   // Connecting creates empty indexed collections, so only documents count as someone else's data.
   const collections = (await db.listCollections({ type: "collection" }, { nameOnly: true }).toArray()).map((c) => c.name);
@@ -369,8 +386,8 @@ export function environmentMaterial(cases: readonly CaseId[] = CASE_IDS) {
 
 /** Writes the answer key outside the repository and outside the Dataset folder the console serves. */
 export function assertOutside(path: string, forbidden: string[]): string {
-  const target = resolve(path);
-  for (const root of forbidden.map((p) => resolve(p))) {
+  const target = realPath(path);
+  for (const root of forbidden.map(realPath)) {
     const inside = relative(root, target);
     if (inside === "" || (!inside.startsWith("..") && !isAbsolute(inside))) {
       throw new FixtureSafetyError(`Write the answer key outside ${root}, where participants cannot open it.`);
@@ -383,7 +400,23 @@ export async function writeAnswerKey(path: string, content: string, forbidden: s
   const target = assertOutside(path, forbidden);
   await mkdir(dirname(target), { recursive: true, mode: 0o700 });
   await writeFile(target, content, { mode: 0o600 });
+  // The mode option applies only when the file is created; tighten an existing file too.
+  await chmod(target, 0o600);
   return target;
+}
+
+/** Resolves symlinks in the longest existing prefix of `path`, so a link cannot point the key into a forbidden folder. */
+function realPath(path: string): string {
+  const absolute = resolve(path);
+  const rest: string[] = [];
+  for (let current = absolute; ; current = dirname(current)) {
+    try {
+      return join(realpathSync(current), ...rest);
+    } catch {
+      if (dirname(current) === current) return absolute;
+      rest.unshift(basename(current));
+    }
+  }
 }
 
 export function parseCases(values: string[]): CaseId[] {

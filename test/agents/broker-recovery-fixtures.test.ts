@@ -1,16 +1,16 @@
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import type { FastifyInstance } from 'fastify';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { connectDatabase, type Database } from '../../src/db.ts';
 import { buildServer } from '../../src/server.ts';
 import { createEngine } from '../../src/agents/engine.ts';
 import { createAgentsStore } from '../../src/agents/types.ts';
 import {
   CASES, CASE_IDS, FIXTURE_SLOT, FIXTURE_TIME, AGENT_A, FixtureSafetyError, answerKey, assertFixtureDatabase, assertLocalMongoUri,
-  environmentMaterial, parseCases, seedBrokerRecovery, writeAnswerKey, type CaseId, type SeedResult,
+  assertOutside, connectFixtureDatabase, environmentMaterial, parseCases, seedBrokerRecovery, writeAnswerKey, type CaseId, type SeedResult,
 } from '../../src/agents/fixtures/broker-recovery.ts';
 
 const PASSWORD = 'synthetic-fixture-pass';
@@ -189,6 +189,47 @@ describe('broker-recovery seed (#72)', () => {
     expect(() => assertLocalMongoUri('mongodb://user:pw@localhost:27017/?directConnection=true')).not.toThrow();
     expect(() => assertLocalMongoUri('mongodb+srv://cluster0.example.net')).toThrow(FixtureSafetyError);
     expect(() => assertLocalMongoUri('mongodb://localhost:27017,db.example.net:27017')).toThrow(FixtureSafetyError);
+  });
+
+  it('validates the URI and database name before connecting, so a refused name creates nothing', async () => {
+    const connect = vi.fn(connectDatabase);
+    await expect(connectFixtureDatabase(server.getUri(), 'voice_notes_bot', connect)).rejects.toThrow(FixtureSafetyError);
+    await expect(connectFixtureDatabase('mongodb+srv://cluster0.example.net', 'vlm_fixture_ok', connect)).rejects.toThrow(FixtureSafetyError);
+    expect(connect).not.toHaveBeenCalled();
+    await expect(connectFixtureDatabase(server.getUri(), 'voice_notes_bot')).rejects.toThrow(FixtureSafetyError);
+    const { databases } = await database.db.client.db().admin().listDatabases({ nameOnly: true });
+    expect(databases.map((d) => d.name)).not.toContain('voice_notes_bot');
+    expect(await database.db.client.db('voice_notes_bot').listCollections().toArray()).toEqual([]);
+    const allowed = await connectFixtureDatabase(server.getUri(), 'vlm_fixture_allowed_check', connect);
+    expect(connect).toHaveBeenCalledOnce();
+    await allowed.db.dropDatabase();
+    await allowed.close();
+  });
+
+  it('resolves symlinks and tightens an existing answer key to 0600', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'broker-recovery-links-'));
+    try {
+      const hidden = join(dir, 'participant-visible');
+      await mkdir(hidden);
+      await writeFile(join(hidden, 'existing.md'), 'x');
+      await symlink(hidden, join(dir, 'link-dir'));
+      await symlink(join(hidden, 'existing.md'), join(dir, 'link-file.md'));
+      expect(() => assertOutside(join(dir, 'link-dir', 'new', 'answer-key.md'), [hidden])).toThrow(FixtureSafetyError);
+      expect(() => assertOutside(join(dir, 'link-file.md'), [hidden])).toThrow(FixtureSafetyError);
+      await expect(writeAnswerKey(join(dir, 'link-dir', 'answer-key.md'), 'key', [hidden])).rejects.toThrow(FixtureSafetyError);
+      // A forbidden root given through a symlink still covers its real folder.
+      expect(() => assertOutside(join(hidden, 'answer-key.md'), [join(dir, 'link-dir')])).toThrow(FixtureSafetyError);
+
+      const loose = join(dir, 'facilitator', 'answer-key.md');
+      await mkdir(dirname(loose));
+      await writeFile(loose, 'old', { mode: 0o644 });
+      expect((await stat(loose)).mode & 0o777).toBe(0o644);
+      await writeAnswerKey(loose, 'new', [hidden]);
+      expect((await stat(loose)).mode & 0o777).toBe(0o600);
+      expect(await readFile(loose, 'utf8')).toBe('new');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   it('writes the answer key with every case outside participant-visible folders', async () => {

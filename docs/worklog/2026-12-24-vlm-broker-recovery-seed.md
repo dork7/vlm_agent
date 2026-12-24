@@ -28,3 +28,10 @@
   - the database and URI guards, and the answer-key location and mode
 - A mutation check (R04 seeded as confirmed) fails 5 of the 7 tests.
 - I ran the CLI against a throwaway local in-memory MongoDB. It seeded all 12 cases, reseeded R07 alone, and refused an answer key inside the repo.
+
+## Verification fixes (review of 358567a)
+
+- The URI and `vlm_fixture_` name are now checked in `connectFixtureDatabase`, before `connectDatabase` runs. Before this fix, a refused name such as `FIXTURE_DB=voice_notes_bot` had already been given six empty indexed collections by the time it was refused. A test now shows that a refused name never calls the connect function and leaves no database behind. Running the CLI against a throwaway local MongoDB confirms the same: no `voice_notes_bot` database is created.
+- `writeAnswerKey` now runs `chmod 0600` on every write, not only when it creates the file. A test rewrites an existing 0644 key.
+- `assertOutside` resolves symlinks with `realpath` for the target (its longest existing prefix) and for each forbidden root. A linked directory or a linked file can no longer place the key inside a forbidden folder.
+- A mutation check (connect before validating, no chmod, no realpath) fails both new tests.

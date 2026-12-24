@@ -11,9 +11,8 @@
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { connectDatabase } from "../src/db.ts";
 import {
-  FIXTURE_DATABASE, FIXTURE_TIMEZONE, answerKey, assertOutside, assertLocalMongoUri, environmentMaterial, parseCases, seedBrokerRecovery, writeAnswerKey,
+  FIXTURE_DATABASE, FIXTURE_TIMEZONE, answerKey, assertOutside, connectFixtureDatabase, environmentMaterial, parseCases, seedBrokerRecovery, writeAnswerKey,
 } from "../src/agents/fixtures/broker-recovery.ts";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -30,7 +29,6 @@ function option(args: string[], name: string): string[] {
 async function main(args: string[]) {
   const uri = process.env.MONGODB_URI?.trim();
   if (!uri) throw new Error("Set MONGODB_URI to a local MongoDB, for example mongodb://127.0.0.1:27017.");
-  assertLocalMongoUri(uri);
   const dbName = process.env.FIXTURE_DB?.trim() || FIXTURE_DATABASE;
   const cases = parseCases(option(args, "--case"));
   const keyPath = option(args, "--answer-key").at(-1) ?? join(tmpdir(), "vlm-broker-recovery", "answer-key.md");
@@ -40,7 +38,7 @@ async function main(args: string[]) {
   assertOutside(keyPath, forbidden);
   assertOutside(envPath, [repoRoot]);
 
-  const database = await connectDatabase(uri, dbName);
+  const database = await connectFixtureDatabase(uri, dbName);
   try {
     const password = process.env.FIXTURE_OPERATOR_PASSWORD?.trim();
     const result = await seedBrokerRecovery(database, { cases, ...(password ? { operatorPassword: password } : {}) });
