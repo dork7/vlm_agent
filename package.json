@@ -30,13 +30,13 @@
     "grammy": "^1.46.0",
     "livekit-client": "2.24.0",
     "livekit-server-sdk": "2.19.3",
-    "mongodb": "^7.7.0"
+    "mongodb": "^7.10.1"
   },
   "devDependencies": {
     "@types/ejs": "^3.1.5",
     "@types/node": "^26.6.6",
     "@types/ws": "^8.18.2",
-    "mongodb-memory-server": "^11.3.0",
+    "mongodb-memory-server": "^12.1.0",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vitest": "^4.1.12"
