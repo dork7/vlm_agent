@@ -1,6 +1,6 @@
 import { ObjectId } from 'mongodb';
 import { describe, expect, it } from 'vitest';
-import { appointmentUid, fold, IcsError, renderAppointmentIcs, type IcsAppointment } from '../../src/agents/ics.ts';
+import { appointmentUid, escapeText, fold, IcsError, renderAppointmentIcs, type IcsAppointment } from '../../src/agents/ics.ts';
 import { wallClockToInstant } from '../../src/time.ts';
 
 // Synthetic fixture: 2026-12-10 18:30 Dubai is 14:30Z.
@@ -70,5 +70,13 @@ describe('Appointment ICS rendering', () => {
     expect(summary).toContain('دبي مارينا');
     expect(fold('x'.repeat(75))).toBe('x'.repeat(75));
     expect(fold('x'.repeat(160)).split('\r\n ').map((part) => part.length)).toEqual([75, 74, 11]);
+  });
+
+  it('escapes every line break, including a lone CR, so SUMMARY never carries a bare CR (#88)', () => {
+    expect(escapeText('a\rb')).toBe('a\\nb');
+    expect(escapeText('a\r\nb\nc\r')).toBe('a\\nb\\nc\\n');
+    const ics = renderAppointmentIcs({ ...base(), listingSummary: 'Marina\rUnit 4' }, { stamp });
+    expect(ics.replace(/\r\n/g, '')).not.toContain('\r');
+    expect(props(ics).SUMMARY).toBe('Viewing: Marina\\nUnit 4');
   });
 });

@@ -205,6 +205,7 @@ export const propertyRoutes: FastifyPluginAsync<{
     const appointment = await store.appointments.findOne({ _id: id, "customer.channel": "sip" });
     if (!appointment) return notFound(reply);
     const result = await transitionAppointment(store, id, to, {}, now);
+    if (!result.ok && result.reason === "slot-taken") return problem(reply.code(409), "Another viewing is already confirmed at this time. Decline this one or agree another time.");
     if (!result.ok) return problem(reply.code(409), "This appointment has changed. Reopen the calendar for its current status.");
     const month = instantToWallClock(appointment.scheduledFor, timezoneOf(request.user)).date.slice(0, 7);
     return reply.redirect(`/appointments?month=${month}&updated=${to}#workspace-notice`, 303);

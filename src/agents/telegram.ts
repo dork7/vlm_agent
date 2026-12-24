@@ -367,8 +367,9 @@ export function installHandlers(bot: Bot, ctx: HandlerContext): void {
       }
       const moved = await decideReschedule(store, id, rescheduled[2]!, confirm, now);
       if (!moved.ok) {
-        const text = moved.reason === "conflict"
-          ? confirm ? "The customer already has this viewing at the new time. Nothing changed." : "The customer already has another open viewing at this time. Nothing changed."
+        const text = moved.reason === "slot-taken" ? "You already have a confirmed viewing at the new time. Nothing changed."
+          : moved.reason === "conflict"
+            ? confirm ? "The customer already has this viewing at the new time. Nothing changed." : "The customer already has another open viewing at this time. Nothing changed."
           : moved.reason === "not-found" ? "That request no longer exists." : "That button is no longer current. Nothing changed.";
         await c.answerCallbackQuery({ text }).catch(() => undefined);
         return;
@@ -394,7 +395,10 @@ export function installHandlers(bot: Bot, ctx: HandlerContext): void {
     }
     const moved = await transitionAppointment(store, id, confirm ? "confirmed" : "declined", {}, now);
     if (!moved.ok) {
-      await c.answerCallbackQuery({ text: moved.reason === "not-found" ? "That request no longer exists." : `Already ${moved.current}. Nothing changed.` }).catch(() => undefined);
+      const text = moved.reason === "not-found" ? "That request no longer exists."
+        : moved.reason === "slot-taken" ? "You already have a confirmed viewing at this time. Nothing changed. Decline this one or ask the customer for another time."
+        : `Already ${moved.current}. Nothing changed.`;
+      await c.answerCallbackQuery({ text }).catch(() => undefined);
       return;
     }
     const a = moved.appointment;

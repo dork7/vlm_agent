@@ -1,12 +1,12 @@
 import { ObjectId } from "mongodb";
 import type { Tool } from "../llm/openrouter.ts";
 import { instantToWallClock, todayIn, formatInstant } from "../time.ts";
-import { parseViewingTime, requestReschedule } from "./appointments.ts";
+import { agentSlotTaken, parseViewingTime, requestReschedule } from "./appointments.ts";
 import { currentListing, getListing, listingFollowUp, listingFreshness, searchListings, toListing } from "./dataset.ts";
 import { asksPaymentTerms, checkListingQuotes, formatListingRent } from "./quotes.ts";
 import type { AgentChatMessage, AgentLlm } from "./llm.ts";
 import { createTakeover, detectTakeoverTrigger, type Takeover, type TakeoverTrigger } from "./takeover.ts";
-import { DELIVERY_KINDS, OPEN_APPOINTMENT_STATES, type AgentBotDoc, type AgentChatStateDoc, type AgentTakeoverDoc, type AgentsStore, type AppointmentDoc, type DatasetDoc, type Listing } from "./types.ts";
+import { DELIVERY_KINDS, OPEN_APPOINTMENT_STATES, SLOT_HOLDING_STATES, type AgentBotDoc, type AgentChatStateDoc, type AgentTakeoverDoc, type AgentsStore, type AppointmentDoc, type DatasetDoc, type Listing } from "./types.ts";
 
 export type EngineOptions = {
   store: AgentsStore;
@@ -187,6 +187,8 @@ export function createEngine(options: EngineOptions) {
     };
   }
 
+  const slotTaken = (at: Date) => `The Property Agent already has a confirmed viewing at ${formatInstant(at, defaultTimezone)}. Ask the Customer for another time.`;
+
   async function book(bot: AgentBotDoc & { _id: ObjectId }, input: ChatInput, args: Record<string, unknown>) {
     const customerKey = { botId: bot._id, "customer.channel": input.channel, "customer.chatId": input.chatId };
     const id = String(args.listing_id ?? "");
@@ -209,6 +211,11 @@ export function createEngine(options: EngineOptions) {
     const chat = await store.chatStates.findOne({ botId: bot._id, channel: input.channel, chatId: input.chatId });
     if (!chat?.confirmedChoices?.some((id) => id.equals(listingId))) {
       return { ok: false, error: "The Customer must choose and confirm this Listing in this chat before a viewing can be requested.", needsConfirmation: true };
+    }
+    // #88: one confirmed viewing per Property Agent slot. This Customer's own viewing of this Listing is answered below as a repeat.
+    const holder = await store.appointments.findOne({ botId: bot._id, scheduledFor: at, state: { $in: SLOT_HOLDING_STATES } });
+    if (holder && !(holder.listingId.equals(listingId) && holder.customer.channel === input.channel && holder.customer.chatId === input.chatId)) {
+      return { ok: false, slotTaken: true, error: slotTaken(at) };
     }
     const customer = { channel: input.channel, chatId: input.chatId, name: input.customerName ?? null };
     // A viewing waiting on a reschedule decision still holds its current time (#76).
@@ -250,6 +257,7 @@ export function createEngine(options: EngineOptions) {
     if (!(at instanceof Date)) return { ok: false, error: at.error };
     if (at.getTime() <= now().getTime()) return { ok: false, error: "That time is in the past. Please choose a future date and time." };
     if (await takeover.isGated(customerKeyOf(bot, input))) return { ok: false, error: paused };
+    if (await agentSlotTaken(store, bot._id, at, appointment._id)) return { ok: false, slotTaken: true, error: slotTaken(at) };
     const moved = await requestReschedule(store, appointment._id, at);
     if (!moved.ok) return { ok: false, error: "That viewing cannot be moved to that time right now." };
     try { await hooks?.rescheduleRequested?.(moved.appointment, bot); } catch { /* delivery is tracked by the channel */ }

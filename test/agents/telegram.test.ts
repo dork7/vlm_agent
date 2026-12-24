@@ -46,9 +46,12 @@ async function sharePin(tg: ReturnType<typeof fakeTelegram>, store: AgentsStore,
   const token = (await store.appointments.findOne({ _id: id }))?.pendingLocation?.token ?? '000000000000';
   await tg.press(from, `loc:${id}:${token}:yes`);
 }
+// Each synthetic viewing gets its own hour: one agent cannot have two confirmed viewings in one slot (#88).
+let slots = 0;
 async function appointment(store: AgentsStore, botId: ObjectId, chatId: string): Promise<ObjectId> {
+  const scheduledFor = new Date(Date.UTC(2026, 11, 1, 12 + (slots++ % 10)));
   const delivery = () => ({ status: 'pending' as const, attempts: 0, lastAttemptAt: null, deliveredAt: null, error: null });
-  const doc: AppointmentDoc = { botId, listingId: new ObjectId(), listingSummary: `Studio for ${chatId}`, customer: { channel: 'telegram', chatId, name: null }, scheduledFor: new Date('2026-12-01T12:00:00Z'), state: 'requested', agentNotifiedAt: null, locationPromptMessageId: null, createdAt: now(), decidedAt: null, locationSharedAt: null, delivery: { agent: delivery(), decision: delivery(), location: delivery() } };
+  const doc: AppointmentDoc = { botId, listingId: new ObjectId(), listingSummary: `Studio for ${chatId}`, customer: { channel: 'telegram', chatId, name: null }, scheduledFor, state: 'requested', agentNotifiedAt: null, locationPromptMessageId: null, createdAt: now(), decidedAt: null, locationSharedAt: null, delivery: { agent: delivery(), decision: delivery(), location: delivery() } };
   return (await store.appointments.insertOne(doc)).insertedId;
 }
 describe('Telegram adapter', () => {
