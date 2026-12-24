@@ -1,0 +1,42 @@
+<%- include("../../dashboard/views/header", { title: "Purge customer data" }) %>
+<h1>Purge customer data</h1>
+<p><a href="/agents">← All bots</a></p>
+<p>Removes every stored copy of one Customer, identified by channel and chat ID, in every bot: chat messages, chat state, takeover records, CRM references and the Customer fields, pin and inbound IDs on Appointments and owner appointments. Appointments are de-identified by default so the viewing decision stays on record; choose delete to remove them. The audit entry records counts only.</p>
+<% if (errors.length) { %><ul class="err-list err"><% for (const e of errors) { %><li><%= e %></li><% } %></ul><% } %>
+<% if (result) { %>
+<h2>Purge complete</h2>
+<p>Audit reference <code><%= result.auditRef %></code>.</p>
+<div class="table-scroll"><table>
+  <thead><tr><th>Collection</th><th>Deleted</th><th>De-identified</th></tr></thead>
+  <tbody>
+  <% for (const name of collections) { %>
+    <tr><td><%= name %></td><td><%= result.counts[name].deleted %></td><td><%= result.counts[name].deidentified %></td></tr>
+  <% } %>
+  </tbody>
+</table></div>
+<% } %>
+<form method="post" action="/agents/purge/preview">
+  <label for="channel">Channel</label><input type="text" id="channel" name="channel" value="<%= values.channel %>" placeholder="telegram">
+  <label for="chatId">Chat ID</label><input type="text" id="chatId" name="chatId" value="<%= values.chatId %>">
+  <button type="submit">Count stored copies</button>
+</form>
+<% if (found) { %>
+<h2>Stored copies</h2>
+<div class="table-scroll"><table>
+  <thead><tr><th>Collection</th><th>Copies</th></tr></thead>
+  <tbody>
+  <% for (const name of collections) { %><tr><td><%= name %></td><td><%= found[name] %></td></tr><% } %>
+  </tbody>
+</table></div>
+<form method="post" action="/agents/purge">
+  <input type="hidden" name="channel" value="<%= values.channel %>">
+  <input type="hidden" name="chatId" value="<%= values.chatId %>">
+  <fieldset><legend>Appointments</legend>
+    <label><input type="radio" name="appointments" value="deidentify" checked> De-identify (keep the decision record)</label>
+    <label><input type="radio" name="appointments" value="delete"> Delete</label>
+  </fieldset>
+  <label for="confirm">Type PURGE to confirm</label><input type="text" id="confirm" name="confirm" autocomplete="off">
+  <button type="submit">Purge this Customer</button>
+</form>
+<% } %>
+<%- include("../../dashboard/views/footer") %>

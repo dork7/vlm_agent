@@ -4,6 +4,7 @@ import { createAgentLlm, type AgentLlm } from "./llm.ts";
 import { createBotManager } from "./telegram.ts";
 import { createAgentsStore, ensureAgentsIndexes } from "./types.ts";
 import { seedSampleData } from "./sample.ts";
+import { scheduleRetentionCleanup } from "./purge.ts";
 import { createTakeover } from "./takeover.ts";
 import type { AgentsOptions } from "./http.ts";
 
@@ -13,6 +14,8 @@ export async function createAgents(options: {
   openRouter: { apiKey: string; baseUrl: string; models: string[] };
   defaultTimezone: string;
   listingMaxAgeDays?: number;
+  /** Age-based customer data cleanup; off unless set (#71). */
+  customerDataRetentionDays?: number;
   datasetDir: string;
   llm?: AgentLlm;
   /** How long a takeover request may wait for a named person before it is escalated (#67); 5 minutes by default. */
@@ -36,9 +39,10 @@ export async function createAgents(options: {
   });
   manager.current = createBotManager({ store, engine, datasetDir: options.datasetDir, defaultTimezone: options.defaultTimezone, takeover });
   await seedSampleData(store, options.datasetDir);
+  const stopCleanup = options.customerDataRetentionDays ? scheduleRetentionCleanup(store, options.customerDataRetentionDays) : () => {};
   const routes: AgentsOptions = {
     database: options.database, store, engine, manager: manager.current, takeover,
     datasetDir: options.datasetDir, defaultTimezone: options.defaultTimezone, listingMaxAgeDays: options.listingMaxAgeDays,
   };
-  return { store, engine, manager: manager.current, routes, takeover };
+  return { store, engine, manager: manager.current, routes, takeover, stopCleanup };
 }
