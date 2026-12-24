@@ -26,6 +26,9 @@ describe('Listing quote grounding', () => {
     ['Can I pay in four cheques?', true],
     ['Can I pay monthly?', true],
     ['How can I pay?', true],
+    // #93: "via" and "through" name a payment method too.
+    ['Can I pay via crypto?', true],
+    ['Can I pay through PayPal?', true],
   ])('detects a payment question in %s', (question, expected) => {
     expect(asksPaymentTerms(question)).toBe(expected);
   });
@@ -138,7 +141,28 @@ describe('unlistedPaymentTerms', () => {
     ['Can I pay upfront?', 'Monthly: AED 5,600', ['upfront payment']],
     // Any other named term.
     ['Can I pay in crypto?', payment, ['payment in crypto']],
-    ['Can I pay with Apple Pay for the Downtown studio?', payment, ['payment with apple pay']],
+    ['Can I pay with Apple Pay for the Downtown studio?', payment, ['payment with Apple Pay']],
+    ['Can I pay via crypto?', payment, ['payment via crypto']],
+    ['Can I pay with apple pay?', 'Monthly: AED 5,600; Apple Pay accepted', []],
+    // #93: a card type the listing does not name is not stated by another card type.
+    ['Can I pay with a debit card?', methods, ['payment by debit card']],
+    ['Can I pay by credit card?', 'Yearly: AED 60,000; debit card accepted', ['payment by credit card']],
+    ['Can I pay with a debit card?', 'Yearly: AED 60,000; credit or debit card accepted', []],
+    ['Can I pay by credit card?', 'Yearly: AED 60,000; credit or debit card accepted', []],
+    ['Can I pay with a debit card?', 'Yearly: AED 60,000; cards accepted', []],
+    ['Can I pay by card?', methods, []],
+    // #93: a date or ordinal is when to pay, not a payment term.
+    ['Can I pay by the 5th of the month?', payment, []],
+    ['Can I pay by the fifth of the month?', payment, []],
+    ['Can I pay on the 1st?', payment, []],
+    ['Can I pay by 5 January?', payment, []],
+    ['Can I pay by January 5?', payment, []],
+    ['Can I pay in December?', payment, []],
+    ['Can I pay by Friday?', payment, []],
+    ['Can I pay by the end of the month?', payment, []],
+    ['Can I pay by 2026-01-05?', payment, []],
+    ['Can I pay by tomorrow?', payment, []],
+    ['Can I pay by the 5th in crypto?', payment, ['payment in crypto']],
     ['Can I pay using PayPal?', 'Monthly: AED 5,600 via PayPal', []],
     ['Can I pay in AED?', payment, []],
     ['What are the payment terms?', payment, []],

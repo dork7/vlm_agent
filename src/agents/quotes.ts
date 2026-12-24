@@ -60,7 +60,7 @@ const numericPrice = new RegExp(String.raw`^\s*${amount}(?:(?:\s*/\s*|\s+(?:(?:p
 const parseAmount = (value: string) => Number(value.replace(/[,k]/gi, "")) * (/k$/i.test(value) ? 1000 : 1);
 
 export const formatListingRent = (priceText: string) => numericPrice.test(priceText) ? `AED ${priceText.trim()}` : priceText;
-export const asksPaymentTerms = (text: string) => /\b(?:payment\s+(?:terms?|options?|plans?|schedules?|methods?)|how\s+(?:do|can|should)\s+i\s+pay\b(?!\s+a\s+visit\b)|can\s+i\s+pay\s+(?:by|with|in|using|monthly|yearly|weekly|quarterly|upfront)|how\s+many\s+(?:cheques?|checks?|instal{1,2}ments?))\b/i.test(text);
+export const asksPaymentTerms = (text: string) => /\b(?:payment\s+(?:terms?|options?|plans?|schedules?|methods?)|how\s+(?:do|can|should)\s+i\s+pay\b(?!\s+a\s+visit\b)|can\s+i\s+pay\s+(?:by|with|in|using|via|through|monthly|yearly|weekly|quarterly|upfront)|how\s+many\s+(?:cheques?|checks?|instal{1,2}ments?))\b/i.test(text);
 const asksForQuote = (text: string) => asksPaymentTerms(text) || /\b(?:rent|costs?|price|deposit|fees?|how\s+much)\b/i.test(text);
 
 function isDeposit(text: string, start: number, end: number) {
@@ -251,12 +251,25 @@ function paymentFacts(text: string) {
   return facts;
 }
 
-const paymentMethods = [
-  { asked: /\b(?:(?:credit|debit)\s+)?cards?\b/i, listed: /\bcards?\b/i, phrase: (words: string) => `payment by ${words.toLowerCase()}` },
-  { asked: /\bcash\b/i, listed: /\bcash\b/i, phrase: () => "payment in cash" },
-  { asked: /\b(?:(?:bank|wire)\s+)?transfers?\b/i, listed: /\btransfers?\b/i, phrase: () => "payment by bank transfer" },
-  { asked: /\b(?:up[\s-]?front|in\s+full|lump[\s-]sum)\b/i, listed: /\b(?:up[\s-]?front|in\s+full|lump[\s-]sum|(?:one|single|1)\s+(?:payment|cheque|check))\b/i, phrase: () => "upfront payment" },
+// A bare "card" covers every card type; "credit card" or "debit card" covers only the type it names (#93).
+const cardStated = (payment: string, asked: string) => {
+  const kind = /\b(credit|debit)\b/i.exec(asked)?.[1]?.toLowerCase();
+  if (/(?<!\b(?:credit|debit)\s*(?:(?:or|and|\/|&)\s*(?:credit|debit)\s*)?)\bcards?\b/i.test(payment)) return true;
+  if (!kind) return /\bcards?\b/i.test(payment);
+  return new RegExp(String.raw`\b${kind}\s*(?:(?:or|and|/|&)\s*(?:credit|debit)\s*)?cards?\b|\b(?:credit|debit)\s*(?:or|and|/|&)\s*${kind}\s+cards?\b`, "i").test(payment);
+};
+const paymentMethods: Array<{ asked: RegExp; stated: (payment: string, asked: string) => boolean; phrase: (words: string) => string }> = [
+  { asked: /\b(?:(?:credit|debit)\s+)?cards?\b/i, stated: cardStated, phrase: (words) => `payment by ${words.toLowerCase()}` },
+  { asked: /\bcash\b/i, stated: (payment) => /\bcash\b/i.test(payment), phrase: () => "payment in cash" },
+  { asked: /\b(?:(?:bank|wire)\s+)?transfers?\b/i, stated: (payment) => /\btransfers?\b/i.test(payment), phrase: () => "payment by bank transfer" },
+  { asked: /\b(?:up[\s-]?front|in\s+full|lump[\s-]sum)\b/i, stated: (payment) => /\b(?:up[\s-]?front|in\s+full|lump[\s-]sum|(?:one|single|1)\s+(?:payment|cheque|check))\b/i.test(payment), phrase: () => "upfront payment" },
 ];
+// A date or ordinal says when to pay, not how: "pay by the 5th of the month" names no payment term (#93).
+const ordinalWords = String.raw`first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth|thirteenth|fourteenth|fifteenth|sixteenth|seventeenth|eighteenth|nineteenth|twentieth|thirtieth|(?:twenty|thirty)[\s-](?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth)|last`;
+const weekdays = String.raw`mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:rs(?:day)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?`;
+const ordinal = String.raw`(?:\d{1,2}(?:st|nd|rd|th)|${ordinalWords})`;
+const calendarDate = String.raw`(?:${ordinal}(?:\s+(?:day\s+)?of\s+(?:the\s+|each\s+|every\s+)?(?:month|${monthNames}))?|\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:${monthNames})(?:,?\s+\d{4})?|(?:${monthNames})(?:\s+\d{1,2}(?:st|nd|rd|th)?)?(?:,?\s+\d{4})?|(?:(?:this|next|coming)\s+)?(?:${weekdays})|(?:the\s+)?(?:end|start|beginning|middle)\s+of\s+(?:the\s+|this\s+|next\s+)?(?:week|month|year|${monthNames})|(?:this|next|coming)\s+(?:week|month|year)|today|tomorrow|tonight|\d{4}-\d{1,2}-\d{1,2}|\d{1,2}/\d{1,2}(?:/\d{2,4})?|\d{4})`;
+const paymentDate = new RegExp(String.raw`\s(?:by|on|before|until|till|in|at|from)\s+(?:the\s+)?${calendarDate}(?![\w-])`, "gi");
 // "pay by/with/in/using/via X" names a payment term even when it is not one the checks above know.
 const namedPaymentTerm = /\bpay\s+(by|with|in|using|via|through)\s+(?:(?:a|an|the|my)\s+)?(.+?)(?=\s+(?:for|on|at|instead|rather|if|please|per|or|and|to|from|of)\b|[?.!,;]|$)/gi;
 
@@ -282,18 +295,21 @@ export function unlistedPaymentTerms(question: string, payment: string): string[
     found(match);
     if (!listed.has(name)) asked.push(`${name} payment`);
   }
-  for (const { asked: pattern, listed: stated, phrase } of paymentMethods) {
+  for (const { asked: pattern, stated, phrase } of paymentMethods) {
     const match = question.match(pattern);
     if (!match) continue;
     found(match);
-    if (!stated.test(payment)) asked.push(phrase(match[0]));
+    if (!stated(payment, match[0])) asked.push(phrase(match[0]));
   }
-  for (const match of question.matchAll(namedPaymentTerm)) {
+  // Blank dates out at the same length so the known spans above still line up.
+  const withoutDates = question.replace(paymentDate, (date) => " ".repeat(date.length));
+  for (const match of withoutDates.matchAll(namedPaymentTerm)) {
     const from = match.index! + match[0].length - match[2]!.length;
     const to = match.index! + match[0].length;
     if (known.some(([start, end]) => start < to && from < end)) continue;
-    const term = match[2]!.trim().toLowerCase();
-    if (term && !payment.toLowerCase().includes(term)) asked.push(`payment ${match[1]!.toLowerCase()} ${term}`);
+    // Keep the customer's casing so a brand such as Apple Pay reads as written (#93).
+    const term = match[2]!.trim();
+    if (term && !payment.toLowerCase().includes(term.toLowerCase())) asked.push(`payment ${match[1]!.toLowerCase()} ${term}`);
   }
   return [...new Set(asked)];
 }
