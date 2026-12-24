@@ -211,6 +211,8 @@ export type AppointmentDoc = {
   timeHistory?: Array<{ previousAt: Date; requestedAt: Date; decidedAt: Date; accepted: boolean }>;
   /** A pin the Property Agent sent, held until they confirm it (ticket 16). */
   pendingLocation?: { latitude: number; longitude: number; token: string } | null;
+  /** Set when the Customer's identity was removed (#71); the record stays as a decision record. */
+  purgedAt?: Date;
 };
 
 /** Opaque CRM handoff references for a customer or agent, so their raw IDs never leave the app (#69). */

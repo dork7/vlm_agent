@@ -15,6 +15,7 @@ import type { Engine } from "./engine.ts";
 import type { BotManager } from "./telegram.ts";
 import { canRetryNotice, deliveryStatus, reconcileDelivery } from "./delivery.ts";
 import { isPilotOperator, type Pilot } from "./pilot.ts";
+import { APPOINTMENT_MODES, PURGE_COLLECTIONS, PurgeError, countSubjectCopies, parseSubject, purgeCustomer, type AppointmentMode } from "./purge.ts";
 import { createTakeover, type Takeover } from "./takeover.ts";
 import { buildCrmExport, CONSENT_UNDEFINED, toCsv, type ConsentSource } from "./crm-handoff.ts";
 import { APPOINTMENT_STATES, DEFAULT_PERSONA, DELIVERY_KINDS, FIELD_ROLES, RESCHEDULE_DELIVERY_KINDS, type AgentBotDoc, type AgentsStore, type DeliveryKind, type FieldMapping } from "./types.ts";
@@ -362,6 +363,44 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
       .header("x-crm-blocked-rows", String(result.blocked.length))
       .header("x-crm-blocked-reason", result.consentDefined ? "see console" : "consent source not defined")
       .send(toCsv(result.rows));
+  });
+
+  // ---- Customer data purge (#71): admin-only, every bot, audit holds counts only ----
+  const purgeAdminOnly = async (request: { user: UserDoc }, reply: FastifyReply) => {
+    if (!request.user.isAdmin) return reply.code(403).type("text/plain").send("Only admins can purge customer data.");
+  };
+  const purgePage = (reply: FastifyReply, data: Record<string, unknown>, code = 200) =>
+    page(reply, "purge", { collections: PURGE_COLLECTIONS, values: { channel: "", chatId: "" }, found: null, result: null, ...data }, code);
+
+  app.get("/purge", { onRequest: purgeAdminOnly }, async (_request, reply) => purgePage(reply, {}));
+
+  // Shows how many copies would be affected, without changing anything.
+  app.post<{ Body: Form }>("/purge/preview", { onRequest: purgeAdminOnly }, async (request, reply) => {
+    const values = { channel: field(request.body, "channel"), chatId: field(request.body, "chatId") };
+    try {
+      const subject = parseSubject(values.channel, values.chatId);
+      return purgePage(reply, { values: subject, found: await countSubjectCopies(store, subject) });
+    } catch (error) {
+      if (!(error instanceof PurgeError)) throw error;
+      return purgePage(reply, { values, errors: [error.message] }, 400);
+    }
+  });
+
+  app.post<{ Body: Form }>("/purge", { onRequest: purgeAdminOnly }, async (request, reply) => {
+    const values = { channel: field(request.body, "channel"), chatId: field(request.body, "chatId") };
+    const mode = field(request.body, "appointments") as AppointmentMode;
+    try {
+      const subject = parseSubject(values.channel, values.chatId);
+      if (!APPOINTMENT_MODES.includes(mode)) throw new PurgeError("Choose whether to de-identify or delete Appointments.");
+      if (field(request.body, "confirm") !== "PURGE") throw new PurgeError("Type PURGE to confirm.");
+      const result = await purgeCustomer(store, subject, {
+        appointments: mode, now, actor: { kind: "operator", userId: String(request.user._id), username: request.user.username },
+      });
+      return purgePage(reply, { result });
+    } catch (error) {
+      if (!(error instanceof PurgeError)) throw error;
+      return purgePage(reply, { values, errors: [error.message] }, 400);
+    }
   });
 
   // ---- Datasets ----
