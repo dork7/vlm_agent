@@ -471,11 +471,20 @@ export function installHandlers(bot: Bot, ctx: HandlerContext): void {
     }
     await serial("location-delivery", async () => {
       const repliedTo = c.message.reply_to_message?.message_id;
-      // A pin replying to a prompt belongs to that prompt; a Share location tap has no reply, so it goes to the oldest waiting viewing.
-      const appointment = await store.appointments.find({
-        ...awaitingLocation(botId),
+      // A pin replying to a prompt belongs to that prompt. A Share location tap has no reply, so it goes to the viewing
+      // holding the current prompt, or else the oldest waiting viewing. A prompted viewing waiting on a reschedule
+      // decision keeps its prompt; the pin is refused rather than given to a viewing that was never prompted (#76).
+      const prompted = await store.appointments.find({
+        ...holdingLocationPrompt(botId),
         ...(repliedTo === undefined ? {} : { locationPromptMessageId: repliedTo }),
       }).sort({ createdAt: 1, _id: 1 }).limit(1).next();
+      if (prompted?.state === "reschedule-requested") {
+        await c.reply(`${when(prompted, timezone)} is waiting on your answer to a reschedule request. Answer it first, then share the location.`);
+        return;
+      }
+      const appointment = prompted ?? (repliedTo === undefined
+        ? await store.appointments.find(awaitingLocation(botId)).sort({ createdAt: 1, _id: 1 }).limit(1).next()
+        : null);
       if (!appointment) {
         await c.reply(repliedTo === undefined ? "No confirmed viewing is waiting for a location." : "That location request is no longer active. Use the current Share location prompt.");
         return;

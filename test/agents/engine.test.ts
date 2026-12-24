@@ -696,6 +696,8 @@ describe('Agent engine', () => {
   });
   it('starts without the open-viewing index when a reschedule left a duplicate, and adds it once resolved (#76)', async () => {
     const store = createAgentsStore(database().db);
+    // useMemoryMongo keeps indexes between tests, so start from a database without the index under test.
+    if (await store.appointments.indexExists(OPEN_APPOINTMENT_INDEX)) await store.appointments.dropIndex(OPEN_APPOINTMENT_INDEX);
     const base = {
       botId: new ObjectId(), listingId: new ObjectId(), listingSummary: 'Marina 2BHK',
       customer: { channel: 'telegram', chatId: 'legacy-open', name: null },
