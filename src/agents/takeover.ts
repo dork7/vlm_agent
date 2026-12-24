@@ -1,5 +1,6 @@
 import type { ObjectId } from "mongodb";
 import type { AgentTakeoverDoc, AgentsStore, TakeoverActor } from "./types.ts";
+import { findOptOut, forgetOptOut } from "./opt-out-marker.ts";
 
 /** Proposed acknowledgement target in docs/market/inbound-takeover.md; the owner decides the real value on #35. */
 export const DEFAULT_ACK_DEADLINE_MS = 5 * 60_000;
@@ -65,6 +66,11 @@ export function createTakeover(options: { store: AgentsStore; now?: () => Date; 
       ...keyOf(key), state: "automated", owner: null, revision: 0, requestedAt: null, ackDueAt: null, escalatedAt: null,
       claimedAt: null, suppression: null, events: [], updatedAt: now(),
     };
+    // #86: a purged chat that had opted out comes back paused and suppressed, without its old text or an ack clock.
+    const marker = await findOptOut(store.db, key);
+    if (marker) {
+      Object.assign(fresh, { state: "requested", requestedAt: marker.at, suppression: { at: marker.at, text: "" }, events: [{ type: "opt-out", at: marker.at }] });
+    }
     try {
       await store.takeovers.updateOne(keyOf(key), { $setOnInsert: fresh }, { upsert: true });
     } catch (error) {
@@ -84,7 +90,9 @@ export function createTakeover(options: { store: AgentsStore; now?: () => Date; 
     /** Whether automated sends to this chat are blocked. Every outbound path checks this immediately before sending. */
     async isGated(key: ChatKey): Promise<boolean> {
       const doc = await get(key);
-      return !!doc && (doc.state !== "automated" || doc.suppression !== null);
+      if (doc) return doc.state !== "automated" || doc.suppression !== null;
+      // #86: the takeover record was purged, but an opt-out leaves a marker behind.
+      return !!(await findOptOut(store.db, key));
     },
 
     /** H1: the Customer asked for a person. Pauses the chat and starts the acknowledgement clock; already-paused chats keep their owner. */
@@ -176,7 +184,10 @@ export function createTakeover(options: { store: AgentsStore; now?: () => Date; 
       const cleared = await store.takeovers.findOneAndUpdate({ ...keyOf(key), suppression: { $ne: null }, revision: input.revision }, {
         $set: { suppression: null, updatedAt: at }, $inc: { revision: 1 }, $push: { events: event("suppression-cleared", at, { actor, note }) },
       }, { returnDocument: "after" });
-      if (cleared) return { ok: true, takeover: cleared };
+      if (cleared) {
+        await forgetOptOut(store.db, key);
+        return { ok: true, takeover: cleared };
+      }
       const doc = await get(key);
       return { ok: false, reason: doc?.suppression ? "stale" : "not-suppressed", takeover: doc };
     },

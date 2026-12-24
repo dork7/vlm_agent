@@ -152,6 +152,7 @@ async function main() {
 
   const shutdown = async () => {
     clearInterval(escalation);
+    agents.stopCleanup();
     stopReminders();
     await agents.manager.stopAll();
     // In webhook mode the webhook stays registered, so Telegram keeps updates until the bot is back.
