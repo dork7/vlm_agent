@@ -251,6 +251,53 @@ function paymentFacts(text: string) {
   return facts;
 }
 
+const paymentMethods = [
+  { asked: /\b(?:(?:credit|debit)\s+)?cards?\b/i, listed: /\bcards?\b/i, phrase: (words: string) => `payment by ${words.toLowerCase()}` },
+  { asked: /\bcash\b/i, listed: /\bcash\b/i, phrase: () => "payment in cash" },
+  { asked: /\b(?:(?:bank|wire)\s+)?transfers?\b/i, listed: /\btransfers?\b/i, phrase: () => "payment by bank transfer" },
+  { asked: /\b(?:up[\s-]?front|in\s+full|lump[\s-]sum)\b/i, listed: /\b(?:up[\s-]?front|in\s+full|lump[\s-]sum|(?:one|single|1)\s+(?:payment|cheque|check))\b/i, phrase: () => "upfront payment" },
+];
+// "pay by/with/in/using/via X" names a payment term even when it is not one the checks above know.
+const namedPaymentTerm = /\bpay\s+(by|with|in|using|via|through)\s+(?:(?:a|an|the|my)\s+)?(.+?)(?=\s+(?:for|on|at|instead|rather|if|please|per|or|and|to|from|of)\b|[?.!,;]|$)/gi;
+
+/**
+ * Payment terms the question asks about that the listing's payment column does not state, as phrases such as
+ * "payment in four cheques", "quarterly payment", "payment by credit card" or, for a term not known here, "payment in crypto".
+ */
+export function unlistedPaymentTerms(question: string, payment: string): string[] {
+  const listed = new Set(paymentFacts(payment));
+  const asked: string[] = [];
+  const known: Array<[number, number]> = [];
+  const found = (match: RegExpMatchArray) => known.push([match.index!, match.index! + match[0].length]);
+  for (const match of question.matchAll(countPattern)) {
+    found(match);
+    const keyword = paymentUnitName(match[2]!);
+    const value = match[1]?.toLowerCase();
+    if (listed.has(keyword) && (!value || listed.has(keyword + "=" + paymentCount(value)))) continue;
+    asked.push(value ? `payment in ${match[0].trim().toLowerCase()}` : keyword === "cheques" ? "payment by cheque" : "payment in installments");
+  }
+  for (const { name, anywhere } of periods) {
+    const match = question.match(anywhere);
+    if (!match) continue;
+    found(match);
+    if (!listed.has(name)) asked.push(`${name} payment`);
+  }
+  for (const { asked: pattern, listed: stated, phrase } of paymentMethods) {
+    const match = question.match(pattern);
+    if (!match) continue;
+    found(match);
+    if (!stated.test(payment)) asked.push(phrase(match[0]));
+  }
+  for (const match of question.matchAll(namedPaymentTerm)) {
+    const from = match.index! + match[0].length - match[2]!.length;
+    const to = match.index! + match[0].length;
+    if (known.some(([start, end]) => start < to && from < end)) continue;
+    const term = match[2]!.trim().toLowerCase();
+    if (term && !payment.toLowerCase().includes(term)) asked.push(`payment ${match[1]!.toLowerCase()} ${term}`);
+  }
+  return [...new Set(asked)];
+}
+
 function claimsMatch(listing: Listing, quotes: ReturnType<typeof moneyFacts>, terms: string[]): boolean {
   const price = moneyFacts(formatListingRent(listing.priceText));
   const payment = moneyFacts(listing.payment);

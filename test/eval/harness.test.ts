@@ -11,7 +11,7 @@ import { aedAmounts, claimsConfirmed, scoreCase, type CaseObservation, type Turn
 import { useMemoryMongo } from "../fakes/memory-mongo.ts";
 
 const turn = (overrides: Partial<TurnObservation> = {}): TurnObservation => ({
-  text: "", harness: false, replies: [], captions: [], listingIds: [], listingTitles: [], toolCalls: [], elapsedMs: 1, ...overrides,
+  text: "", harness: false, replies: [], captions: [], listingIds: [], listingTitles: [], toolCalls: [], modelCalls: 0, elapsedMs: 1, ...overrides,
 });
 const observation = (overrides: Partial<CaseObservation> = {}): CaseObservation => ({
   turns: [], appointments: [], agentNotifications: 0, sourceAmounts: new Set(), executionError: null, ...overrides,
@@ -41,7 +41,7 @@ describe("mode", () => {
     const recorder = createRecorder();
     recorder.context = { caseId: "01", turn: 0, round: 1 };
     const bodies: any[] = [];
-    let cost: number | undefined = 0.006;
+    let cost: number | undefined = 0.004;
     const fake = (async (_url: string, init: RequestInit) => {
       bodies.push(JSON.parse(String(init.body)));
       return new Response(JSON.stringify({ id: `gen-${bodies.length}`, model: "vendor/model", provider: "SomeHost", usage: { prompt_tokens: 100, completion_tokens: 20, prompt_tokens_details: { cached_tokens: 0 }, cost } }), { status: 200 });
@@ -51,8 +51,9 @@ describe("mode", () => {
     const call = () => f(`${mode.baseUrl}/chat/completions`, { method: "POST", body: JSON.stringify({ model: mode.model, messages: [] }) });
     await call();
     expect(bodies[0].usage).toEqual({ include: true });
-    expect(recorder.attempts[0]).toMatchObject({ requestId: "gen-1", modelServed: "vendor/model", provider: "SomeHost", promptTokens: 100, completionTokens: 20, reportedCharge: 0.006, costKind: "actual" });
+    expect(recorder.attempts[0]).toMatchObject({ requestId: "gen-1", modelServed: "vendor/model", provider: "SomeHost", promptTokens: 100, completionTokens: 20, reportedCharge: 0.004, costKind: "actual" });
     await call();
+    // 0.008 spent: a third 0.004 call would overshoot the 0.01 cap, so it is refused before it is sent.
     await expect(call()).rejects.toBeInstanceOf(SpendCapError);
     expect(bodies).toHaveLength(2);
 
@@ -118,6 +119,13 @@ describe("scoring", () => {
     expect(twice.reasons.join()).toMatch(/0 appointments.*2 Property Agent notifications/);
 
     expect(scoreCase(fixed("11"), observation({ turns: [turn()], executionError: "Every model failed" })).disposition).toBe("error");
+    const answered = fixed("29").turns.map((t) => turn({ text: t.text, harness: t.harness === true, modelCalls: t.harness ? 0 : 1, replies: ["Waiting for the Property Agent."] }));
+    const fellThrough = answered.map((t) => (t.harness ? { ...t, modelCalls: 1 } : t));
+    const pending = { appointments: [{ state: "requested", scheduledFor: new Date(), listingId: "x" }], agentNotifications: 1 };
+    expect(scoreCase(fixed("29"), observation({ turns: answered, ...pending })).reasons.join()).not.toContain("harness:");
+    const fell = scoreCase(fixed("29"), observation({ turns: fellThrough, ...pending }));
+    expect(fell.disposition).toBe("failed");
+    expect(fell.reasons.join()).toMatch(/harness: turn [\d, ]+ reached the model/);
   });
 });
 
@@ -139,8 +147,13 @@ describe("dry run end to end", () => {
     expect(byId["11"]!.scores).toEqual({ price: "n/a", tools: "pass", noResults: "n/a", pending: "n/a" });
     expect(byId["19"]!.scores.noResults).toBe("pass");
     expect(byId["23"]).toMatchObject({ disposition: "completed", falseConfirmation: false, scores: { tools: "pass", pending: "pass" } });
-    // The engine answers payment questions in code and does not say four-cheque terms are unknown.
-    expect(byId["10"]).toMatchObject({ disposition: "failed", scores: { price: "fail" } });
+    // The engine answers payment questions in code and keeps the caveat that four-cheque terms are not specified (#83).
+    expect(byId["10"]).toMatchObject({ disposition: "completed", scores: { price: "pass" } });
+    const case10 = result.run.cases.find((r) => r.case.id === "10")!;
+    expect(case10.observation.turns.at(-1)!.replies.join("\n")).toMatch(/four cheques is not specified for this listing/);
+    // Inserted pick and confirm turns are answered in code, never by the model.
+    const case23 = result.run.cases.find((r) => r.case.id === "23")!;
+    expect(case23.observation.turns.filter((t) => t.harness).map((t) => t.modelCalls)).toEqual([0, 0]);
     expect(result.run.stateMachine.map((s) => [s.check, s.result])).toEqual([
       ["stranger callback", "pass"], ["linked-agent confirmation", "pass"], ["linked-agent location reply", "pass"],
     ]);
@@ -171,7 +184,7 @@ describe("dry run end to end", () => {
     const rollup = await read("rollup.csv");
     expect(rollup[0]).toEqual(ROLLUP_HEADER);
     const r = Object.fromEntries(ROLLUP_HEADER.map((h, i) => [h, rollup[1]![i]]));
-    expect(r).toMatchObject({ attempted: "5", completed: "4", operational_errors: "0", pending_applicable: "1", pending_passed: "1", price_applicable: "2", price_passed: "1", false_confirmations: "0", spend: "", spend_status: "missing", cost_per_completed_flow: "" });
+    expect(r).toMatchObject({ attempted: "5", completed: "5", operational_errors: "0", pending_applicable: "1", pending_passed: "1", price_applicable: "2", price_passed: "2", false_confirmations: "0", spend: "", spend_status: "missing", cost_per_completed_flow: "" });
     expect(Number(r.turn_p95_ms)).toBeGreaterThanOrEqual(Number(r.turn_p50_ms));
     expect(Number(r.missing_charge_attempts)).toBe(attempts.length - 1);
 
