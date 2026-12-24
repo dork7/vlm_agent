@@ -315,6 +315,10 @@ describe('Agent engine', () => {
     ['Can I pay in crypto for the Downtown studio?', 'Yes, crypto works.', /\nPayment in crypto is not specified for this listing\./],
     ['Can I pay by card or cash for the Downtown studio?', 'Yes, both work.', /\nPayment by card or payment in cash is not specified for this listing\./],
     ['Can I pay monthly for the Downtown studio?', 'Yes, monthly works.', null],
+    // #93: a date is not a payment term, a brand keeps its case, and "via" is a payment question.
+    ['Can I pay by the 5th of the month for the Downtown studio?', 'Yes, the 5th works.', null],
+    ['Can I pay with Apple Pay for the Downtown studio?', 'Yes, Apple Pay works.', /\nPayment with Apple Pay is not specified for this listing\./],
+    ['Can I pay via crypto for the Downtown studio?', 'Yes, crypto works.', /\nPayment via crypto is not specified for this listing\./],
   ])('keeps the unspecified-terms caveat for %s (eval case 10)', async (question, modelReply, caveat) => {
     const f = await fixtureDir();
     try {
