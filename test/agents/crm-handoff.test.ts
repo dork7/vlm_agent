@@ -205,4 +205,43 @@ describe('CRM handoff export', () => {
     expect(page.body).toContain('Consent source is not defined by the owner yet');
     expect(page.body).toContain('0 rows ready, 3 rows blocked.');
   });
+
+  it('exports every Appointment past the old 5000 cap, newest included (#80)', async () => {
+    const { bot, listingId } = await seed();
+    const base = { botId: bot._id, listingId, listingSummary: 'Synthetic', customer: { channel: 'telegram', chatId: '555000222', name: null }, scheduledFor: t(60), state: 'requested' as const, agentNotifiedAt: null, locationPromptMessageId: null, decidedAt: null, locationSharedAt: null };
+    await store().appointments.insertMany(Array.from({ length: 5000 }, (_, i) => ({ ...base, scheduledFor: new Date(t(60).getTime() + i * 60_000), createdAt: new Date(t(10).getTime() + i * 1000) })));
+    const { insertedId: newest } = await store().appointments.insertOne({ ...base, scheduledFor: new Date(Date.UTC(2027, 0, 2)), createdAt: new Date(Date.UTC(2027, 0, 1)) });
+    const result = await buildCrmExport(store(), { consent });
+    expect(result.blocked).toEqual([]);
+    // 3 revisions for the seeded viewing plus one per requested viewing.
+    expect(result.rows).toHaveLength(5004);
+    expect(new Set(result.rows.map((r) => r.viewing_ref)).size).toBe(5002);
+    expect(result.rows.at(-1)?.viewing_ref).toBe(`view-${newest}`);
+  }, 60_000);
+
+  it('pages through Appointments in batches without skipping or repeating any (#80)', async () => {
+    const { bot, listingId } = await seed();
+    const same = t(5);
+    const base = { botId: bot._id, listingId, listingSummary: 'Synthetic', customer: { channel: 'telegram', chatId: '555000333', name: null }, scheduledFor: t(60), state: 'requested' as const, agentNotifiedAt: null, locationPromptMessageId: null, decidedAt: null, locationSharedAt: null };
+    // Equal createdAt values straddle batch boundaries, so paging must break ties by _id.
+    await store().appointments.insertMany(Array.from({ length: 7 }, (_, i) => ({ ...base, scheduledFor: new Date(t(60).getTime() + i * 60_000), createdAt: same })));
+    const all = await store().appointments.find().sort({ createdAt: 1, _id: 1 }).toArray();
+    const paged = await buildCrmExport(store(), { consent, batchSize: 3 });
+    expect([...new Set(paged.rows.map((r) => r.viewing_ref))]).toEqual(all.map((a) => `view-${a._id}`));
+    expect(paged.rows).toEqual((await buildCrmExport(store(), { consent })).rows);
+  });
+
+  it('clears the deleted bot\'s CRM references and keeps other bots\' (#80)', async () => {
+    const { bot } = await seed();
+    const other = await seed('DXB-043');
+    await buildCrmExport(store(), { consent });
+    expect(await store().crmRefs.countDocuments({ key: { $regex: `^${bot._id}:` } })).toBe(2);
+    await database().users.insertOne({ username: 'admin', password: hashPassword('correct'), isAdmin: true, channelIdentities: [], createdAt: new Date() });
+    const deleted = await server.inject({ method: 'POST', url: `/agents/bots/${bot._id}/delete`, headers: auth('admin', 'correct'), payload: {} });
+    expect(deleted.statusCode).toBe(303);
+    const left = await store().crmRefs.find().toArray();
+    expect(left.some((r) => r.key.startsWith(`${bot._id}:`))).toBe(false);
+    expect(left.some((r) => r.key.includes('555000111') && r.key.startsWith(`${other.bot._id}:`))).toBe(true);
+    expect(left.filter((r) => r.key.startsWith(`${other.bot._id}:`))).toHaveLength(2);
+  });
 });
