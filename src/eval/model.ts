@@ -117,7 +117,7 @@ const count = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v :
 
 /**
  * A fetch for the live run: only the approved chat-completions endpoint is reachable, OpenRouter usage accounting is
- * requested, and each attempt is recorded. Calls stop once reported spend reaches the cap, or once a charge comes back
+ * requested, and each attempt is recorded. Calls stop once reported spend plus the largest charge so far would reach the cap, or once a charge comes back
  * unknown (the cap could no longer be enforced).
  */
 export function capturingFetch(base: typeof fetch, mode: Extract<EvalMode, { kind: "live" }>, recorder: Recorder): typeof fetch {
@@ -127,9 +127,12 @@ export function capturingFetch(base: typeof fetch, mode: Extract<EvalMode, { kin
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     if (url !== endpoint) throw new NetworkBlockedError(`Only ${endpoint} is allowed during the evaluation, not ${url}`);
     const spent = recorder.attempts.reduce((sum, a) => sum + (a.reportedCharge ?? 0), 0);
+    // The cap is checked before the call, so the next call is reserved at the largest charge seen so far; the cap then holds
+    // unless one call costs more than every earlier one (the first call is not reserved, as nothing is known yet).
+    const reserve = recorder.attempts.reduce((max, a) => Math.max(max, a.reportedCharge ?? 0), 0);
     const stop = recorder.stopped
       ?? (recorder.attempts.some((a) => a.status === "ok" && a.costKind === "missing") ? "A charge came back unknown, so the spend cap cannot be enforced." : null)
-      ?? (spent >= mode.spendCap ? `Reported spend ${spent} ${mode.currency} reached the cap ${mode.spendCap}.` : null);
+      ?? (spent + reserve >= mode.spendCap ? `Reported spend ${spent} ${mode.currency} plus the largest charge so far (${reserve}) would reach the cap ${mode.spendCap}.` : null);
     if (stop) { recorder.stopped = stop; throw new SpendCapError(stop); }
     const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
     const { caseId, turn } = recorder.context;

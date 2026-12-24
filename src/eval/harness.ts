@@ -119,6 +119,7 @@ async function runCase(options: RunOptions, c: EvalCase, chatId: number): Promis
       captions: sent.map(caption).filter((x): x is string => typeof x === "string").concat(sent.filter((call) => call.method === "sendMessage" && call.payload.text?.startsWith("📍")).map((call) => String(call.payload.text))),
       listingIds, listingTitles: listingIds.map((id) => rows.get(id)?.data?.title ?? "?"),
       toolCalls: recorder.toolCalls.get(`${c.id}:${i}`) ?? [],
+      modelCalls: recorder.context.round,
     });
   }
   const conversationMs = performance.now() - started;

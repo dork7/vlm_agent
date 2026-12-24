@@ -3,7 +3,7 @@ import type { Tool } from "../llm/openrouter.ts";
 import { instantToWallClock, todayIn, formatInstant } from "../time.ts";
 import { agentSlotTaken, parseViewingTime, requestReschedule } from "./appointments.ts";
 import { currentListing, getListing, listingFollowUp, listingFreshness, searchListings, toListing } from "./dataset.ts";
-import { asksPaymentTerms, checkListingQuotes, formatListingRent } from "./quotes.ts";
+import { asksPaymentTerms, checkListingQuotes, formatListingRent, unlistedPaymentTerms } from "./quotes.ts";
 import type { AgentChatMessage, AgentLlm } from "./llm.ts";
 import { createTakeover, detectTakeoverTrigger, type Takeover, type TakeoverTrigger } from "./takeover.ts";
 import { ACTIVE_APPOINTMENT_STATES, DELIVERY_KINDS, SLOT_HOLDING_STATES, type AgentBotDoc, type AgentChatStateDoc, type AgentTakeoverDoc, type AgentsStore, type AppointmentDoc, type DatasetDoc, type Listing } from "./types.ts";
@@ -432,8 +432,12 @@ export function createEngine(options: EngineOptions) {
       } else if (usePaymentAnswer && selected && asksPaymentTerms(input.text)) {
         const label = `${selected.unitType} in ${selected.location}`;
         const rent = formatListingRent(selected.priceText);
+        // A term the customer asked about but the listing does not state stays explicitly unconfirmed.
+        const unlisted = unlistedPaymentTerms(input.text, selected.payment);
+        const unstated = unlisted.join(" or ");
+        const caveat = unstated ? `\n${unstated[0]!.toUpperCase()}${unstated.slice(1)} is not specified for this listing. Please confirm this with the Property Agent.` : "";
         text = selected.payment.trim()
-          ? `For this ${label}:${rent ? `\nRent: ${rent}` : ""}\nPayment terms: ${selected.payment}`
+          ? `For this ${label}:${rent ? `\nRent: ${rent}` : ""}\nPayment terms: ${selected.payment}${caveat}`
           : `The payment terms are not specified for this ${label}. Please confirm them with the Property Agent.`;
       } else if (!valid) {
         text = "Sorry, I can only quote the price and payment terms shown for a specific listing. Tell me which listing you mean and I'll check it.";

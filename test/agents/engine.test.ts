@@ -306,6 +306,35 @@ describe('Agent engine', () => {
     } finally { await f.cleanup(); }
   });
   it.each([
+    ['Can I pay in four cheques for the Downtown studio?', 'Yes, you can pay in four cheques.', /\nPayment in four cheques is not specified for this listing\. Please confirm this with the Property Agent\./],
+    ['Can I pay by credit card for the Downtown studio?', 'Yes, cards are fine.', /\nPayment by credit card is not specified for this listing\./],
+    ['Can I pay in cash for the Downtown studio?', 'Yes, cash works.', /\nPayment in cash is not specified for this listing\./],
+    ['Can I pay by bank transfer for the Downtown studio?', 'Yes, transfers work.', /\nPayment by bank transfer is not specified for this listing\./],
+    ['Can I pay quarterly for the Downtown studio?', 'Yes, quarterly works.', /\nQuarterly payment is not specified for this listing\./],
+    ['Can I pay in crypto for the Downtown studio?', 'Yes, crypto works.', /\nPayment in crypto is not specified for this listing\./],
+    ['Can I pay by card or cash for the Downtown studio?', 'Yes, both work.', /\nPayment by card or payment in cash is not specified for this listing\./],
+    ['Can I pay monthly for the Downtown studio?', 'Yes, monthly works.', null],
+  ])('keeps the unspecified-terms caveat for %s (eval case 10)', async (question, modelReply, caveat) => {
+    const f = await fixtureDir();
+    try {
+      const store = createAgentsStore(database().db);
+      const dataset = await fixtureDataset(store, f.dir);
+      const bot = await fixtureBot(store, dataset._id);
+      const payment = 'Monthly: AED 5,600 | Yearly: AED 63,840 (one payment, 5% off)';
+      await store.rows.updateOne({ datasetId: dataset._id, location: 'Downtown' }, { $set: { 'data.terms': payment } });
+      const engine = createEngine({ store, defaultTimezone: 'UTC', now, llm: async (request) => request.messages.some((message) => message.role === 'tool')
+        ? { text: modelReply, toolCalls: [] }
+        : { text: null, toolCalls: [call('search_listings', { location: 'Downtown', unit_type: 'studio' })] } });
+
+      const reply = await engine.handleMessage({ botId: bot._id, channel: 'console', chatId: 'unlisted-terms', text: question });
+
+      expect(reply.text).toContain(`Payment terms: ${payment}`);
+      expect(reply.text).not.toMatch(/\byes\b/i);
+      if (caveat) expect(reply.text).toMatch(caveat);
+      else expect(reply.text).not.toMatch(/not specified/i);
+    } finally { await f.cleanup(); }
+  });
+  it.each([
     ['Can I pay a visit to the Downtown studio on December 1 at noon?', false],
     ['Request a viewing of the Downtown studio on December 1 at noon. What are the payment terms?', false],
     ['Request a viewing of the Downtown studio on December 1 at noon. What are the payment terms?', true],
