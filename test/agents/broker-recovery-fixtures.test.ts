@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { MongoMemoryServer } from 'mongodb-memory-server';
@@ -288,6 +288,51 @@ describe('broker-recovery seed (#72)', () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it('refuses a hard-linked target and replaces files by rename, so a shared inode is never written through', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'broker-recovery-hardlink-'));
+    try {
+      const repo = join(dir, 'repo');
+      const out = join(dir, 'out');
+      await mkdir(repo);
+      await mkdir(out);
+      const readme = join(repo, 'README.md');
+      await writeFile(readme, 'repo readme');
+      for (const [name, forbidden] of [['answer-key.md', [repo, join(repo, 'dataset')]], ['environment.json', [repo]]] as const) {
+        const linked = join(out, name);
+        await link(readme, linked);
+        expect(() => assertOutside(linked, [...forbidden])).toThrow(/hard-linked/);
+        await expect(writeAnswerKey(linked, 'FACILITATOR ONLY', [...forbidden])).rejects.toThrow(FixtureSafetyError);
+        // Refused even when no forbidden folder is given: the other path could be anywhere.
+        await expect(writeAnswerKey(linked, 'FACILITATOR ONLY', [])).rejects.toThrow(/hard-linked/);
+        expect(await readFile(readme, 'utf8')).toBe('repo readme');
+        await rm(linked);
+      }
+      // An existing plain key is replaced with a new inode instead of truncated in place, and no temp file is left.
+      const key = join(out, 'answer-key.md');
+      await writeFile(key, 'old');
+      const before = await stat(key);
+      await writeAnswerKey(key, 'new', [repo]);
+      const after = await stat(key);
+      expect(after.ino).not.toBe(before.ino);
+      expect(after.mode & 0o777).toBe(0o600);
+      expect(await readFile(key, 'utf8')).toBe('new');
+      expect((await readdir(out)).sort()).toEqual(['answer-key.md']);
+      expect(() => assertOutside(out, [repo])).toThrow(/not a regular file/);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('matches a not-yet-existing DATASET_DIR across Unicode normalization forms', () => {
+    const base = join(tmpdir(), `broker-recovery-nfc-${process.pid}`);
+    const nfc = join(base, 'caf\u00e9-dataset');
+    const nfd = join(base, 'cafe\u0301-dataset');
+    expect(nfc).not.toBe(nfd);
+    expect(() => assertOutside(join(nfc, 'answer-key.md'), [nfd])).toThrow(FixtureSafetyError);
+    expect(() => assertOutside(join(nfd, 'answer-key.md'), [nfc])).toThrow(FixtureSafetyError);
+    expect(() => assertOutside(join(base, 'facilitator', 'answer-key.md'), [nfd])).not.toThrow();
   });
 
   it('writes the answer key with every case outside participant-visible folders', async () => {

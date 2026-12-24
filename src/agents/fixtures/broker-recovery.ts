@@ -2,7 +2,7 @@
 // The twelve cases R01–R12 follow docs/market/broker-recovery.md. Seed them only into an isolated fixture database.
 import { randomBytes } from "node:crypto";
 import { constants, lstatSync, realpathSync, statSync } from "node:fs";
-import { mkdir, open } from "node:fs/promises";
+import { mkdir, open, rename, unlink } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { ObjectId, type Db } from "mongodb";
 import { connectDatabase, type Database } from "../../db.ts";
@@ -392,6 +392,12 @@ export function assertOutside(path: string, forbidden: string[]): string {
     throw new FixtureSafetyError(`Refusing to write through the symlink ${resolve(path)}. Give a plain file path.`);
   }
   const target = realPath(path);
+  const existing = lstatSync(target, { throwIfNoEntry: false });
+  if (existing && !existing.isFile()) throw new FixtureSafetyError(`Refusing to replace ${target}: it is not a regular file.`);
+  // A hard link shares its inode with another path, possibly inside the repo; never write to or replace it.
+  if (existing && existing.nlink > 1) {
+    throw new FixtureSafetyError(`Refusing to write ${target}: it is hard-linked to another path. Give a new file path.`);
+  }
   // Compare folders by identity (device and inode), so a path typed in another letter case on a
   // case-insensitive volume, or reached through a hard-to-spot alias, still matches.
   const ancestors: { dev: number; ino: number }[] = [];
@@ -404,7 +410,8 @@ export function assertOutside(path: string, forbidden: string[]): string {
     const info = statSync(root, { throwIfNoEntry: false });
     const sameFolder = info && ancestors.some((a) => a.dev === info.dev && a.ino === info.ino);
     // A folder that does not exist yet has no identity; fall back to a case-folded path comparison.
-    const inside = relative(root.toLowerCase(), target.toLowerCase());
+    const fold = (p: string) => p.normalize("NFC").toLowerCase();
+    const inside = relative(fold(root), fold(target));
     if (sameFolder || inside === "" || (!inside.startsWith("..") && !isAbsolute(inside))) {
       throw new FixtureSafetyError(`Write the answer key outside ${root}, where participants cannot open it.`);
     }
@@ -415,13 +422,23 @@ export function assertOutside(path: string, forbidden: string[]): string {
 export async function writeAnswerKey(path: string, content: string, forbidden: string[]): Promise<string> {
   const target = assertOutside(path, forbidden);
   await mkdir(dirname(target), { recursive: true, mode: 0o700 });
-  // O_NOFOLLOW refuses a symlink swapped in after the check; the mode option applies only on create, so chmod too.
-  const file = await open(target, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW, 0o600);
+  // Write a fresh 0600 file next to the target, then rename it over the target. Renaming replaces the directory
+  // entry, so an existing link (hard or symbolic) is swapped out instead of written through.
+  const temp = join(dirname(target), `.${basename(target)}.${randomBytes(6).toString("hex")}.tmp`);
+  const file = await open(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
   try {
-    await file.chmod(0o600);
-    await file.writeFile(content);
-  } finally {
-    await file.close();
+    try {
+      await file.chmod(0o600);
+      await file.writeFile(content);
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    assertOutside(path, forbidden);
+    await rename(temp, target);
+  } catch (error) {
+    await unlink(temp).catch(() => {});
+    throw error;
   }
   return target;
 }

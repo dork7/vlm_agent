@@ -54,3 +54,16 @@
 - A new test uses upper-cased paths for the answer key, `environment.json` and `DATASET_DIR`, including a `DATASET_DIR` typed in another case. It fails with the old string comparison, and the identity check alone is enough to pass it.
 - Reviewer repro through the CLI: an upper-cased repo path for `--answer-key` or `--environment`, and `DATASET_DIR=/TMP/BR72-DS` with the key in `/tmp/br72-ds`, all exit 1 before connecting. Nothing is written.
 - After merging main (#88, one confirmed viewing per agent slot), the seeded confirmed and location-shared Appointments (R02, R06, R09) set `heldSlot` to the slot, the same value `transitionAppointment` now records. The `agent_slot_hold_unique` index is per bot, and each case has its own bot, so the cases don't collide.
+
+## Verification fix (re-verify of 654c1a1)
+
+- A hard link got through. `ln <repo>/README.md /tmp/out/key.md` passed the folder checks, because the hard link's folder is outside the repo. The `O_TRUNC` open then overwrote the shared inode, so the README received the answer key. `environment.json` had the same hole. Now:
+  - `assertOutside` refuses an existing target with `nlink > 1`, and any existing target that is not a regular file.
+  - `writeAnswerKey` writes a new temp file in the target folder (`O_CREAT|O_EXCL|O_NOFOLLOW`, 0600), runs `fsync`, re-checks, then renames it over the target. A rename replaces the directory entry, so a link added after the check is replaced, not written through. If the write fails, the temp file is removed.
+- The fallback comparison for a forbidden folder that doesn't exist yet now applies `.normalize("NFC")` to both sides before case-folding.
+- New tests:
+  - Both outputs, hard-linked to a repo README, are refused even with no forbidden folders, and the README is unchanged.
+  - An existing key is replaced with a new inode at 0600, with no temp file left behind.
+  - The NFC and NFD spellings of a missing `DATASET_DIR` match in both directions.
+  - Each test fails without its fix.
+- Reviewer repro through the CLI: hard links to `README.md` for `--answer-key` and `--environment` exit 1 before connecting. The README hash is unchanged and no fixture database is created.
