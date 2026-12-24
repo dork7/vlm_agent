@@ -35,3 +35,12 @@
 - `writeAnswerKey` now runs `chmod 0600` on every write, not only when it creates the file. A test rewrites an existing 0644 key.
 - `assertOutside` resolves symlinks with `realpath` for the target (its longest existing prefix) and for each forbidden root. A linked directory or a linked file can no longer place the key inside a forbidden folder.
 - A mutation check (connect before validating, no chmod, no realpath) fails both new tests.
+
+## Verification fix (re-verify of 10d1817)
+
+- A dangling file symlink got through. `realpath` failed on it, the fallback joined the parent folder and the link name, `assertOutside` passed, and `writeFile` followed the link into the repo. Now:
+  - `assertOutside` refuses any existing symlink at the target path.
+  - `realPath` refuses a dangling link anywhere in the path.
+  - `writeAnswerKey` opens the file with `O_NOFOLLOW`, so a link swapped in after the check is refused as well. It still sets 0600 on every write.
+- A new test covers both outputs, the answer key and `environment.json`. For each, a dangling link pointing into the repo is refused, so is one pointing outside every forbidden folder, and the link target is never created. A dangling directory link is refused too. The test fails without the fix.
+- Reviewer repro through the CLI: `--answer-key <dangling link to repo/x.md>` and `--environment <dangling link>` both exit 1 before connecting. No file appears in the repo and no fixture database is created.

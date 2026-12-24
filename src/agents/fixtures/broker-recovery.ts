@@ -1,8 +1,8 @@
 // Broker-recovery facilitator fixtures (#72, from #42). Synthetic only: every ref, person and message is fictional.
 // The twelve cases R01–R12 follow docs/market/broker-recovery.md. Seed them only into an isolated fixture database.
 import { randomBytes } from "node:crypto";
-import { realpathSync } from "node:fs";
-import { chmod, mkdir, writeFile } from "node:fs/promises";
+import { constants, lstatSync, realpathSync } from "node:fs";
+import { mkdir, open } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { ObjectId, type Db } from "mongodb";
 import { connectDatabase, type Database } from "../../db.ts";
@@ -386,6 +386,9 @@ export function environmentMaterial(cases: readonly CaseId[] = CASE_IDS) {
 
 /** Writes the answer key outside the repository and outside the Dataset folder the console serves. */
 export function assertOutside(path: string, forbidden: string[]): string {
+  if (lstatSync(resolve(path), { throwIfNoEntry: false })?.isSymbolicLink()) {
+    throw new FixtureSafetyError(`Refusing to write through the symlink ${resolve(path)}. Give a plain file path.`);
+  }
   const target = realPath(path);
   for (const root of forbidden.map(realPath)) {
     const inside = relative(root, target);
@@ -399,9 +402,14 @@ export function assertOutside(path: string, forbidden: string[]): string {
 export async function writeAnswerKey(path: string, content: string, forbidden: string[]): Promise<string> {
   const target = assertOutside(path, forbidden);
   await mkdir(dirname(target), { recursive: true, mode: 0o700 });
-  await writeFile(target, content, { mode: 0o600 });
-  // The mode option applies only when the file is created; tighten an existing file too.
-  await chmod(target, 0o600);
+  // O_NOFOLLOW refuses a symlink swapped in after the check; the mode option applies only on create, so chmod too.
+  const file = await open(target, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW, 0o600);
+  try {
+    await file.chmod(0o600);
+    await file.writeFile(content);
+  } finally {
+    await file.close();
+  }
   return target;
 }
 
@@ -413,6 +421,10 @@ function realPath(path: string): string {
     try {
       return join(realpathSync(current), ...rest);
     } catch {
+      // realpath fails on a dangling link; its target is unknown, so refuse it rather than write through it.
+      if (lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) {
+        throw new FixtureSafetyError(`Refusing the dangling symlink ${current}. Give a plain file path.`);
+      }
       if (dirname(current) === current) return absolute;
       rest.unshift(basename(current));
     }

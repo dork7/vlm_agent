@@ -232,6 +232,33 @@ describe('broker-recovery seed (#72)', () => {
     }
   });
 
+  it('refuses dangling symlinks for the answer key and environment.json without writing through them', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'broker-recovery-dangling-'));
+    try {
+      const hidden = join(dir, 'repo');
+      const out = join(dir, 'out');
+      await mkdir(hidden);
+      await mkdir(out);
+      // Both outputs as the CLI writes them: the key forbids the repo and Dataset folder, environment.json the repo.
+      for (const [name, forbidden] of [['answer-key.md', [hidden, join(hidden, 'dataset')]], ['environment.json', [hidden]]] as const) {
+        const link = join(out, name);
+        const pointee = join(hidden, `leak-${name}`);
+        await symlink(pointee, link);
+        expect(() => assertOutside(link, [...forbidden])).toThrow(FixtureSafetyError);
+        await expect(writeAnswerKey(link, 'FACILITATOR ONLY', [...forbidden])).rejects.toThrow(FixtureSafetyError);
+        // Refused even when the dangling target is outside every forbidden folder.
+        await expect(writeAnswerKey(link, 'FACILITATOR ONLY', [])).rejects.toThrow(FixtureSafetyError);
+        await expect(stat(pointee)).rejects.toMatchObject({ code: 'ENOENT' });
+      }
+      // A dangling directory link in the path is refused too.
+      await symlink(join(hidden, 'not-yet'), join(out, 'dir-link'));
+      await expect(writeAnswerKey(join(out, 'dir-link', 'answer-key.md'), 'FACILITATOR ONLY', [hidden])).rejects.toThrow(FixtureSafetyError);
+      await expect(stat(join(hidden, 'not-yet'))).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('writes the answer key with every case outside participant-visible folders', async () => {
     const key = answerKey();
     for (const c of CASES) expect(key).toContain(`| ${c.id} | ${c.group} | ${c.answer.expectedStatus} |`);
