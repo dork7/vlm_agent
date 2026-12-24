@@ -1,5 +1,8 @@
 import { randomBytes } from "node:crypto";
-import type { Filter, ObjectId } from "mongodb";
+import { mkdtemp, open, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Filter, ObjectId, Sort } from "mongodb";
 import type { AgentBotDoc, AgentsStore, AppointmentDoc } from "./types.ts";
 
 /**
@@ -59,18 +62,28 @@ export const CONSENT_UNDEFINED = "Consent source is not defined by the owner yet
 
 export type ViewingRevision = { revision: number; status: ViewingStatus };
 
+/** When the Appointment was made: `createdAt`, or the `_id` timestamp for documents stored without one (#99). */
+export function appointmentCreatedAt(a: { createdAt?: Date | null; _id?: ObjectId }): Date {
+  if (a.createdAt instanceof Date) return a.createdAt;
+  if (a._id) return a._id.getTimestamp();
+  throw new Error("Appointment has neither createdAt nor _id");
+}
+
+type RevisionInput = Pick<AppointmentDoc, "state" | "decidedAt" | "locationSharedAt" | "timeHistory"> & { createdAt?: Date | null; _id?: ObjectId };
+
 /**
  * The viewing's history as numbered revisions, oldest first. Numbers only grow as the Appointment moves on:
  * the request, the broker's decision, the location share, then each reschedule request and its decision.
  * `location-shared` and reschedule outcomes count as `confirmed` only when the broker's decision is recorded.
  */
-export function viewingRevisions(a: Pick<AppointmentDoc, "state" | "createdAt" | "decidedAt" | "locationSharedAt" | "timeHistory">): ViewingRevision[] {
+export function viewingRevisions(a: RevisionInput): ViewingRevision[] {
   const decided = a.decidedAt instanceof Date;
   const confirmedIfDecided: ViewingStatus = decided ? "confirmed" : "unknown";
-  const events: Array<{ at: number; order: number; status: ViewingStatus }> = [{ at: a.createdAt.getTime(), order: 0, status: "requested" }];
+  const createdAt = appointmentCreatedAt(a).getTime();
+  const events: Array<{ at: number; order: number; status: ViewingStatus }> = [{ at: createdAt, order: 0, status: "requested" }];
   if (a.state !== "requested") {
     // A decision without a recorded time is not evidence of a broker action.
-    events.push({ at: decided ? a.decidedAt!.getTime() : a.createdAt.getTime(), order: 1, status: !decided ? "unknown" : a.state === "declined" ? "declined" : "confirmed" });
+    events.push({ at: decided ? a.decidedAt!.getTime() : createdAt, order: 1, status: !decided ? "unknown" : a.state === "declined" ? "declined" : "confirmed" });
   }
   if (a.locationSharedAt instanceof Date) events.push({ at: a.locationSharedAt.getTime(), order: 2, status: confirmedIfDecided });
   for (const entry of a.timeHistory ?? []) {
@@ -114,15 +127,90 @@ export async function opaqueRef(store: AgentsStore, kind: "cust" | "agent", key:
 
 export type BlockedRow = { viewing_ref: string; revision: string; reasons: string[] };
 export type CrmExport = { rows: CrmRow[]; blocked: BlockedRow[]; consentDefined: boolean };
+export type CrmExportOptions = { consent?: ConsentSource; batchSize?: number };
+/** Receives each row as its batch is built; awaited, so a slow consumer holds the export back. */
+export type CrmExportSink = { row?: (row: CrmRow) => unknown; blocked?: (row: BlockedRow) => unknown };
+export type CrmExportTotals = { exported: number; blocked: number; consentDefined: boolean };
+
+type StoredAppointment = AppointmentDoc & { _id: ObjectId };
+
+/** One keyset-paged query, read lazily in batches. */
+async function* pagedAppointments(
+  store: AgentsStore, batchSize: number, sort: Sort, filterAfter: (after: StoredAppointment | null) => Filter<AppointmentDoc>,
+): AsyncGenerator<StoredAppointment> {
+  let after: StoredAppointment | null = null;
+  for (;;) {
+    const batch: StoredAppointment[] = await store.appointments.find(filterAfter(after)).sort(sort).limit(batchSize).toArray();
+    yield* batch;
+    if (batch.length < batchSize) return;
+    after = batch.at(-1)!;
+  }
+}
+
+const byCreation = (x: StoredAppointment, y: StoredAppointment) =>
+  appointmentCreatedAt(x).getTime() - appointmentCreatedAt(y).getTime() || x._id.toHexString().localeCompare(y._id.toHexString());
 
 /**
- * Builds the export for every Appointment, oldest first; rows that fail validation or lack consent are listed as
- * blocked, not exported. Appointments are read in batches by (createdAt, _id), so none is dropped however many
- * there are (#80). References are cached for the run, so a repeat customer costs one lookup.
+ * Every Appointment, oldest first by (createdAt, _id). Appointments stored without a `createdAt` date are paged
+ * separately by `_id`, whose leading bytes are its timestamp, and merged in by that timestamp (#99), so the dated
+ * keyset never meets a missing value. With no such Appointments the order is the plain (createdAt, _id) order.
  */
-export async function buildCrmExport(store: AgentsStore, options: { consent?: ConsentSource; batchSize?: number } = {}): Promise<CrmExport> {
+async function* appointmentsOldestFirst(store: AgentsStore, batchSize: number): AsyncGenerator<StoredAppointment> {
+  const dated = pagedAppointments(store, batchSize, { createdAt: 1, _id: 1 }, (after) =>
+    after ? { $or: [{ createdAt: { $gt: after.createdAt } }, { createdAt: after.createdAt, _id: { $gt: after._id } }] } : { createdAt: { $type: "date" } });
+  const undated = pagedAppointments(store, batchSize, { _id: 1 }, (after) =>
+    ({ createdAt: { $not: { $type: "date" } }, ...(after ? { _id: { $gt: after._id } } : {}) }) as Filter<AppointmentDoc>);
+  let d = await dated.next();
+  let u = await undated.next();
+  while (!d.done || !u.done) {
+    if (u.done || (!d.done && byCreation(d.value, u.value) <= 0)) {
+      yield d.value;
+      d = await dated.next();
+    } else {
+      yield u.value;
+      u = await undated.next();
+    }
+  }
+}
+
+/**
+ * Builds the export for every Appointment, oldest first, and hands each row to the sink as its batch is built;
+ * rows that fail validation or lack consent go to `blocked`, not `row`. Appointments are read in batches, so none
+ * is dropped however many there are (#80), and nothing here holds more than one batch (#99). References are cached
+ * for the batch, so a repeat customer within it costs one lookup.
+ */
+export async function streamCrmExport(store: AgentsStore, sink: CrmExportSink, options: CrmExportOptions = {}): Promise<CrmExportTotals> {
   const batchSize = Math.max(1, options.batchSize ?? 500);
+  const totals: CrmExportTotals = { exported: 0, blocked: 0, consentDefined: options.consent !== undefined };
+  const counting: Required<CrmExportSink> = {
+    row: async (row) => { totals.exported++; await sink.row?.(row); },
+    blocked: async (row) => { totals.blocked++; await sink.blocked?.(row); },
+  };
+  let batch: StoredAppointment[] = [];
+  for await (const appointment of appointmentsOldestFirst(store, batchSize)) {
+    batch.push(appointment);
+    if (batch.length === batchSize) {
+      await exportBatch(store, batch, options.consent, counting);
+      batch = [];
+    }
+  }
+  if (batch.length) await exportBatch(store, batch, options.consent, counting);
+  return totals;
+}
+
+/** The whole export in memory; for the console page summary and tests. The download streams instead. */
+export async function buildCrmExport(store: AgentsStore, options: CrmExportOptions = {}): Promise<CrmExport> {
   const result: CrmExport = { rows: [], blocked: [], consentDefined: options.consent !== undefined };
+  await streamCrmExport(store, { row: (row) => result.rows.push(row), blocked: (row) => result.blocked.push(row) }, options);
+  return result;
+}
+
+async function exportBatch(
+  store: AgentsStore,
+  appointments: StoredAppointment[],
+  consentSource: ConsentSource | undefined,
+  sink: Required<CrmExportSink>,
+): Promise<void> {
   const refs = new Map<string, Promise<string>>();
   const ref = (kind: "cust" | "agent", key: string) => {
     const id = `${kind}\u0000${key}`;
@@ -130,26 +218,6 @@ export async function buildCrmExport(store: AgentsStore, options: { consent?: Co
     if (!found) refs.set(id, (found = opaqueRef(store, kind, key)));
     return found;
   };
-  let after: { createdAt: Date; _id: ObjectId } | null = null;
-  for (;;) {
-    const filter: Filter<AppointmentDoc> = after ? { $or: [{ createdAt: { $gt: after.createdAt } }, { createdAt: after.createdAt, _id: { $gt: after._id } }] } : {};
-    const appointments: Array<AppointmentDoc & { _id: ObjectId }> = await store.appointments.find(filter).sort({ createdAt: 1, _id: 1 }).limit(batchSize).toArray();
-    if (!appointments.length) break;
-    const last: AppointmentDoc & { _id: ObjectId } = appointments.at(-1)!;
-    after = { createdAt: last.createdAt, _id: last._id };
-    await exportBatch(store, appointments, options.consent, ref, result);
-    if (appointments.length < batchSize) break;
-  }
-  return result;
-}
-
-async function exportBatch(
-  store: AgentsStore,
-  appointments: Array<AppointmentDoc & { _id: ObjectId }>,
-  consentSource: ConsentSource | undefined,
-  ref: (kind: "cust" | "agent", key: string) => Promise<string>,
-  result: CrmExport,
-): Promise<void> {
   const botIds = [...new Map(appointments.map((a) => [String(a.botId), a.botId])).values()];
   const listingIds = [...new Map(appointments.map((a) => [String(a.listingId), a.listingId])).values()];
   const [bots, listings] = await Promise.all([
@@ -176,8 +244,8 @@ async function exportBatch(
       const consent = consentSource ? await consentSource(partial) : null;
       const row: CrmRow = { ...partial, consent_ref: consent ?? "" };
       const reasons = validateCrmRow(row).map((reason) => (reason === "no consent reference" && !consentSource ? "consent source not defined" : reason));
-      if (reasons.length) result.blocked.push({ viewing_ref: row.viewing_ref, revision: row.revision, reasons });
-      else result.rows.push(row);
+      if (reasons.length) await sink.blocked({ viewing_ref: row.viewing_ref, revision: row.revision, reasons });
+      else await sink.row(row);
     }
   }
 }
@@ -189,7 +257,50 @@ export async function deleteBotCrmRefs(store: AgentsStore, botId: ObjectId): Pro
 }
 
 /** UTF-8 CSV, header first. Values are validated before this, so none need quoting; quote anyway for safety. */
-export function toCsv(rows: CrmRow[]): string {
+export const CRM_CSV_HEADER = `${CRM_COLUMNS.join(",")}\r\n`;
+export function csvLine(row: CrmRow): string {
   const cell = (value: string) => (/[",\r\n]/.test(value) ? `"${value.replace(/"/g, '""')}"` : value);
-  return [CRM_COLUMNS.join(","), ...rows.map((row) => CRM_COLUMNS.map((column) => cell(row[column])).join(","))].join("\r\n") + "\r\n";
+  return `${CRM_COLUMNS.map((column) => cell(row[column])).join(",")}\r\n`;
+}
+export function toCsv(rows: CrmRow[]): string {
+  return CRM_CSV_HEADER + rows.map(csvLine).join("");
+}
+
+export type CrmCsvSpool = CrmExportTotals & { path: string; bytes: number; cleanup: () => Promise<void> };
+
+/**
+ * Writes the CSV to a private temporary file as the export runs, so memory stays at one batch however many rows
+ * there are (#99), and the row counts are known before the download's headers are sent. The caller streams the
+ * file and must call `cleanup` once it is done with it; on failure the file is already gone.
+ */
+export async function spoolCrmCsv(store: AgentsStore, options: CrmExportOptions = {}): Promise<CrmCsvSpool> {
+  const dir = await mkdtemp(join(tmpdir(), "crm-handoff-"));
+  const cleanup = () => rm(dir, { recursive: true, force: true });
+  const path = join(dir, "crm-handoff-v1.csv");
+  try {
+    const file = await open(path, "wx", 0o600);
+    let bytes = 0;
+    let pending = CRM_CSV_HEADER;
+    const flush = async () => {
+      const chunk = Buffer.from(pending, "utf8");
+      pending = "";
+      bytes += chunk.length;
+      await file.write(chunk);
+    };
+    try {
+      const totals = await streamCrmExport(store, {
+        row: async (row) => {
+          pending += csvLine(row);
+          if (pending.length >= 64 * 1024) await flush();
+        },
+      }, options);
+      await flush();
+      return { ...totals, path, bytes, cleanup };
+    } finally {
+      await file.close();
+    }
+  } catch (error) {
+    await cleanup();
+    throw error;
+  }
 }
