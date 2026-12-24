@@ -7,3 +7,5 @@
 - Location revision: kept. The share adds a revision with the status the broker's decision allows and no location data. Dropping it would lower revision numbers for viewings already exported. `docs/market/crm-handoff.md` now says what "keep location delivery out of the handoff" means.
 
 Tests (all synthetic, in `test/agents/crm-handoff.test.ts`): 5000 Appointments, one newer and the seeded viewing all export, newest last (failed before: 5002 rows instead of 5004); batch paging with tied `createdAt` matches one-batch output; bot delete clears that bot's refs and keeps another bot's (failed before).
+
+Verification: `npm run typecheck` exit 0. Every test file run on its own: 57 files, all exit 0, 944 tests passing. `test/agents/crm-handoff.test.ts` has 18 tests (3 new).
