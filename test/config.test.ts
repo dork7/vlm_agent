@@ -126,6 +126,17 @@ describe("startup configuration", () => {
     });
   });
 
+  it("requires the opt-out marker secret in production and refuses a short or placeholder one (#96)", () => {
+    expect(() => loadConfig({ ...completeEnv, NODE_ENV: "production" })).toThrow(/OPT_OUT_MARKER_SECRET is required in production/);
+    const secret = "synthetic-config-secret-0123456789abcdef";
+    expect(loadConfig({ ...completeEnv, NODE_ENV: "production", OPT_OUT_MARKER_SECRET: secret })).toMatchObject({ production: true, optOutMarkerSecret: secret });
+    expect(() => loadConfig({ ...completeEnv, OPT_OUT_MARKER_SECRET: "short" })).toThrow(/at least 32 characters/);
+    expect(() => loadConfig({ ...completeEnv, OPT_OUT_MARKER_SECRET: "replace-with-output-of-openssl-rand-hex-32" })).toThrow(/placeholder/);
+    // Outside production it stays optional, for local development and tests.
+    expect(loadConfig(completeEnv)).toMatchObject({ production: false });
+    expect(loadConfig(completeEnv).optOutMarkerSecret).toBeUndefined();
+  });
+
   it("reads a complete environment", () => {
     const config = loadConfig(completeEnv);
 

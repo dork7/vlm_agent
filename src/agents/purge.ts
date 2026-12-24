@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { ObjectId, type Collection, type Document, type Filter } from "mongodb";
-import { rememberOptOut } from "./opt-out-marker.ts";
+import { purgeSubjectRef, rememberOptOut } from "./opt-out-marker.ts";
 import { DELIVERY_KINDS, RESCHEDULE_DELIVERY_KINDS, type AgentsStore, type AppointmentDoc, type CrmRefDoc } from "./types.ts";
 
 /**
@@ -44,6 +44,16 @@ export type AuditDoc = {
    * that stops part-way is still on record with what it had done; rerunning the purge finishes the job.
    */
   status?: "incomplete" | "complete";
+  /**
+   * Keyed hash of the subject (opt-out-marker.ts), held only while a purge's entry is "incomplete" so a rerun can find
+   * it (#96). Removed when the purge completes, so a complete entry cannot be tied to anyone.
+   */
+  subjectRef?: string;
+  /** On a rerun's entry: the earlier incomplete entries this run finished (#96). */
+  completes?: string[];
+  /** On an entry a later rerun finished: that rerun's reference and when it completed (#96). */
+  completedBy?: string;
+  completedAt?: Date;
   /** Opted-out chats whose opt-out was kept as a marker holding no chat ID or text (#86). */
   optOutsKept?: number;
   counts: Partial<Record<PurgeCollection, PurgeCount>>;
@@ -147,7 +157,8 @@ async function writeAudit(store: AgentsStore, entry: Omit<AuditDoc, "_id" | "ref
   return ref;
 }
 
-export type PurgeResult = { counts: PurgeCounts; auditRef: string };
+/** `completes` lists earlier incomplete purge entries for the same subject that this run finished (#96). */
+export type PurgeResult = { counts: PurgeCounts; auditRef: string; completes: string[] };
 
 /**
  * Deletes, or de-identifies where an Appointment is kept as a decision record, every stored copy of one Customer
@@ -164,9 +175,16 @@ export async function purgeCustomer(
   const counts = Object.fromEntries(PURGE_COLLECTIONS.map((name) => [name, zero()])) as PurgeCounts;
   let optOutsKept = 0;
 
+  // #96: a rerun links to, and on success completes, entries left "incomplete" by earlier runs for the same subject.
+  const subjectRef = await purgeSubjectRef(store.db, subject);
+  const pending = await c.audit.find({ action: "customer-purge", status: "incomplete", subjectRef }, { projection: { ref: 1 } }).sort({ at: 1, _id: 1 }).toArray();
+  const completes = pending.map((doc) => doc.ref);
   // #86: on record before anything is removed, so a run that stops part-way still leaves an audit entry.
-  const auditRef = await writeAudit(store, { action: "customer-purge", at, actor: options.actor, appointmentMode: mode, status: "incomplete", optOutsKept, counts });
-  const progress = (extra: Partial<AuditDoc> = {}) => c.audit.updateOne({ ref: auditRef }, { $set: { counts, optOutsKept, ...extra } });
+  const auditRef = await writeAudit(store, {
+    action: "customer-purge", at, actor: options.actor, appointmentMode: mode, status: "incomplete", subjectRef, optOutsKept, counts,
+    ...(completes.length ? { completes } : {}),
+  });
+  const progress = () => c.audit.updateOne({ ref: auditRef }, { $set: { counts, optOutsKept } });
   try {
     // #86: an opt-out must outlive its takeover record, so its marker is written before the record goes.
     for (const doc of await store.takeovers.find({ ...f.agentTakeovers, suppression: { $ne: null } }, { projection: { botId: 1, suppression: 1 } }).toArray()) {
@@ -193,8 +211,11 @@ export async function purgeCustomer(
     await progress().catch(() => {});
     throw error;
   }
-  await progress({ status: "complete" });
-  return { counts, auditRef };
+  await c.audit.updateOne({ ref: auditRef }, { $set: { counts, optOutsKept, status: "complete" }, $unset: { subjectRef: "" } });
+  if (completes.length) {
+    await c.audit.updateMany({ ref: { $in: completes }, status: "incomplete" }, { $set: { status: "complete", completedBy: auditRef, completedAt: at }, $unset: { subjectRef: "" } });
+  }
+  return { counts, auditRef, completes };
 }
 
 /** Customer CRM references older than the cutoff whose chat has no message or Appointment left (#86). */

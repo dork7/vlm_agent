@@ -102,6 +102,8 @@ async function main() {
     ...listingPolicy,
     ...(config.customerDataRetentionDays ? { customerDataRetentionDays: config.customerDataRetentionDays } : {}),
     ...(config.takeoverAckDeadlineMs !== undefined ? { takeoverAckDeadlineMs: config.takeoverAckDeadlineMs } : {}),
+    ...(config.optOutMarkerSecret ? { optOutMarkerSecret: config.optOutMarkerSecret } : {}),
+    production: config.production,
   });
   const bot = createTelegramBot(config.telegram.botToken, core);
   try {

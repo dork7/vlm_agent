@@ -6,6 +6,7 @@
 <% if (result) { %>
 <h2>Purge complete</h2>
 <p>Audit reference <code><%= result.auditRef %></code>.</p>
+<% if (result.completes && result.completes.length) { %><p>This run finished an earlier purge that stopped part-way; it is now marked complete: <% for (const ref of result.completes) { %><code><%= ref %></code> <% } %></p><% } %>
 <div class="table-scroll"><table>
   <thead><tr><th>Collection</th><th>Deleted</th><th>De-identified</th></tr></thead>
   <tbody>

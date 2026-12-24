@@ -14,6 +14,7 @@
     <% } else if (t.state === 'requested') { %>Paused: waiting for a person since <%= shown(t.requestedAt) %><% if (t.ackDueAt) { %>, take over by <%= shown(t.ackDueAt) %><% } %><% if (t.escalatedAt) { %> (escalated <%= shown(t.escalatedAt) %>)<% } %>.
     <% } else { %>Paused: owned by <%= t.owner.name %> since <%= shown(t.claimedAt) %>.<% } %>
     <% if (t && t.suppression) { %><strong>Customer opted out on <%= shown(t.suppression.at) %>.</strong><% } %>
+    <% if (optOutFromMarker) { %>The bot will not answer: this opt-out was kept by an opt-out marker when the chat's data was purged.<% } %>
   </p>
   <div class="row-actions">
   <% if (!t || t.state !== 'claimed') { %>
