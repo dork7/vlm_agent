@@ -90,9 +90,9 @@ function utc(instant: Date): string {
   return instant.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}Z$/, "Z");
 }
 
-/** RFC 5545 §3.3.11 TEXT escaping. */
+/** RFC 5545 §3.3.11 TEXT escaping. CRLF, LF and a lone CR all become `\n`, so no bare CR reaches the output (#88). */
 export function escapeText(value: string): string {
-  return value.replace(/\\/g, "\\\\").replace(/;/g, "\\;").replace(/,/g, "\\,").replace(/\r?\n/g, "\\n");
+  return value.replace(/\\/g, "\\\\").replace(/;/g, "\\;").replace(/,/g, "\\,").replace(/\r\n|\r|\n/g, "\\n");
 }
 
 /** RFC 5545 §3.1: lines longer than 75 octets continue on the next line after CRLF and a space, never splitting a UTF-8 character. */
