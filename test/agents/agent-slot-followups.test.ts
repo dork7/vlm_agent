@@ -191,4 +191,36 @@ describe('Agent slot hold follow-ups (#92)', () => {
       } finally { await f.cleanup(); }
     });
   });
+
+  describe('5. startup releases holds on viewings purged before #92', () => {
+    it('unsets heldSlot and heldMinutes on purged rows so their instant can be confirmed again, and keeps live holds', async () => {
+      const store = createAgentsStore(database().db);
+      await ensureAgentsIndexes(store);
+      const bot = await fixtureBot(store, null, 77);
+      // Purged while #90 was live: de-identified, still confirmed, heldSlot kept. A #92-era row can also carry heldMinutes.
+      const stale = await viewing(store, bot._id, 'purged:a', 'confirmed', slot);
+      await store.appointments.updateOne({ _id: stale }, { $set: { heldSlot: slot, purgedAt: now(), 'customer.channel': 'purged' } });
+      const staleWindow = await viewing(store, bot._id, 'purged:b', 'confirmed', at('16:00'));
+      await store.appointments.updateOne({ _id: staleWindow }, { $set: { heldSlot: at('16:00'), heldMinutes: [at('16:00'), at('16:01')], purgedAt: now(), 'customer.channel': 'purged' } });
+      const live = await viewing(store, bot._id, 'c-live', 'requested', at('18:00'));
+      expect((await transitionAppointment(store, live, 'confirmed', {}, now)).ok).toBe(true);
+      // Without the cleanup the unique index refuses a confirm at that instant although no visible viewing holds it.
+      const blocked = await viewing(store, bot._id, 'c1', 'requested', slot);
+      expect(await transitionAppointment(store, blocked, 'confirmed', {}, now)).toMatchObject({ ok: false, reason: 'slot-taken' });
+
+      await ensureAgentsIndexes(store);
+      for (const id of [stale, staleWindow]) {
+        const row = (await store.appointments.findOne({ _id: id }))!;
+        expect(row).not.toHaveProperty('heldSlot');
+        expect(row).not.toHaveProperty('heldMinutes');
+        expect(row.state).toBe('confirmed');
+      }
+      expect((await store.appointments.findOne({ _id: live }))).toMatchObject({ heldSlot: at('18:00'), heldMinutes: expect.arrayContaining([at('18:00')]) });
+      expect((await transitionAppointment(store, blocked, 'confirmed', {}, now)).ok).toBe(true);
+      const windowed = await viewing(store, bot._id, 'c2', 'requested', at('16:00'));
+      expect((await transitionAppointment(store, windowed, 'confirmed', {}, now)).ok).toBe(true);
+      // Running it again changes nothing.
+      await expect(ensureAgentsIndexes(store)).resolves.toBeUndefined();
+    });
+  });
 });
