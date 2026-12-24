@@ -19,3 +19,19 @@ Use `Asia/Dubai` for desk display and store the instant. For example, `2026-12-1
 | K5 · Calendar link | Expired link, unapproved recipient, or client interpreting the 18:30 Dubai time as local. | Show confirmed time text through the approved channel when appropriate. Reject unauthorized access and withhold private location. Verify expected UTC time after import. |
 
 Use the same five fixtures for each option. Log elapsed operator time, wrong slots, reminders duplicated/missed, stale copies and repair steps. Advance beyond manual handoff only after a buyer demonstrates a real failure, identifies the authoritative system and booking owner, and authorizes test access. Provider OAuth, test calendar, customer channel accounts, WhatsApp templates and real reminder policy remain pending.
+
+## Replay results (#73)
+
+2026-12-24, synthetic fixtures only. [`test/agents/calendar-cases.test.ts`](../../test/agents/calendar-cases.test.ts) replays K1–K5 against the real booking engine, `transitionAppointment`, `requestReschedule` and `decideReschedule`, with the clock frozen at `2026-12-03T08:00:00Z` and the slot at 18:30 `Asia/Dubai` (`14:30Z`). Nothing is sent: no Telegram, email or calendar provider is touched. [`src/agents/ics.ts`](../../src/agents/ics.ts) is a pure ICS renderer that is not wired to customers.
+
+| Case | Result | What the code does today |
+| --- | --- | --- |
+| K1 · Double booking | **Gap** | Yes, two requests for the same agent and slot can both be confirmed. Two Customers book the same Listing at 18:30, and the Property Agent confirms both. A third Customer books another Listing of the same agent at 18:30, and that is also confirmed. The unique index only stops the same Customer from requesting the same Listing and slot twice. Nothing holds an agent or Listing slot. |
+| K2 · Cancel | **Gap** | A confirmed viewing cannot be cancelled. There is no `cancelled` state, and `confirmed → declined` is rejected. No viewing reminder exists, so there is no reminder to cancel. The ICS renderer can already express the cancellation (`METHOD:CANCEL`, `STATUS:CANCELLED`, same `UID`, higher `SEQUENCE`). |
+| K3 · Reschedule | **Pass** (reminder and calendar retry n/a) | The same Appointment moves from 18:30 to 19:00 and keeps its ID. A stale decision button from an earlier, declined request is rejected after the move and changes nothing. The ICS keeps its `UID`, and `SEQUENCE` goes from 0 to 1. Another Customer can then book 18:30, but it was never held (see K1). There is no reminder to suppress and no calendar write to read before retrying. |
+| K4 · Reminder | **Gap** | Zero sends, but only because viewing reminders do not exist. Delivery is tracked only for the request, decision and location notices. There is no suppressed job keyed by viewing, revision and reminder type, and no consent, 24-hour window or template check. Task reminders in `src/core/reminders.ts` are a separate feature. |
+| K5 · Calendar link | **Gap** (ICS content passes) | The ICS writes `DTSTART;TZID=Asia/Dubai:20261210T183000` with a fixed `+0400` VTIMEZONE, so a client that honours TZID lands on `14:30Z`. It has no `LOCATION`, `GEO`, `ATTENDEE` or `URL`, even after the agent sent a pin. Only confirmed viewings render. There is no served link, so expiry, recipient checks and the confirmed-time fallback do not exist yet. |
+
+ICS revision rule: `SEQUENCE` counts accepted reschedules, plus one on cancellation. A declined reschedule leaves the event unchanged. The revision numbers in K2 above (revision 2, revision 3) count the request as revision 1, so they equal `SEQUENCE + 1` before cancellation.
+
+Gaps to close before ICS or a provider is worth a buyer test: a per-agent slot hold checked at confirmation (K1), a cancel transition that a calendar copy can follow (K2), and viewing reminders with a suppression record (K4, owner on #37). Serving the ICS needs an authorized link with expiry and recipient checks (K5).
