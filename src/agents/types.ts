@@ -263,6 +263,12 @@ export async function ensureAgentsIndexes(store: AgentsStore): Promise<void> {
   await store.appointments.createIndex({ botId: 1, state: 1, createdAt: -1 });
   await store.appointments.createIndex({ scheduledFor: 1 });
   await store.crmRefs.createIndex({ kind: 1, key: 1 }, { unique: true });
+  // #92: purge unsets the hold since #94, but a viewing purged while #90 was live kept heldSlot, so the unique index
+  // below refused a confirm at that instant with no visible holder. Idempotent; once cleaned it matches nothing.
+  await store.appointments.updateMany(
+    { purgedAt: { $exists: true }, $or: [{ heldSlot: { $exists: true } }, { heldMinutes: { $exists: true } }] },
+    { $unset: { heldSlot: "", heldMinutes: "" } },
+  );
   // One confirmed viewing per Property Agent slot (#88). Keyed on heldSlot, which only confirmations made from now on set,
   // so older double-confirmed rows never block startup; the confirm path also checks state for those.
   await store.appointments.createIndex(

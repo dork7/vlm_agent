@@ -25,3 +25,7 @@ New `test/agents/agent-slot-followups.test.ts`, all six failing before the chang
 - SIP request in a held window refused with `slot_taken`, nothing created, free time books;
 - purge clears `heldSlot`/`heldMinutes` and frees the slot, including a pre-#88 confirmed row;
 - the Customer's own repeat beside a legacy double-confirmed row returns "already exists"; a third Customer is refused.
+
+## Follow-up: release holds on rows purged before #94
+
+A viewing purged while #90 was live kept `heldSlot`. The holder pre-check skips purged rows, so no visible viewing held the slot, but `agent_slot_hold_unique` still refused a confirm at that instant. `ensureAgentsIndexes` now unsets `heldSlot` and `heldMinutes` on every row with `purgedAt` at startup. It is idempotent and matches nothing once the rows are clean. Test: `startup releases holds on viewings purged before #92` in `test/agents/agent-slot-followups.test.ts`, which failed before the change (the confirm was refused and `heldSlot` stayed). Point 5 of #92 still waits on the owner.
