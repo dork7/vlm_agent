@@ -123,7 +123,8 @@ async function deidentifyAppointments(store: AgentsStore, filter: Filter<Appoint
     for (const kind of [...DELIVERY_KINDS, ...RESCHEDULE_DELIVERY_KINDS]) {
       if (doc.delivery?.[kind]) set[`delivery.${kind}.error`] = null;
     }
-    const result = await store.appointments.updateOne({ _id: doc._id }, { $set: set, $unset: { requestIds: "" } });
+    // A purged viewing no longer holds its Property Agent's slot (#92).
+    const result = await store.appointments.updateOne({ _id: doc._id }, { $set: set, $unset: { requestIds: "", heldSlot: "", heldMinutes: "" } });
     count += result.modifiedCount;
   }
   return count;

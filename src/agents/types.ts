@@ -215,6 +215,8 @@ export type AppointmentDoc = {
   pendingLocation?: { latitude: number; longitude: number; token: string } | null;
   /** The agent slot this viewing holds once confirmed; unique per bot, so only one viewing is confirmed per slot (#88). */
   heldSlot?: Date | null;
+  /** Every minute of the 30-minute viewing window this confirmed viewing holds; unique per bot, so overlapping viewings cannot both be confirmed (#92). */
+  heldMinutes?: Date[] | null;
   /** Set when the Customer's identity was removed (#71); the record stays as a decision record. */
   purgedAt?: Date;
 };
@@ -266,6 +268,11 @@ export async function ensureAgentsIndexes(store: AgentsStore): Promise<void> {
   await store.appointments.createIndex(
     { botId: 1, heldSlot: 1 },
     { unique: true, name: "agent_slot_hold_unique", partialFilterExpression: { heldSlot: { $type: "date" } } },
+  );
+  // #92: the whole 30-minute window, one entry per minute, so overlapping (not only identical) confirmations clash.
+  await store.appointments.createIndex(
+    { botId: 1, heldMinutes: 1 },
+    { unique: true, name: "agent_slot_window_unique", partialFilterExpression: { heldMinutes: { $type: "date" } } },
   );
   const active = { "customer.channel": { $type: "string" }, state: { $in: ACTIVE_APPOINTMENT_STATES } } as const;
   const legacyDuplicate = await store.appointments.aggregate([
