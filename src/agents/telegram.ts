@@ -157,11 +157,19 @@ async function promptPropertyAgentForLocation(store: AgentsStore, api: Pick<Api,
 
 /** Confirmed Telegram viewings still waiting for a pin, oldest first; the Property Agent is prompted for one at a time. */
 const awaitingLocation = (botId: ObjectId) => ({ botId, "customer.channel": TELEGRAM_CHANNEL, state: "confirmed" as const });
+/**
+ * Viewings holding the outstanding location prompt. A confirmed viewing keeps its prompt while it waits on a reschedule
+ * decision, so the Property Agent is not prompted for a second viewing meanwhile (#76).
+ */
+const holdingLocationPrompt = (botId: ObjectId) => ({
+  botId, "customer.channel": TELEGRAM_CHANNEL, locationPromptMessageId: { $ne: null },
+  $or: [{ state: "confirmed" as const }, { state: "reschedule-requested" as const, stateBeforeReschedule: "confirmed" as const }],
+});
 
 /** Prompts for the oldest waiting location unless a prompt is already out. */
 async function promptNextLocation(store: AgentsStore, api: Pick<Api, "sendMessage">, bot: AgentBotDoc & { _id: ObjectId }, timezone: string, now: () => Date): Promise<void> {
+  if (await store.appointments.findOne(holdingLocationPrompt(bot._id))) return;
   const waiting = await store.appointments.find(awaitingLocation(bot._id)).sort({ createdAt: 1, _id: 1 }).limit(20).toArray();
-  if (waiting.some((a) => a.locationPromptMessageId !== null)) return;
   const next = waiting.find((a) => a.delivery?.location?.status !== "sent" && (canRetryNotice(a, "locationPrompt") || !a.delivery?.locationPrompt));
   if (next) await promptPropertyAgentForLocation(store, api, bot, next, timezone, now);
 }
@@ -360,7 +368,8 @@ export function installHandlers(bot: Bot, ctx: HandlerContext): void {
       const moved = await decideReschedule(store, id, rescheduled[2]!, confirm, now);
       if (!moved.ok) {
         const text = moved.reason === "slot-taken" ? "You already have a confirmed viewing at the new time. Nothing changed."
-          : moved.reason === "conflict" ? "The customer already has this viewing at the new time. Nothing changed."
+          : moved.reason === "conflict"
+            ? confirm ? "The customer already has this viewing at the new time. Nothing changed." : "The customer already has another open viewing at this time. Nothing changed."
           : moved.reason === "not-found" ? "That request no longer exists." : "That button is no longer current. Nothing changed.";
         await c.answerCallbackQuery({ text }).catch(() => undefined);
         return;
@@ -399,7 +408,7 @@ export function installHandlers(bot: Bot, ctx: HandlerContext): void {
       await tellCustomer(store, c.api, a, "decision", timezone, now, takeover);
     } finally {
       if (confirm) {
-        const prompted = await store.appointments.findOne({ ...awaitingLocation(botId), _id: { $ne: a._id }, locationPromptMessageId: { $ne: null } });
+        const prompted = await store.appointments.findOne({ ...holdingLocationPrompt(botId), _id: { $ne: a._id } });
         if (prompted) await c.api.sendMessage(current.propertyAgent.telegramId!, `I'll ask for the location of ${when(a, timezone)} after you share the one for ${when(prompted, timezone)}.`).catch(() => undefined);
         else await promptNextLocation(store, c.api, current, timezone, now);
       }
@@ -415,8 +424,13 @@ export function installHandlers(bot: Bot, ctx: HandlerContext): void {
     if (!share) {
       await store.appointments.updateOne({ _id: id, "pendingLocation.token": token }, { $set: { pendingLocation: null } });
       await c.answerCallbackQuery({ text: "Send another pin." }).catch(() => undefined);
-      const prompt = await c.api.sendMessage(agentId, locationPromptText(appointment, timezone), { reply_markup: SHARE_LOCATION_KEYBOARD });
-      await store.appointments.updateOne({ _id: id, state: "confirmed" }, { $set: { locationPromptMessageId: prompt.message_id } });
+      // The new prompt is a tracked delivery like the first (#76): a rejection is recorded and stays retryable.
+      // The earlier prompt stays the current one until the new prompt is sent. One already in flight is left alone.
+      await store.appointments.updateOne(
+        { _id: id, state: "confirmed", "delivery.locationPrompt.status": { $in: [null, "sent", "failed"] } },
+        { $set: { "delivery.locationPrompt.status": "pending" } },
+      );
+      await promptPropertyAgentForLocation(store, c.api, current, appointment, timezone, now);
       return;
     }
     if (await takeover.isGated(telegramChat(botId, appointment.customer.chatId))) {
@@ -461,11 +475,20 @@ export function installHandlers(bot: Bot, ctx: HandlerContext): void {
     }
     await serial("location-delivery", async () => {
       const repliedTo = c.message.reply_to_message?.message_id;
-      // A pin replying to a prompt belongs to that prompt; a Share location tap has no reply, so it goes to the oldest waiting viewing.
-      const appointment = await store.appointments.find({
-        ...awaitingLocation(botId),
+      // A pin replying to a prompt belongs to that prompt. A Share location tap has no reply, so it goes to the viewing
+      // holding the current prompt, or else the oldest waiting viewing. A prompted viewing waiting on a reschedule
+      // decision keeps its prompt; the pin is refused rather than given to a viewing that was never prompted (#76).
+      const prompted = await store.appointments.find({
+        ...holdingLocationPrompt(botId),
         ...(repliedTo === undefined ? {} : { locationPromptMessageId: repliedTo }),
       }).sort({ createdAt: 1, _id: 1 }).limit(1).next();
+      if (prompted?.state === "reschedule-requested") {
+        await c.reply(`${when(prompted, timezone)} is waiting on your answer to a reschedule request. Answer it first, then share the location.`);
+        return;
+      }
+      const appointment = prompted ?? (repliedTo === undefined
+        ? await store.appointments.find(awaitingLocation(botId)).sort({ createdAt: 1, _id: 1 }).limit(1).next()
+        : null);
       if (!appointment) {
         await c.reply(repliedTo === undefined ? "No confirmed viewing is waiting for a location." : "That location request is no longer active. Use the current Share location prompt.");
         return;

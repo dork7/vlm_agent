@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { ObjectId } from 'mongodb';
 import { useMemoryMongo } from '../fakes/memory-mongo.ts';
 import { createAgentsStore, fixtureBot, fixtureDataset as importFixture, fixtureDir, mapping, confirmListings, provideFixturePhoto } from './helpers.ts';
 import type { AgentsStore } from '../../src/agents/types.ts';
@@ -9,10 +10,10 @@ async function fixtureDataset(store: AgentsStore, dir: string, filename?: string
   await provideFixturePhoto(dir);
   return importFixture(store, dir, filename);
 }
-import { ensureAgentsIndexes } from '../../src/agents/types.ts';
+import { ensureAgentsIndexes, OPEN_APPOINTMENT_INDEX } from '../../src/agents/types.ts';
 import { createEngine } from '../../src/agents/engine.ts';
 import { importDataset } from '../../src/agents/dataset.ts';
-import { transitionAppointment } from '../../src/agents/appointments.ts';
+import { decideReschedule, requestReschedule, transitionAppointment } from '../../src/agents/appointments.ts';
 import { cardCaption } from '../../src/agents/telegram.ts';
 import type { AgentLlm, AgentLlmRequest } from '../../src/agents/llm.ts';
 
@@ -720,6 +721,59 @@ describe('Agent engine', () => {
       expect((await send('33')).text).toBe('requested');
       expect((await send('33')).text).toBe('requested');
       expect(await store.appointments.countDocuments({ botId: bot._id })).toBe(2);
+    } finally { await f.cleanup(); }
+  });
+  it('starts without the open-viewing index when a reschedule left a duplicate, and adds it once resolved (#76)', async () => {
+    const store = createAgentsStore(database().db);
+    // useMemoryMongo keeps indexes between tests, so start from a database without the index under test.
+    if (await store.appointments.indexExists(OPEN_APPOINTMENT_INDEX)) await store.appointments.dropIndex(OPEN_APPOINTMENT_INDEX);
+    const base = {
+      botId: new ObjectId(), listingId: new ObjectId(), listingSummary: 'Marina 2BHK',
+      customer: { channel: 'telegram', chatId: 'legacy-open', name: null },
+      scheduledFor: new Date('2026-12-01T12:00:00Z'), agentNotifiedAt: null, locationPromptMessageId: null, createdAt: now(), decidedAt: null, locationSharedAt: null,
+    };
+    await store.appointments.insertMany([{ ...base, state: 'requested' as const }, { ...base, state: 'reschedule-requested' as const, stateBeforeReschedule: 'confirmed' as const }]);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      await expect(ensureAgentsIndexes(store)).resolves.toBeUndefined();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(OPEN_APPOINTMENT_INDEX));
+      expect(await store.appointments.indexExists(OPEN_APPOINTMENT_INDEX)).toBe(false);
+      await store.appointments.updateOne({ state: 'requested', 'customer.chatId': 'legacy-open' }, { $set: { state: 'declined' } });
+      await ensureAgentsIndexes(store);
+      expect(await store.appointments.indexExists(OPEN_APPOINTMENT_INDEX)).toBe(true);
+    } finally { warn.mockRestore(); }
+  });
+  it('does not book the same viewing again while its reschedule is pending, so a later Decline restores it (#76)', async () => {
+    const f = await fixtureDir();
+    try {
+      const store = createAgentsStore(database().db);
+      await ensureAgentsIndexes(store);
+      const dataset = await fixtureDataset(store, f.dir);
+      const listing = (await store.rows.findOne({ datasetId: dataset._id }))!;
+      const bot = await fixtureBot(store, dataset._id, 77);
+      const scheduledFor = new Date('2026-12-01T12:00:00Z');
+      const customer = { channel: 'telegram', chatId: 'pending-move', name: null };
+      const base = { botId: bot._id, listingId: listing._id!, listingSummary: '2BHK in Marina', customer, scheduledFor, agentNotifiedAt: now(), locationPromptMessageId: null, createdAt: now(), decidedAt: now(), locationSharedAt: null };
+      const id = (await store.appointments.insertOne({ ...base, state: 'confirmed' })).insertedId;
+      const moving = await requestReschedule(store, id, new Date('2026-12-02T13:00:00Z'));
+      expect(moving.ok).toBe(true);
+      const token = (await store.appointments.findOne({ _id: id }))!.rescheduleToken!;
+
+      const results: any[] = [];
+      const engine = createEngine({ store, defaultTimezone: 'UTC', now, llm: async (request) => {
+        const last = request.messages.at(-1);
+        if (last?.role === 'tool') { results.push(JSON.parse(last.content)); return { text: 'ok', toolCalls: [] }; }
+        return { text: null, toolCalls: [call('book_appointment', { listing_id: String(listing._id), date: '2026-12-01', time: '12:00' })] };
+      } });
+      await confirmListings(store, bot._id, 'telegram', 'pending-move', listing._id!);
+      await engine.handleMessage({ botId: bot._id, channel: 'telegram', chatId: 'pending-move', text: 'Book it at the original time.', requestId: 'again-1' });
+      expect(results.at(-1)).toMatchObject({ ok: true, status: 'reschedule-requested' });
+      expect(await store.appointments.countDocuments({ botId: bot._id })).toBe(1);
+      // The index, not only the lookup, holds the line against a concurrent insert.
+      await expect(store.appointments.insertOne({ ...base, state: 'requested' })).rejects.toMatchObject({ code: 11000 });
+
+      const declined = await decideReschedule(store, id, token, false);
+      expect(declined).toMatchObject({ ok: true, appointment: { state: 'confirmed', scheduledFor } });
     } finally { await f.cleanup(); }
   });
   it('creates distinct Appointments from one inbound message and replays each exact request independently', async () => {
