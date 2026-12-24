@@ -174,6 +174,8 @@ export type AppointmentState = (typeof APPOINTMENT_STATES)[number];
 export const ACTIVE_APPOINTMENT_STATES: AppointmentState[] = ["requested", "confirmed", "location-shared"];
 /** States in which a Customer still holds a viewing, including one waiting on a reschedule decision. */
 export const OPEN_APPOINTMENT_STATES: AppointmentState[] = [...ACTIVE_APPOINTMENT_STATES, "reschedule-requested"];
+/** States in which a viewing holds its Property Agent's slot at `scheduledFor`; a pending reschedule still holds the current time (#88). */
+export const SLOT_HOLDING_STATES: AppointmentState[] = ["confirmed", "location-shared", "reschedule-requested"];
 export type DeliveryStatus = { status: "pending" | "sending" | "sent" | "failed" | "needs-review"; attempts: number; lastAttemptAt: Date | null; deliveredAt: Date | null; error: string | null };
 export const DELIVERY_KINDS = ["agent", "decision", "locationPrompt", "location", "locationNotice"] as const;
 /** Reschedule notices, tracked only once a reschedule has been requested. */
@@ -211,6 +213,8 @@ export type AppointmentDoc = {
   timeHistory?: Array<{ previousAt: Date; requestedAt: Date; decidedAt: Date; accepted: boolean }>;
   /** A pin the Property Agent sent, held until they confirm it (ticket 16). */
   pendingLocation?: { latitude: number; longitude: number; token: string } | null;
+  /** The agent slot this viewing holds once confirmed; unique per bot, so only one viewing is confirmed per slot (#88). */
+  heldSlot?: Date | null;
   /** Set when the Customer's identity was removed (#71); the record stays as a decision record. */
   purgedAt?: Date;
 };
@@ -257,6 +261,12 @@ export async function ensureAgentsIndexes(store: AgentsStore): Promise<void> {
   await store.appointments.createIndex({ botId: 1, state: 1, createdAt: -1 });
   await store.appointments.createIndex({ scheduledFor: 1 });
   await store.crmRefs.createIndex({ kind: 1, key: 1 }, { unique: true });
+  // One confirmed viewing per Property Agent slot (#88). Keyed on heldSlot, which only confirmations made from now on set,
+  // so older double-confirmed rows never block startup; the confirm path also checks state for those.
+  await store.appointments.createIndex(
+    { botId: 1, heldSlot: 1 },
+    { unique: true, name: "agent_slot_hold_unique", partialFilterExpression: { heldSlot: { $type: "date" } } },
+  );
   const active = { "customer.channel": { $type: "string" }, state: { $in: ACTIVE_APPOINTMENT_STATES } } as const;
   const legacyDuplicate = await store.appointments.aggregate([
     { $match: active },

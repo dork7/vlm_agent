@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { ObjectId } from "mongodb";
 import { instantToWallClock, wallClockToInstant } from "../time.ts";
 import { currentListing, listingFreshness } from "./dataset.ts";
-import type { AgentsStore, AppointmentDoc, AppointmentState, DeliveryStatus } from "./types.ts";
+import { SLOT_HOLDING_STATES, type AgentsStore, type AppointmentDoc, type AppointmentState, type DeliveryStatus } from "./types.ts";
 
 /** The only moves an Appointment can make; nothing else, and nobody but the Property Agent, advances it past "requested". */
 const TRANSITIONS: Record<AppointmentState, AppointmentState[]> = {
@@ -14,11 +14,23 @@ const TRANSITIONS: Record<AppointmentState, AppointmentState[]> = {
   "reschedule-requested": [],
 };
 
-export type Transition = { ok: true; appointment: AppointmentDoc & { _id: ObjectId } } | { ok: false; reason: "not-found" | "invalid" | "conflict"; current?: AppointmentState };
+export type Transition = { ok: true; appointment: AppointmentDoc & { _id: ObjectId } } | { ok: false; reason: "not-found" | "invalid" | "conflict" | "slot-taken"; current?: AppointmentState };
 
 const RESCHEDULABLE = ["confirmed", "location-shared"] as const;
 const pendingDelivery = (): DeliveryStatus => ({ status: "pending", attempts: 0, lastAttemptAt: null, deliveredAt: null, error: null });
 const isDuplicateKey = (error: unknown) => !!error && typeof error === "object" && "code" in error && error.code === 11000;
+/** A duplicate key on the agent slot index rather than the Customer's own active-viewing index. */
+const isSlotClash = (error: unknown) => isDuplicateKey(error) && typeof error === "object" && error !== null && "keyPattern" in error
+  && !!error.keyPattern && typeof error.keyPattern === "object" && "heldSlot" in error.keyPattern;
+
+/** True when another viewing of this bot's Property Agent already holds the slot at `at` (#88). */
+export async function agentSlotTaken(store: AgentsStore, botId: ObjectId, at: Date, except?: ObjectId): Promise<boolean> {
+  const holder = await store.appointments.findOne(
+    { botId, scheduledFor: at, state: { $in: SLOT_HOLDING_STATES }, ...(except ? { _id: { $ne: except } } : {}) },
+    { projection: { _id: 1 } },
+  );
+  return holder !== null;
+}
 
 export async function currentListingIds(
   store: AgentsStore,
@@ -43,16 +55,34 @@ export async function transitionAppointment(
   now: () => Date = () => new Date(),
 ): Promise<Transition> {
   const from = (Object.keys(TRANSITIONS) as AppointmentState[]).filter((s) => TRANSITIONS[s].includes(to));
-  const moved = await store.appointments.findOneAndUpdate(
-    {
-      _id: id, state: { $in: from },
-      ...(to === "location-shared" ? {
-        $or: [{ "customer.channel": { $ne: "telegram" } }, { "delivery.location.status": "sent" }],
-      } : {}),
-    },
-    { $set: { state: to, ...(to === "location-shared" ? { locationSharedAt: now() } : { decidedAt: now() }), ...extra } },
-    { returnDocument: "after" },
-  );
+  // Confirming takes the Property Agent's slot: refuse while another viewing holds it (#88).
+  let hold: { scheduledFor: Date; heldSlot: Date } | Record<string, never> = {};
+  if (to === "confirmed") {
+    const current = await store.appointments.findOne({ _id: id });
+    if (!current) return { ok: false, reason: "not-found" };
+    if (!from.includes(current.state)) return { ok: false, reason: "invalid", current: current.state };
+    if (await agentSlotTaken(store, current.botId, current.scheduledFor, id)) return { ok: false, reason: "slot-taken", current: current.state };
+    hold = { scheduledFor: current.scheduledFor, heldSlot: current.scheduledFor };
+  }
+  let moved;
+  try {
+    moved = await store.appointments.findOneAndUpdate(
+      {
+        _id: id, state: { $in: from },
+        ...("scheduledFor" in hold ? { scheduledFor: hold.scheduledFor } : {}),
+        ...(to === "location-shared" ? {
+          $or: [{ "customer.channel": { $ne: "telegram" } }, { "delivery.location.status": "sent" }],
+        } : {}),
+      },
+      { $set: { state: to, ...(to === "location-shared" ? { locationSharedAt: now() } : { decidedAt: now() }), ...("heldSlot" in hold ? { heldSlot: hold.heldSlot } : {}), ...extra } },
+      { returnDocument: "after" },
+    );
+  } catch (error) {
+    // A concurrent confirmation took the same slot first.
+    if (!isSlotClash(error)) throw error;
+    const current = await store.appointments.findOne({ _id: id });
+    return { ok: false, reason: "slot-taken", current: current?.state };
+  }
   if (moved) return { ok: true, appointment: moved as AppointmentDoc & { _id: ObjectId } };
   const current = await store.appointments.findOne({ _id: id });
   return current ? { ok: false, reason: "invalid", current: current.state } : { ok: false, reason: "not-found" };
@@ -86,19 +116,24 @@ export async function decideReschedule(store: AgentsStore, id: ObjectId, token: 
   if (current.state !== "reschedule-requested" || current.rescheduleToken !== token || !current.previousAt || !current.requestedAt) {
     return { ok: false, reason: "invalid", current: current.state };
   }
+  if (accept && await agentSlotTaken(store, current.botId, current.requestedAt, id)) return { ok: false, reason: "slot-taken", current: current.state };
   const decidedAt = now();
   const restored = RESCHEDULABLE.find((state) => state === current.stateBeforeReschedule) ?? "confirmed";
   try {
     const moved = await store.appointments.findOneAndUpdate(
       { _id: id, state: "reschedule-requested", rescheduleToken: token },
       {
-        $set: { state: restored, scheduledFor: accept ? current.requestedAt : current.scheduledFor, requestedAt: null, rescheduleToken: null, stateBeforeReschedule: null },
+        $set: {
+          state: restored, scheduledFor: accept ? current.requestedAt : current.scheduledFor, requestedAt: null, rescheduleToken: null, stateBeforeReschedule: null,
+          ...(accept ? { heldSlot: current.requestedAt } : {}),
+        },
         $push: { timeHistory: { previousAt: current.previousAt, requestedAt: current.requestedAt, decidedAt, accepted: accept } },
       },
       { returnDocument: "after" },
     );
     if (moved) return { ok: true, appointment: moved };
   } catch (error) {
+    if (isSlotClash(error)) return { ok: false, reason: "slot-taken", current: current.state };
     // Another open viewing of the same Listing for this Customer already holds the requested time.
     if (isDuplicateKey(error)) return { ok: false, reason: "conflict", current: current.state };
     throw error;

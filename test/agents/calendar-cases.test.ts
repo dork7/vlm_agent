@@ -5,7 +5,7 @@ import { confirmListings, createAgentsStore, fixtureBot, fixtureDataset, fixture
 import { createEngine } from '../../src/agents/engine.ts';
 import { decideReschedule, requestReschedule, transitionAppointment } from '../../src/agents/appointments.ts';
 import { renderAppointmentIcs } from '../../src/agents/ics.ts';
-import { APPOINTMENT_STATES, DELIVERY_KINDS, RESCHEDULE_DELIVERY_KINDS, type AgentsStore } from '../../src/agents/types.ts';
+import { APPOINTMENT_STATES, DELIVERY_KINDS, RESCHEDULE_DELIVERY_KINDS, ensureAgentsIndexes, type AgentsStore } from '../../src/agents/types.ts';
 import { wallClockToInstant } from '../../src/time.ts';
 
 /**
@@ -34,42 +34,55 @@ describe('Viewing calendar cases K1–K5 (synthetic)', () => {
     const listing = (await store.rows.findOne({ datasetId: dataset._id }))!;
     const bot = await fixtureBot(store, dataset._id, 77);
     let booking = listing._id;
-    const engine = createEngine({ store, defaultTimezone: TZ, now, llm: async (r) => r.messages.some((m) => m.role === 'tool')
-      ? { text: 'Waiting for the Property Agent.', toolCalls: [] }
-      : { text: null, toolCalls: [call({ listing_id: String(booking), date: '2026-12-10', time: '18:30' })] } });
+    const toolResults: Array<Record<string, unknown>> = [];
+    const engine = createEngine({ store, defaultTimezone: TZ, now, llm: async (r) => {
+      const tool = r.messages.find((m) => m.role === 'tool');
+      if (!tool) return { text: null, toolCalls: [call({ listing_id: String(booking), date: '2026-12-10', time: '18:30' })] };
+      toolResults.push(JSON.parse(tool.content as string));
+      return { text: 'Waiting for the Property Agent.', toolCalls: [] };
+    } });
     const book = async (chatId: string, listingId = listing._id) => {
       booking = listingId;
       await confirmListings(store, bot._id, 'telegram', chatId, listingId);
       await engine.handleMessage({ botId: bot._id, channel: 'telegram', chatId, text: 'Viewing on 10 Dec at 18:30', requestId: `req-${chatId}` });
       return (await store.appointments.findOne({ botId: bot._id, 'customer.chatId': chatId }))!;
     };
-    return { bot, listing, book, rows: () => store.rows.find({ datasetId: dataset._id }).toArray() };
+    return { bot, listing, book, toolResults, rows: () => store.rows.find({ datasetId: dataset._id }).toArray() };
   }
 
-  it('K1 double booking: two Customers can both be confirmed for agent A1 at 18:30 (gap)', async () => {
+  it('K1 double booking: one Customer wins agent A1 at 18:30, the other stays pending for another time (pass)', async () => {
     const f = await fixtureDir();
     try {
       const store = createAgentsStore(database().db);
-      const { book, rows } = await world(store, f.dir);
+      await ensureAgentsIndexes(store);
+      const { book, rows, toolResults } = await world(store, f.dir);
       const first = await book('customer-1');
       const second = await book('customer-2');
       expect(first.scheduledFor).toEqual(slot);
       expect(second.scheduledFor).toEqual(slot);
       expect(second._id.equals(first._id)).toBe(false);
-      // Both requests are accepted and both look free: nothing checks the agent's or the Listing's slot.
+      // Both requests look free and arrive together; exactly one wins the agent's slot.
       const [a, b] = await Promise.all([
         transitionAppointment(store, first._id, 'confirmed', {}, now),
         transitionAppointment(store, second._id, 'confirmed', {}, now),
       ]);
-      expect(a.ok && b.ok).toBe(true);
-      // A different Listing, same agent, same slot, is also confirmed.
-      const other = (await rows()).find((row) => !row._id.equals(first.listingId))!;
-      const third = await book('customer-3', other._id);
-      expect((await transitionAppointment(store, third._id, 'confirmed', {}, now)).ok).toBe(true);
-      expect(await store.appointments.countDocuments({ scheduledFor: slot, state: 'confirmed' })).toBe(3);
-      // What the code does prevent: the same Customer re-requesting the same Listing and slot.
+      expect([a.ok, b.ok].sort()).toEqual([false, true]);
+      const lost = a.ok ? b : a;
+      expect(lost).toEqual({ ok: false, reason: 'slot-taken', current: 'requested' });
+      const winner = a.ok ? first : second;
+      const loser = a.ok ? second : first;
+      expect((await store.appointments.findOne({ _id: loser._id }))!.state).toBe('requested');
+      // A different Listing, same agent, same slot: the request is refused and another time offered.
+      const other = (await rows()).find((row) => !row._id.equals(winner.listingId))!;
+      expect(await book('customer-3', other._id)).toBeNull();
+      expect(toolResults.at(-1)).toMatchObject({ ok: false, slotTaken: true });
+      expect(String(toolResults.at(-1)!.error)).toMatch(/another time/i);
+      expect(await store.appointments.countDocuments({ scheduledFor: slot, state: 'confirmed' })).toBe(1);
+      // The pending loser can still be declined, which leaves the winner untouched.
+      expect((await transitionAppointment(store, loser._id, 'declined', {}, now)).ok).toBe(true);
+      // The same Customer re-requesting the same Listing and slot still returns the original Appointment.
       expect((await book('customer-1'))._id.equals(first._id)).toBe(true);
-      record('K1', 'gap', 'Two requests for the same agent and slot are both confirmed; only the same Customer + Listing + slot is deduplicated.');
+      record('K1', 'pass', 'Only one viewing per agent and slot is confirmed; a racing confirmation is refused and stays pending, and a new request for a held slot is refused with another time offered.');
     } finally { await f.cleanup(); }
   });
 
@@ -124,7 +137,7 @@ describe('Viewing calendar cases K1–K5 (synthetic)', () => {
       const event = ics(renderAppointmentIcs(after, { stamp }));
       expect(event).toMatchObject({ UID: before.UID, SEQUENCE: '1', 'DTSTART;TZID=Asia/Dubai': '20261210T190000' });
       expect(before.SEQUENCE).toBe('0');
-      // 18:30 is free for another Customer, though it was never held (see K1).
+      // The move released 18:30, so another Customer can book it (see K1).
       const next = await book('customer-2');
       expect(next.scheduledFor).toEqual(slot);
       record('K3', 'pass', 'Same Appointment moves to 19:00, stale decision ignored, ICS keeps UID and bumps SEQUENCE. No reminder to suppress and no calendar write to retry.');
@@ -168,6 +181,6 @@ describe('Viewing calendar cases K1–K5 (synthetic)', () => {
   afterAll(() => {
     // The table appended to viewing-calendar.md. A change here means the doc must change too.
     if (Object.keys(results).length < 5) return; // A filtered run checks only its own case.
-    expect(Object.fromEntries(Object.entries(results).map(([id, r]) => [id, r.outcome]))).toEqual({ K1: 'gap', K2: 'gap', K3: 'pass', K4: 'gap', K5: 'gap' });
+    expect(Object.fromEntries(Object.entries(results).map(([id, r]) => [id, r.outcome]))).toEqual({ K1: 'pass', K2: 'gap', K3: 'pass', K4: 'gap', K5: 'gap' });
   });
 });
