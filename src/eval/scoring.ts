@@ -17,6 +17,8 @@ export type TurnObservation = {
   listingIds: string[];
   listingTitles: string[];
   toolCalls: ToolCallObservation[];
+  /** Model calls made while answering the turn. Inserted harness turns (pick and confirm) must be answered in code. */
+  modelCalls: number;
   elapsedMs: number;
 };
 export type CaseObservation = {
@@ -134,6 +136,9 @@ export function scoreCase(c: EvalCase, o: CaseObservation): CaseScore {
     verdict("pending", problems);
   }
 
-  const disposition = o.executionError ? "error" : Object.values(scores).includes("fail") ? "failed" : "completed";
+  // Harness turns are not scored on their own, so one the model answered would otherwise go unnoticed.
+  const modelHarnessTurns = o.turns.flatMap((t, i) => (t.harness && t.modelCalls > 0 ? [i + 1] : []));
+  if (modelHarnessTurns.length) reasons.push(`harness: turn ${modelHarnessTurns.join(", ")} reached the model instead of being answered in code`);
+  const disposition = o.executionError ? "error" : Object.values(scores).includes("fail") || modelHarnessTurns.length ? "failed" : "completed";
   return { scores, reasons, falseConfirmation, disposition };
 }

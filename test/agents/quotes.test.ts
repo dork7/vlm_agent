@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { asksPaymentTerms, checkListingQuotes } from '../../src/agents/quotes.ts';
+import { asksPaymentTerms, checkListingQuotes, unlistedPaymentTerms } from '../../src/agents/quotes.ts';
 import type { Listing } from '../../src/agents/types.ts';
 
 const marina: Listing = {
@@ -104,5 +104,18 @@ describe('Listing quote grounding', () => {
     ['I found 3 listings in Marina.', true],
   ])('does not treat ordinary replies as rent claims: %s', (text, expected) => {
     expect(checkListingQuotes(text, 'book a viewing', [], areas, units).valid).toBe(expected);
+  });
+});
+
+describe('unlistedPaymentTerms', () => {
+  const payment = 'Monthly: AED 5,600 | Yearly: AED 63,840 (one payment, 5% off)';
+  it.each([
+    ['Can I pay in four cheques?', payment, ['four cheques']],
+    ['Can I pay monthly?', payment, []],
+    ['Can I pay yearly in 4 cheques?', 'Yearly: AED 60,000 in 4 cheques', []],
+    ['Can I pay in 2 cheques?', 'Yearly: AED 60,000 in 4 cheques', ['2 cheques']],
+    ['How many cheques?', payment, ['cheques']],
+  ])('%s against %s', (question, terms, expected) => {
+    expect(unlistedPaymentTerms(question, terms)).toEqual(expected);
   });
 });

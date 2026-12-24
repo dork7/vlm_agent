@@ -251,6 +251,22 @@ function paymentFacts(text: string) {
   return facts;
 }
 
+/** Payment terms the question asks about that the listing's payment column does not state, in the customer's words. */
+export function unlistedPaymentTerms(question: string, payment: string): string[] {
+  const listed = new Set(paymentFacts(payment));
+  const asked: string[] = [];
+  for (const match of question.matchAll(countPattern)) {
+    const keyword = paymentUnitName(match[2]!);
+    const value = match[1]?.toLowerCase();
+    if (!listed.has(keyword) || (value && !listed.has(keyword + "=" + paymentCount(value)))) asked.push(match[0].trim());
+  }
+  for (const { name, anywhere } of periods) {
+    const words = question.match(anywhere);
+    if (words && !listed.has(name)) asked.push(words[0].trim());
+  }
+  return [...new Set(asked)];
+}
+
 function claimsMatch(listing: Listing, quotes: ReturnType<typeof moneyFacts>, terms: string[]): boolean {
   const price = moneyFacts(formatListingRent(listing.priceText));
   const payment = moneyFacts(listing.payment);

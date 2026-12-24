@@ -8,6 +8,7 @@ import { evaluate } from "./run.ts";
 /**
  * `npm run eval:agents [-- --cases 01,02]`: replays the fixed cases against a disposable in-memory MongoDB and writes the
  * capture sheet to eval-out/<run id>/ (git-ignored). Dry run unless OPENROUTER_API_KEY, EVAL_SPEND_CAP and EVAL_MODEL are set.
+ * MongoMemoryReplSet may download its MongoDB binary on first use. That happens here, before the harness blocks fetch.
  */
 async function main() {
   const flag = process.argv.indexOf("--cases");
