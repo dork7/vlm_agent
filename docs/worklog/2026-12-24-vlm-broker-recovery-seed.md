@@ -53,3 +53,4 @@
   - a case-folded path comparison matches, for forbidden folders that don't exist yet
 - A new test uses upper-cased paths for the answer key, `environment.json` and `DATASET_DIR`, including a `DATASET_DIR` typed in another case. It fails with the old string comparison, and the identity check alone is enough to pass it.
 - Reviewer repro through the CLI: an upper-cased repo path for `--answer-key` or `--environment`, and `DATASET_DIR=/TMP/BR72-DS` with the key in `/tmp/br72-ds`, all exit 1 before connecting. Nothing is written.
+- After merging main (#88, one confirmed viewing per agent slot), the seeded confirmed and location-shared Appointments (R02, R06, R09) set `heldSlot` to the slot, the same value `transitionAppointment` now records. The `agent_slot_hold_unique` index is per bot, and each case has its own bot, so the cases don't collide.

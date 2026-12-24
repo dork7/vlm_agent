@@ -9,7 +9,7 @@ import { connectDatabase, type Database } from "../../db.ts";
 import { hashPassword } from "../../users.ts";
 import { mappedListingData } from "../dataset.ts";
 import {
-  DEFAULT_PERSONA, createAgentsStore, ensureAgentsIndexes,
+  DEFAULT_PERSONA, SLOT_HOLDING_STATES, createAgentsStore, ensureAgentsIndexes,
   type AgentBotDoc, type AgentMessageDoc, type AppointmentDoc, type AppointmentState, type DatasetDoc, type DatasetRowDoc,
   type DeliveryKind, type DeliveryStatus, type FieldMapping,
 } from "../types.ts";
@@ -354,6 +354,8 @@ export async function seedBrokerRecovery(database: Database, options: { cases?: 
         createdAt: spec.messages[0]?.at ?? minutes(60), decidedAt: a.decidedAt, locationSharedAt: a.locationSharedAt,
         ...(a.delivery ? { delivery: a.delivery } : {}),
         ...(a.requestIds ? { requestIds: a.requestIds } : {}),
+        // A confirmation holds Agent A's slot (#88), as transitionAppointment records it.
+        ...(SLOT_HOLDING_STATES.includes(a.state) ? { heldSlot: FIXTURE_SLOT } : {}),
       };
       await store.appointments.insertOne(doc);
       appointmentId = doc._id;

@@ -78,6 +78,7 @@ describe('broker-recovery seed (#72)', () => {
       expect(appointment?.state ?? null).toBe(EXPECTED[id].state);
       if (!appointment) continue;
       expect(appointment.scheduledFor).toEqual(FIXTURE_SLOT);
+      expect(appointment.heldSlot ?? null).toEqual(['confirmed', 'location-shared'].includes(appointment.state) ? FIXTURE_SLOT : null);
       expect(appointment.customer).toMatchObject({ chatId: id, name: id, channel: EXPECTED[id].channel === 'Phone' ? 'sip' : 'telegram' });
       expect(appointment.createdAt <= FIXTURE_TIME).toBe(true);
       // Notification "sent" carries a fake receipt and agentNotifiedAt; "missing" has neither.
