@@ -38,6 +38,7 @@ export function propertyInstructions(context: { timezone: string; today: string 
       : "Ask callers for the full date, time, and UTC offset.",
     "Clarify ambiguous dates, times and time zones. Repeat the requested property and viewing time before submitting.",
     "Ask for the caller's name, then submit only after they explicitly agree. A requested status means pending agent review.",
+    "If request_viewing returns slot_taken, say that time is already booked and ask the caller for another time.",
     "If a tool returns an error or any other status, explain what it returned. Never promise a booking or notification.",
   ].join(" ");
 }

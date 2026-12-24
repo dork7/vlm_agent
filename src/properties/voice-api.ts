@@ -1,6 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { FastifyPluginAsync } from "fastify";
 import { ObjectId } from "mongodb";
+import { agentSlotTaken } from "../agents/appointments.ts";
 import { getListing, listingFollowUp, listingFreshness, searchListings } from "../agents/dataset.ts";
 import type { AgentsStore } from "../agents/types.ts";
 import { todayIn } from "../time.ts";
@@ -10,6 +11,8 @@ import { isPropertyRoom, PROPERTY_VOICE_PATH, type PropertyVoiceApiConfig } from
 const digest = (text: string) => createHash("sha256").update(text).digest();
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
+
+export const SLOT_TAKEN = "The Property Agent already has a confirmed viewing at that time. Ask the caller for another time.";
 
 export type PropertyVoiceOptions = {
   config: PropertyVoiceApiConfig;
@@ -69,6 +72,8 @@ export const propertyVoiceRoutes: FastifyPluginAsync<PropertyVoiceOptions> = asy
     if (start <= at) return reply.code(422).send({ error: "unavailable_property_or_time" });
     const listing = await getListing(store, bot.datasetId, input.propertyId, listingFreshness(listingMaxAgeDays, at));
     if (!listing) return reply.code(422).send({ error: "unavailable_property_or_time", followUp: listingFollowUp });
+    // #92: check the Property Agent's held slots now, so the caller can pick another time before the request is created.
+    if (await agentSlotTaken(store, bot._id, start)) return reply.code(422).send({ error: "slot_taken", message: SLOT_TAKEN });
     const appointment = await store.appointments.findOneAndUpdate(key, { $setOnInsert: {
       listingSummary: `${listing.unitType} in ${listing.location}`, "customer.name": input.customer.trim(),
       state: "requested", agentNotifiedAt: null, locationPromptMessageId: null, createdAt: at, decidedAt: null, locationSharedAt: null,

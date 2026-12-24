@@ -1,12 +1,12 @@
 import { ObjectId } from "mongodb";
 import type { Tool } from "../llm/openrouter.ts";
 import { instantToWallClock, todayIn, formatInstant } from "../time.ts";
-import { agentSlotTaken, parseViewingTime, requestReschedule } from "./appointments.ts";
+import { agentSlotTaken, parseViewingTime, requestReschedule, slotHolderFilter } from "./appointments.ts";
 import { currentListing, getListing, listingFollowUp, listingFreshness, searchListings, toListing } from "./dataset.ts";
 import { asksPaymentTerms, checkListingQuotes, formatListingRent, unlistedPaymentTerms } from "./quotes.ts";
 import type { AgentChatMessage, AgentLlm } from "./llm.ts";
 import { createTakeover, detectTakeoverTrigger, type Takeover, type TakeoverTrigger } from "./takeover.ts";
-import { ACTIVE_APPOINTMENT_STATES, DELIVERY_KINDS, SLOT_HOLDING_STATES, type AgentBotDoc, type AgentChatStateDoc, type AgentTakeoverDoc, type AgentsStore, type AppointmentDoc, type DatasetDoc, type Listing } from "./types.ts";
+import { ACTIVE_APPOINTMENT_STATES, DELIVERY_KINDS, type AgentBotDoc, type AgentChatStateDoc, type AgentTakeoverDoc, type AgentsStore, type AppointmentDoc, type DatasetDoc, type Listing } from "./types.ts";
 
 export type EngineOptions = {
   store: AgentsStore;
@@ -212,11 +212,12 @@ export function createEngine(options: EngineOptions) {
     if (!chat?.confirmedChoices?.some((id) => id.equals(listingId))) {
       return { ok: false, error: "The Customer must choose and confirm this Listing in this chat before a viewing can be requested.", needsConfirmation: true };
     }
-    // #88: one confirmed viewing per Property Agent slot. This Customer's own viewing of this Listing is answered below as a repeat.
-    const holder = await store.appointments.findOne({ botId: bot._id, scheduledFor: at, state: { $in: SLOT_HOLDING_STATES } });
-    if (holder && !(holder.listingId.equals(listingId) && holder.customer.channel === input.channel && holder.customer.chatId === input.chatId)) {
-      return { ok: false, slotTaken: true, error: slotTaken(at) };
-    }
+    // #88, #92: one confirmed viewing per Property Agent 30-minute window. This Customer's own viewing of this Listing at this
+    // time is answered below as a repeat, even when a legacy double-confirmed row of another Customer shares the slot.
+    const holders = await store.appointments.find(slotHolderFilter(bot._id, at), { projection: { listingId: 1, customer: 1, scheduledFor: 1 } }).toArray();
+    const ownRepeat = holders.some((h) => h.listingId.equals(listingId) && h.customer.channel === input.channel
+      && h.customer.chatId === input.chatId && h.scheduledFor.getTime() === at.getTime());
+    if (holders.length && !ownRepeat) return { ok: false, slotTaken: true, error: slotTaken(at) };
     const customer = { channel: input.channel, chatId: input.chatId, name: input.customerName ?? null };
     const activeKey = { ...customerKey, listingId, scheduledFor: at, state: { $in: ACTIVE_APPOINTMENT_STATES } };
     const appointmentId = new ObjectId();

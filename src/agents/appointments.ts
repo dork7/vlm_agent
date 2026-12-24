@@ -1,7 +1,8 @@
 import { randomBytes } from "node:crypto";
-import { ObjectId } from "mongodb";
+import { ObjectId, type Filter } from "mongodb";
 import { instantToWallClock, wallClockToInstant } from "../time.ts";
 import { currentListing, listingFreshness } from "./dataset.ts";
+import { DEFAULT_VIEWING_MINUTES } from "./ics.ts";
 import { SLOT_HOLDING_STATES, type AgentsStore, type AppointmentDoc, type AppointmentState, type DeliveryStatus } from "./types.ts";
 
 /** The only moves an Appointment can make; nothing else, and nobody but the Property Agent, advances it past "requested". */
@@ -21,15 +22,41 @@ const pendingDelivery = (): DeliveryStatus => ({ status: "pending", attempts: 0,
 const isDuplicateKey = (error: unknown) => !!error && typeof error === "object" && "code" in error && error.code === 11000;
 /** A duplicate key on the agent slot index rather than the Customer's own active-viewing index. */
 const isSlotClash = (error: unknown) => isDuplicateKey(error) && typeof error === "object" && error !== null && "keyPattern" in error
-  && !!error.keyPattern && typeof error.keyPattern === "object" && "heldSlot" in error.keyPattern;
+  && !!error.keyPattern && typeof error.keyPattern === "object" && ("heldSlot" in error.keyPattern || "heldMinutes" in error.keyPattern);
 
-/** True when another viewing of this bot's Property Agent already holds the slot at `at` (#88). */
+const MINUTE = 60_000;
+const WINDOW = DEFAULT_VIEWING_MINUTES * MINUTE;
+
+/**
+ * Every minute a viewing starting at `at` occupies, as instants (#92). Two overlapping viewings always share one,
+ * so a unique index on these settles races between overlapping times, not only identical ones.
+ */
+export function heldMinutes(at: Date): Date[] {
+  const first = Math.floor(at.getTime() / MINUTE);
+  const last = Math.ceil((at.getTime() + WINDOW) / MINUTE) - 1;
+  return Array.from({ length: last - first + 1 }, (_, i) => new Date((first + i) * MINUTE));
+}
+
+/** The hold fields a viewing confirmed at `at` carries. */
+const holdAt = (at: Date) => ({ heldSlot: at, heldMinutes: heldMinutes(at) });
+
+/**
+ * Viewings of this bot's Property Agent whose 30-minute window overlaps one starting at `at` (#88, #92).
+ * Counts rows by state, so viewings confirmed before #88 without a hold still count; purged viewings do not.
+ */
+export function slotHolderFilter(botId: ObjectId, at: Date, except?: ObjectId): Filter<AppointmentDoc> {
+  return {
+    botId,
+    scheduledFor: { $gt: new Date(at.getTime() - WINDOW), $lt: new Date(at.getTime() + WINDOW) },
+    state: { $in: SLOT_HOLDING_STATES },
+    purgedAt: { $exists: false },
+    ...(except ? { _id: { $ne: except } } : {}),
+  };
+}
+
+/** True when another viewing of this bot's Property Agent already holds time overlapping a viewing at `at`. */
 export async function agentSlotTaken(store: AgentsStore, botId: ObjectId, at: Date, except?: ObjectId): Promise<boolean> {
-  const holder = await store.appointments.findOne(
-    { botId, scheduledFor: at, state: { $in: SLOT_HOLDING_STATES }, ...(except ? { _id: { $ne: except } } : {}) },
-    { projection: { _id: 1 } },
-  );
-  return holder !== null;
+  return await store.appointments.findOne(slotHolderFilter(botId, at, except), { projection: { _id: 1 } }) !== null;
 }
 
 export async function currentListingIds(
@@ -56,13 +83,13 @@ export async function transitionAppointment(
 ): Promise<Transition> {
   const from = (Object.keys(TRANSITIONS) as AppointmentState[]).filter((s) => TRANSITIONS[s].includes(to));
   // Confirming takes the Property Agent's slot: refuse while another viewing holds it (#88).
-  let hold: { scheduledFor: Date; heldSlot: Date } | Record<string, never> = {};
+  let hold: { scheduledFor: Date; heldSlot: Date; heldMinutes: Date[] } | Record<string, never> = {};
   if (to === "confirmed") {
     const current = await store.appointments.findOne({ _id: id });
     if (!current) return { ok: false, reason: "not-found" };
     if (!from.includes(current.state)) return { ok: false, reason: "invalid", current: current.state };
     if (await agentSlotTaken(store, current.botId, current.scheduledFor, id)) return { ok: false, reason: "slot-taken", current: current.state };
-    hold = { scheduledFor: current.scheduledFor, heldSlot: current.scheduledFor };
+    hold = { scheduledFor: current.scheduledFor, ...holdAt(current.scheduledFor) };
   }
   let moved;
   try {
@@ -74,7 +101,7 @@ export async function transitionAppointment(
           $or: [{ "customer.channel": { $ne: "telegram" } }, { "delivery.location.status": "sent" }],
         } : {}),
       },
-      { $set: { state: to, ...(to === "location-shared" ? { locationSharedAt: now() } : { decidedAt: now() }), ...("heldSlot" in hold ? { heldSlot: hold.heldSlot } : {}), ...extra } },
+      { $set: { state: to, ...(to === "location-shared" ? { locationSharedAt: now() } : { decidedAt: now() }), ...("heldSlot" in hold ? { heldSlot: hold.heldSlot, heldMinutes: hold.heldMinutes } : {}), ...extra } },
       { returnDocument: "after" },
     );
   } catch (error) {
@@ -125,7 +152,7 @@ export async function decideReschedule(store: AgentsStore, id: ObjectId, token: 
       {
         $set: {
           state: restored, scheduledFor: accept ? current.requestedAt : current.scheduledFor, requestedAt: null, rescheduleToken: null, stateBeforeReschedule: null,
-          ...(accept ? { heldSlot: current.requestedAt } : {}),
+          ...(accept ? holdAt(current.requestedAt) : {}),
         },
         $push: { timeHistory: { previousAt: current.previousAt, requestedAt: current.requestedAt, decidedAt, accepted: accept } },
       },
