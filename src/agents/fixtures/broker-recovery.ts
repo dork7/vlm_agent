@@ -1,7 +1,7 @@
 // Broker-recovery facilitator fixtures (#72, from #42). Synthetic only: every ref, person and message is fictional.
 // The twelve cases R01–R12 follow docs/market/broker-recovery.md. Seed them only into an isolated fixture database.
 import { randomBytes } from "node:crypto";
-import { constants, lstatSync, realpathSync } from "node:fs";
+import { constants, lstatSync, realpathSync, statSync } from "node:fs";
 import { mkdir, open } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { ObjectId, type Db } from "mongodb";
@@ -390,9 +390,20 @@ export function assertOutside(path: string, forbidden: string[]): string {
     throw new FixtureSafetyError(`Refusing to write through the symlink ${resolve(path)}. Give a plain file path.`);
   }
   const target = realPath(path);
+  // Compare folders by identity (device and inode), so a path typed in another letter case on a
+  // case-insensitive volume, or reached through a hard-to-spot alias, still matches.
+  const ancestors: { dev: number; ino: number }[] = [];
+  for (let current = target; ; current = dirname(current)) {
+    const info = statSync(current, { throwIfNoEntry: false });
+    if (info) ancestors.push({ dev: info.dev, ino: info.ino });
+    if (dirname(current) === current) break;
+  }
   for (const root of forbidden.map(realPath)) {
-    const inside = relative(root, target);
-    if (inside === "" || (!inside.startsWith("..") && !isAbsolute(inside))) {
+    const info = statSync(root, { throwIfNoEntry: false });
+    const sameFolder = info && ancestors.some((a) => a.dev === info.dev && a.ino === info.ino);
+    // A folder that does not exist yet has no identity; fall back to a case-folded path comparison.
+    const inside = relative(root.toLowerCase(), target.toLowerCase());
+    if (sameFolder || inside === "" || (!inside.startsWith("..") && !isAbsolute(inside))) {
       throw new FixtureSafetyError(`Write the answer key outside ${root}, where participants cannot open it.`);
     }
   }
@@ -419,7 +430,8 @@ function realPath(path: string): string {
   const rest: string[] = [];
   for (let current = absolute; ; current = dirname(current)) {
     try {
-      return join(realpathSync(current), ...rest);
+      // The native realpath returns the on-disk letter case; the JS one keeps whatever case was typed.
+      return join(realpathSync.native(current), ...rest);
     } catch {
       // realpath fails on a dangling link; its target is unknown, so refuse it rather than write through it.
       if (lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) {

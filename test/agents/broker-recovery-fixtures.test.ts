@@ -259,6 +259,36 @@ describe('broker-recovery seed (#72)', () => {
     }
   });
 
+  it('refuses a forbidden folder typed in another letter case, for both outputs and DATASET_DIR', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'broker-recovery-case-'));
+    try {
+      const repo = join(dir, 'repo');
+      const dataset = join(dir, 'dataset');
+      const outside = join(dir, 'facilitator');
+      await mkdir(repo);
+      await mkdir(dataset);
+      // The macOS default (APFS) is case-insensitive, so the upper-cased path opens the same folder.
+      const upper = (path: string) => path.toUpperCase();
+      for (const [name, forbidden] of [['answer-key.md', [repo, dataset]], ['environment.json', [repo]]] as const) {
+        expect(() => assertOutside(upper(join(repo, name)), [...forbidden])).toThrow(FixtureSafetyError);
+        await expect(writeAnswerKey(upper(join(repo, name)), 'FACILITATOR ONLY', [...forbidden])).rejects.toThrow(FixtureSafetyError);
+        await expect(writeAnswerKey(upper(join(repo, 'nested', name)), 'FACILITATOR ONLY', [...forbidden])).rejects.toThrow(FixtureSafetyError);
+        await expect(stat(join(repo, name))).rejects.toMatchObject({ code: 'ENOENT' });
+        await expect(stat(join(repo, 'nested'))).rejects.toMatchObject({ code: 'ENOENT' });
+      }
+      // DATASET_DIR typed in another case still covers the real Dataset folder, and the reverse.
+      expect(() => assertOutside(join(dataset, 'answer-key.md'), [repo, upper(dataset)])).toThrow(FixtureSafetyError);
+      expect(() => assertOutside(upper(join(dataset, 'answer-key.md')), [repo, dataset])).toThrow(FixtureSafetyError);
+      await expect(writeAnswerKey(join(dataset, 'answer-key.md'), 'FACILITATOR ONLY', [repo, upper(dataset)])).rejects.toThrow(FixtureSafetyError);
+      await expect(stat(join(dataset, 'answer-key.md'))).rejects.toMatchObject({ code: 'ENOENT' });
+      // A folder outside both still works.
+      const written = await writeAnswerKey(join(outside, 'answer-key.md'), 'FACILITATOR ONLY', [repo, upper(dataset)]);
+      expect(await readFile(written, 'utf8')).toBe('FACILITATOR ONLY');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('writes the answer key with every case outside participant-visible folders', async () => {
     const key = answerKey();
     for (const c of CASES) expect(key).toContain(`| ${c.id} | ${c.group} | ${c.answer.expectedStatus} |`);
