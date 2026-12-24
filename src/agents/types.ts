@@ -285,6 +285,7 @@ export async function ensureAgentsIndexes(store: AgentsStore): Promise<void> {
     { botId: 1, "customer.channel": 1, "customer.chatId": 1, listingId: 1, scheduledFor: 1 },
     { unique: true, name: "active_appointment_unique", partialFilterExpression: active },
   );
+  await ensureOpenAppointmentIndex(store);
   await store.appointments.createIndex(
     { botId: 1, "customer.channel": 1, "customer.chatId": 1, listingId: 1, scheduledFor: 1, requestIds: 1 },
     { unique: true, name: "appointment_inbound_booking_unique", partialFilterExpression: { requestIds: { $type: "string" } } },
@@ -298,6 +299,28 @@ export async function ensureAgentsIndexes(store: AgentsStore): Promise<void> {
       if (!(error instanceof MongoServerError && error.codeName === "IndexNotFound")) throw error;
     }
   }
+}
+
+/**
+ * The same uniqueness as active_appointment_unique, also covering a viewing that waits on a reschedule decision (#76),
+ * so a Customer cannot book that viewing's current time again. A new index name keeps existing indexes compatible.
+ * Duplicates left by the earlier gap skip it with a warning rather than stop the server; booking still checks open states.
+ */
+export const OPEN_APPOINTMENT_INDEX = "open_appointment_unique";
+async function ensureOpenAppointmentIndex(store: AgentsStore): Promise<void> {
+  const open = { "customer.channel": { $type: "string" }, state: { $in: OPEN_APPOINTMENT_STATES } } as const;
+  const key = { botId: 1, "customer.channel": 1, "customer.chatId": 1, listingId: 1, scheduledFor: 1 } as const;
+  const duplicate = await store.appointments.aggregate([
+    { $match: open },
+    { $group: { _id: { botId: "$botId", listingId: "$listingId", channel: "$customer.channel", chatId: "$customer.chatId", scheduledFor: "$scheduledFor" }, count: { $sum: 1 } } },
+    { $match: { count: { $gt: 1 } } },
+    { $limit: 1 },
+  ]).hasNext();
+  if (duplicate) {
+    console.warn(`Skipping ${OPEN_APPOINTMENT_INDEX}: a Customer has the same viewing open twice, one of them waiting on a reschedule. Resolve it and restart (#76).`);
+    return;
+  }
+  await store.appointments.createIndex(key, { unique: true, name: OPEN_APPOINTMENT_INDEX, partialFilterExpression: open });
 }
 
 /** A Listing as shown to customers: everything comes straight from the Dataset row. */
