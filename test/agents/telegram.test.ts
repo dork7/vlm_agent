@@ -398,6 +398,55 @@ describe('Telegram adapter', () => {
       expect(tg.calls.filter((c) => c.method === 'sendLocation')).toHaveLength(2);
     } finally { await f.cleanup(); }
   });
+  it('sends no second location prompt while the prompted viewing waits on a reschedule (#76)', async () => {
+    const f = await fixtureDir();
+    try {
+      const store = createAgentsStore(database().db), doc = await fixtureBot(store, null, 77);
+      const first = await appointment(store, doc._id, '601');
+      const second = await appointment(store, doc._id, '602');
+      const tg = fakeTelegram();
+      installHandlers(tg.bot, { store, botId: doc._id, datasetDir: f.dir, timezone: 'UTC', now, engine: { handleMessage: async () => ({ text: '', listings: [] }) } });
+      const prompts = () => tg.calls.filter((c) => c.method === 'sendMessage' && c.payload.chat_id === 77 && c.payload.reply_markup?.keyboard);
+      await tg.callback(77, first, 'yes');
+      expect(prompts()).toHaveLength(1);
+      expect((await requestReschedule(store, first, new Date('2026-12-04T10:00:00Z'))).ok).toBe(true);
+
+      await tg.callback(77, second, 'yes');
+      expect(prompts()).toHaveLength(1);
+      expect((await store.appointments.findOne({ _id: second }))?.locationPromptMessageId).toBeNull();
+      expect(tg.calls.filter((c) => c.method === 'sendMessage' && c.payload.chat_id === 77).at(-1)?.payload.text).toContain('after you share the one for Studio for 601');
+    } finally { await f.cleanup(); }
+  });
+  it('records the Send again location prompt as a delivery and survives a Telegram rejection (#76)', async () => {
+    const f = await fixtureDir();
+    try {
+      const store = createAgentsStore(database().db), doc = await fixtureBot(store, null, 77);
+      const id = await appointment(store, doc._id, '701');
+      const tg = fakeTelegram();
+      installHandlers(tg.bot, { store, botId: doc._id, datasetDir: f.dir, timezone: 'UTC', now, engine: { handleMessage: async () => ({ text: '', listings: [] }) } });
+      await tg.callback(77, id, 'yes');
+      const firstPrompt = (await store.appointments.findOne({ _id: id }))!.locationPromptMessageId;
+      expect((await store.appointments.findOne({ _id: id }))?.delivery?.locationPrompt).toMatchObject({ status: 'sent', attempts: 1 });
+
+      await tg.location(77);
+      let token = (await store.appointments.findOne({ _id: id }))!.pendingLocation!.token;
+      tg.failNext('sendMessage');
+      await tg.press(77, `loc:${id}:${token}:again`);
+      let saved = (await store.appointments.findOne({ _id: id }))!;
+      expect(saved.delivery?.locationPrompt).toMatchObject({ status: 'failed', attempts: 2, error: 'Telegram rejected the message.' });
+      expect(saved.pendingLocation ?? null).toBeNull();
+      expect(saved.locationPromptMessageId).toBe(firstPrompt);
+
+      await tg.location(77, firstPrompt!);
+      token = (await store.appointments.findOne({ _id: id }))!.pendingLocation!.token;
+      await tg.press(77, `loc:${id}:${token}:again`);
+      saved = (await store.appointments.findOne({ _id: id }))!;
+      expect(saved.delivery?.locationPrompt).toMatchObject({ status: 'sent', attempts: 3 });
+      expect(saved.locationPromptMessageId).toBeTypeOf('number');
+      expect(saved.locationPromptMessageId).not.toBe(firstPrompt);
+      expect(saved.state).toBe('confirmed');
+    } finally { await f.cleanup(); }
+  });
   it('lets only the linked Property Agent add a Listing in chat and saves it only after Save', async () => {
     const f = await fixtureDir();
     try {

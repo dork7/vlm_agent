@@ -6,7 +6,7 @@ import { currentListing, getListing, listingFollowUp, listingFreshness, searchLi
 import { asksPaymentTerms, checkListingQuotes, formatListingRent } from "./quotes.ts";
 import type { AgentChatMessage, AgentLlm } from "./llm.ts";
 import { createTakeover, detectTakeoverTrigger, type Takeover, type TakeoverTrigger } from "./takeover.ts";
-import { ACTIVE_APPOINTMENT_STATES, DELIVERY_KINDS, type AgentBotDoc, type AgentChatStateDoc, type AgentTakeoverDoc, type AgentsStore, type AppointmentDoc, type DatasetDoc, type Listing } from "./types.ts";
+import { DELIVERY_KINDS, OPEN_APPOINTMENT_STATES, type AgentBotDoc, type AgentChatStateDoc, type AgentTakeoverDoc, type AgentsStore, type AppointmentDoc, type DatasetDoc, type Listing } from "./types.ts";
 
 export type EngineOptions = {
   store: AgentsStore;
@@ -211,7 +211,8 @@ export function createEngine(options: EngineOptions) {
       return { ok: false, error: "The Customer must choose and confirm this Listing in this chat before a viewing can be requested.", needsConfirmation: true };
     }
     const customer = { channel: input.channel, chatId: input.chatId, name: input.customerName ?? null };
-    const activeKey = { ...customerKey, listingId, scheduledFor: at, state: { $in: ACTIVE_APPOINTMENT_STATES } };
+    // A viewing waiting on a reschedule decision still holds its current time (#76).
+    const activeKey = { ...customerKey, listingId, scheduledFor: at, state: { $in: OPEN_APPOINTMENT_STATES } };
     const appointmentId = new ObjectId();
     const appointment: AppointmentDoc = {
       _id: appointmentId, botId: bot._id, listingId, listingSummary: `${listing.unitType} in ${listing.location}`, customer, scheduledFor: at,
