@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
-import type { Collection, Document, Filter, ObjectId } from "mongodb";
+import { ObjectId, type Collection, type Document, type Filter } from "mongodb";
+import { rememberOptOut } from "./opt-out-marker.ts";
 import { DELIVERY_KINDS, RESCHEDULE_DELIVERY_KINDS, type AgentsStore, type AppointmentDoc, type CrmRefDoc } from "./types.ts";
 
 /**
@@ -38,6 +39,13 @@ export type AuditDoc = {
   actor: AuditActor;
   appointmentMode?: AppointmentMode;
   retentionDays?: number;
+  /**
+   * A purge's entry is written "incomplete" before anything is removed and marked "complete" at the end (#86), so a run
+   * that stops part-way is still on record with what it had done; rerunning the purge finishes the job.
+   */
+  status?: "incomplete" | "complete";
+  /** Opted-out chats whose opt-out was kept as a marker holding no chat ID or text (#86). */
+  optOutsKept?: number;
   counts: Partial<Record<PurgeCollection, PurgeCount>>;
 };
 
@@ -153,45 +161,100 @@ export async function purgeCustomer(
   const f = subjectFilters(subject);
   const c = collections(store);
   const counts = Object.fromEntries(PURGE_COLLECTIONS.map((name) => [name, zero()])) as PurgeCounts;
+  let optOutsKept = 0;
 
-  // Chat state first, so a message arriving mid-purge starts a fresh chat rather than resuming the old one.
-  counts.agentChatStates.deleted = (await store.chatStates.deleteMany(f.agentChatStates)).deletedCount;
-  counts.agentMessages.deleted = (await store.messages.deleteMany(f.agentMessages)).deletedCount;
-  counts.agentTakeovers.deleted = (await store.takeovers.deleteMany(f.agentTakeovers)).deletedCount;
-  if (mode === "delete") {
-    counts.appointments.deleted = (await store.appointments.deleteMany(f.appointments)).deletedCount;
-    if (f.ownerAppointmentsInAppointments) counts.appointments.deleted += (await c.appointments.deleteMany(f.ownerAppointmentsInAppointments)).deletedCount;
-    if (f.ownerAppointments) counts.ownerAppointments.deleted = (await c.owner.deleteMany(f.ownerAppointments)).deletedCount;
-  } else {
-    counts.appointments.deidentified = await deidentifyAppointments(store, f.appointments, at);
-    if (f.ownerAppointmentsInAppointments) counts.appointments.deidentified += await deidentifyOwnerRecords(c.appointments, f.ownerAppointmentsInAppointments, at);
-    if (f.ownerAppointments) counts.ownerAppointments.deidentified = await deidentifyOwnerRecords(c.owner, f.ownerAppointments, at);
+  // #86: on record before anything is removed, so a run that stops part-way still leaves an audit entry.
+  const auditRef = await writeAudit(store, { action: "customer-purge", at, actor: options.actor, appointmentMode: mode, status: "incomplete", optOutsKept, counts });
+  const progress = (extra: Partial<AuditDoc> = {}) => c.audit.updateOne({ ref: auditRef }, { $set: { counts, optOutsKept, ...extra } });
+  try {
+    // #86: an opt-out must outlive its takeover record, so its marker is written before the record goes.
+    for (const doc of await store.takeovers.find({ ...f.agentTakeovers, suppression: { $ne: null } }, { projection: { botId: 1, suppression: 1 } }).toArray()) {
+      await rememberOptOut(store.db, { botId: doc.botId, ...subject }, doc.suppression?.at ?? at);
+      optOutsKept++;
+    }
+    // Chat state first, so a message arriving mid-purge starts a fresh chat rather than resuming the old one.
+    counts.agentChatStates.deleted = (await store.chatStates.deleteMany(f.agentChatStates)).deletedCount;
+    counts.agentMessages.deleted = (await store.messages.deleteMany(f.agentMessages)).deletedCount;
+    counts.agentTakeovers.deleted = (await store.takeovers.deleteMany(f.agentTakeovers)).deletedCount;
+    if (mode === "delete") {
+      counts.appointments.deleted = (await store.appointments.deleteMany(f.appointments)).deletedCount;
+      if (f.ownerAppointmentsInAppointments) counts.appointments.deleted += (await c.appointments.deleteMany(f.ownerAppointmentsInAppointments)).deletedCount;
+      if (f.ownerAppointments) counts.ownerAppointments.deleted = (await c.owner.deleteMany(f.ownerAppointments)).deletedCount;
+    } else {
+      counts.appointments.deidentified = await deidentifyAppointments(store, f.appointments, at);
+      if (f.ownerAppointmentsInAppointments) counts.appointments.deidentified += await deidentifyOwnerRecords(c.appointments, f.ownerAppointmentsInAppointments, at);
+      if (f.ownerAppointments) counts.ownerAppointments.deidentified = await deidentifyOwnerRecords(c.owner, f.ownerAppointments, at);
+    }
+    // The opaque CRM reference links exported rows back to the chat; dropping it makes later exports unlinkable.
+    counts.crmRefs.deleted = (await store.crmRefs.deleteMany(f.crmRefs)).deletedCount;
+  } catch (error) {
+    // Best effort: record how far it got. The entry stays "incomplete" either way; the error text is not stored.
+    await progress().catch(() => {});
+    throw error;
   }
-  // The opaque CRM reference links exported rows back to the chat; dropping it makes later exports unlinkable.
-  counts.crmRefs.deleted = (await store.crmRefs.deleteMany(f.crmRefs)).deletedCount;
-
-  const auditRef = await writeAudit(store, { action: "customer-purge", at, actor: options.actor, appointmentMode: mode, counts });
+  await progress({ status: "complete" });
   return { counts, auditRef };
 }
 
+/** Customer CRM references older than the cutoff whose chat has no message or Appointment left (#86). */
+async function expiredCrmRefs(store: AgentsStore, cutoff: Date): Promise<ObjectId[]> {
+  const expired: ObjectId[] = [];
+  for (const ref of await store.crmRefs.find({ kind: "cust", createdAt: { $lt: cutoff } }).toArray()) {
+    // Keys are `${botId}:${channel}:${chatId}` (crm-handoff.ts); the chat ID may itself contain colons.
+    const match = /^([0-9a-f]{24}):([^:]+):(.+)$/.exec(ref.key);
+    if (!match) continue;
+    const [, botHex, channel, chatId] = match as unknown as [string, string, string, string];
+    const botId = new ObjectId(botHex);
+    const live = await store.messages.countDocuments({ botId, channel, chatId }, { limit: 1 })
+      || await store.appointments.countDocuments({ botId, "customer.channel": channel, "customer.chatId": chatId }, { limit: 1 });
+    if (!live) expired.push((ref as CrmRefDoc & { _id: ObjectId })._id);
+  }
+  return expired;
+}
+
 /**
- * Age-based cleanup, run only when a retention period is configured: deletes chat messages, and takeover records back
- * in automation without an opt-out, older than the cutoff and de-identifies Appointments whose viewing time is older than it.
+ * Age-based cleanup, run only when a retention period is configured. Against the cutoff it: deletes chat messages, and
+ * takeover records back in automation without an opt-out; strips Customer text from older takeover records it must keep
+ * (an opt-out stays in force); deletes chat states and customer CRM references whose chat has no message left; and
+ * de-identifies Bot Appointments by viewing time and owner records by start time (#71, #86).
  */
 export async function cleanupExpiredCustomerData(
   store: AgentsStore, options: { retentionDays: number; now?: () => Date },
-): Promise<{ counts: Partial<PurgeCounts>; auditRef: string }> {
+): Promise<{ counts: PurgeCounts; auditRef: string }> {
   const at = (options.now ?? (() => new Date()))();
   const cutoff = new Date(at.getTime() - options.retentionDays * 24 * 60 * 60_000);
   const c = collections(store);
-  const counts: Partial<PurgeCounts> = {
-    agentMessages: { deleted: (await store.messages.deleteMany({ createdAt: { $lt: cutoff } })).deletedCount, deidentified: 0 },
-    agentTakeovers: { deleted: (await store.takeovers.deleteMany({ updatedAt: { $lt: cutoff }, state: "automated", suppression: null })).deletedCount, deidentified: 0 },
-    appointments: {
-      deleted: 0,
-      deidentified: await deidentifyAppointments(store, { scheduledFor: { $lt: cutoff }, "customer.channel": { $ne: PURGED_CHANNEL } }, at),
+  const counts = Object.fromEntries(PURGE_COLLECTIONS.map((name) => [name, zero()])) as PurgeCounts;
+
+  counts.agentMessages.deleted = (await store.messages.deleteMany({ createdAt: { $lt: cutoff } })).deletedCount;
+  counts.agentTakeovers.deleted = (await store.takeovers.deleteMany({ updatedAt: { $lt: cutoff }, state: "automated", suppression: null })).deletedCount;
+  // Kept takeovers lose the Customer's words (opt-out text and event notes) but keep their state and suppression.
+  counts.agentTakeovers.deidentified = (await store.takeovers.updateMany({
+    updatedAt: { $lt: cutoff }, $or: [{ "suppression.text": { $type: "string", $ne: "" } }, { "events.note": { $exists: true } }],
+  }, [{
+    $set: {
+      suppression: { $cond: [{ $eq: [{ $ifNull: ["$suppression", null] }, null] }, null, { at: "$suppression.at", text: "" }] },
+      events: { $map: { input: "$events", as: "e", in: { $arrayToObject: { $filter: { input: { $objectToArray: "$$e" }, cond: { $ne: ["$$this.k", "note"] } } } } } },
     },
-  };
+  }])).modifiedCount;
+  // Chat states carry no time of their own; one whose chat has no message left after the cleanup above has aged out.
+  const orphanStates = await store.chatStates.aggregate<{ _id: ObjectId }>([
+    { $lookup: {
+      from: store.messages.collectionName, let: { b: "$botId", c: "$channel", i: "$chatId" }, as: "recent",
+      pipeline: [{ $match: { $expr: { $and: [{ $eq: ["$botId", "$$b"] }, { $eq: ["$channel", "$$c"] }, { $eq: ["$chatId", "$$i"] }] } } }, { $limit: 1 }, { $project: { _id: 1 } }],
+    } },
+    { $match: { recent: { $size: 0 } } },
+    { $project: { _id: 1 } },
+  ]).toArray();
+  if (orphanStates.length) counts.agentChatStates.deleted = (await store.chatStates.deleteMany({ _id: { $in: orphanStates.map((d) => d._id) } } as Filter<Document>)).deletedCount;
+  counts.appointments.deidentified = await deidentifyAppointments(store, { scheduledFor: { $lt: cutoff }, "customer.channel": { $ne: PURGED_CHANNEL } }, at);
+  const oldOwner = { $or: [{ startsAt: { $lt: cutoff } }, { startsAt: { $exists: false }, createdAt: { $lt: cutoff } }], purgedAt: { $exists: false } };
+  counts.appointments.deidentified += await deidentifyOwnerRecords(c.appointments, { ...oldOwner, sourceRoom: { $exists: true } }, at);
+  counts.ownerAppointments.deidentified = await deidentifyOwnerRecords(c.owner, oldOwner, at);
+  // After Appointments, so a reference whose only link was a now de-identified viewing goes too.
+  const refs = await expiredCrmRefs(store, cutoff);
+  if (refs.length) counts.crmRefs.deleted = (await store.crmRefs.deleteMany({ _id: { $in: refs } } as Filter<CrmRefDoc>)).deletedCount;
+
   const auditRef = await writeAudit(store, { action: "retention-cleanup", at, actor: { kind: "system" }, retentionDays: options.retentionDays, counts });
   return { counts, auditRef };
 }

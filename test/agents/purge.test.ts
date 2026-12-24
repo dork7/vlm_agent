@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { ObjectId, type Document } from 'mongodb';
 import { buildServer } from '../../src/server.ts';
@@ -9,6 +9,7 @@ import { hashPassword } from '../../src/users.ts';
 import { createEngine } from '../../src/agents/engine.ts';
 import { ensureAgentsIndexes, type AgentsStore, type AppointmentDoc } from '../../src/agents/types.ts';
 import { buildCrmExport } from '../../src/agents/crm-handoff.ts';
+import { createTakeover } from '../../src/agents/takeover.ts';
 import {
   AUDIT_COLLECTION, PURGE_COLLECTIONS, PURGED_CHANNEL, cleanupExpiredCustomerData, countSubjectCopies, parseSubject, purgeCustomer,
   type AuditDoc, type PurgeSubject,
@@ -197,7 +198,11 @@ describe('customer data purge rehearsal (#71)', () => {
     // An open or opted-out takeover keeps automation off, so age alone never removes it.
     await store().takeovers.insertOne({ botId: a._id, channel: 'telegram', chatId: 'synthetic-old-done', state: 'automated', owner: null, revision: 3, requestedAt: null, ackDueAt: null, escalatedAt: null, claimedAt: null, suppression: null, events: [], updatedAt: at });
     const result = await cleanupExpiredCustomerData(store(), { retentionDays: 30, now: () => now });
-    expect(result.counts).toEqual({ agentMessages: { deleted: 2, deidentified: 0 }, agentTakeovers: { deleted: 1, deidentified: 0 }, appointments: { deleted: 0, deidentified: 1 } });
+    // The subject's opted-out takeover is kept but loses its text (#86); its chat state goes with its last message.
+    expect(result.counts).toEqual({
+      agentMessages: { deleted: 2, deidentified: 0 }, agentChatStates: { deleted: 1, deidentified: 0 }, agentTakeovers: { deleted: 1, deidentified: 1 },
+      appointments: { deleted: 0, deidentified: 1 }, ownerAppointments: { deleted: 0, deidentified: 0 }, crmRefs: { deleted: 0, deidentified: 0 },
+    });
     expect(await store().messages.countDocuments()).toBe(1);
     expect(await store().takeovers.countDocuments({ chatId: SUBJECT.chatId, state: 'requested' })).toBe(1);
     const audit = await database().db.collection<AuditDoc>(AUDIT_COLLECTION).findOne({ ref: result.auditRef });
@@ -258,5 +263,119 @@ describe('customer data purge console (#71)', () => {
     expect(Object.values(await countSubjectCopies(store(), SUBJECT)).every((n) => n === 0)).toBe(true);
     const audit = await database().db.collection<AuditDoc>(AUDIT_COLLECTION).findOne({});
     expect(audit?.actor).toMatchObject({ kind: 'operator', username: 'admin' });
+  });
+});
+
+describe('customer purge follow-ups (#86)', () => {
+  const database = useMemoryMongo();
+  const store = () => createAgentsStore(database().db);
+  beforeAll(async () => { await ensureAgentsIndexes(store()); });
+  const noLlm = async () => { throw new Error('a suppressed chat must not reach the model'); };
+
+  it('keeps an opt-out after purge, so a purged Customer who writes again gets no automated reply', async () => {
+    const a = await fixtureBot(store(), null);
+    const engine = createEngine({ store: store(), defaultTimezone: 'UTC', llm: noLlm });
+    const key = { botId: a._id, channel: SUBJECT.channel, chatId: SUBJECT.chatId };
+    expect((await engine.handleMessage({ ...key, text: 'stop messaging me' })).suppressed).toBe(true);
+    // A second chat that never opted out stays automated after its own purge.
+    const plain = { botId: a._id, channel: OTHER.channel, chatId: OTHER.chatId };
+    await store().messages.insertOne({ ...plain, role: 'customer', text: 'synthetic hello', listingIds: [], createdAt: at });
+
+    await purgeCustomer(store(), SUBJECT, { actor: operator, now: () => at });
+    await purgeCustomer(store(), OTHER, { actor: operator, now: () => at });
+    // The marker holds no chat ID or text.
+    expect(mentions(await everything(store()), SUBJECT.chatId, 'stop messaging me')).toEqual([]);
+
+    const takeover = createTakeover({ store: store() });
+    expect(await takeover.isGated(key)).toBe(true);
+    expect(await takeover.isGated(plain)).toBe(false);
+    const again = await engine.handleMessage({ ...key, text: 'synthetic: any 2 bed in marina?' });
+    expect(again).toMatchObject({ suppressed: true, text: '' });
+    // A handoff request recreates the takeover record with the opt-out still on it.
+    await engine.handleMessage({ ...key, text: 'can a person call me' });
+    const doc = await takeover.get(key);
+    expect(doc?.suppression).not.toBeNull();
+    expect(JSON.stringify(doc?.suppression)).not.toContain('stop messaging');
+
+    // Only an admin's recorded renewed permission lifts it, and that also drops the marker.
+    const admin = { kind: 'operator' as const, id: 'synthetic-admin', name: 'Admin', admin: true };
+    expect((await takeover.clearSuppression(key, admin, { note: 'synthetic renewed consent', revision: doc!.revision })).ok).toBe(true);
+    await purgeCustomer(store(), SUBJECT, { actor: operator, now: () => at });
+    expect(await takeover.isGated(key)).toBe(false);
+  });
+
+  it('retention cleanup scrubs old opt-out text, ages chat states, CRM references and owner records', async () => {
+    const a = await fixtureBot(store(), null);
+    const old = new Date('2026-10-01T00:00:00Z');
+    const now = new Date('2027-02-01T00:00:00Z');
+    const recent = new Date('2027-01-31T00:00:00Z');
+    const optedOut = { botId: a._id, channel: 'telegram', chatId: 'synthetic-old-optout' };
+    await store().takeovers.insertOne({
+      ...optedOut, state: 'requested', owner: null, revision: 2, requestedAt: old, ackDueAt: old, escalatedAt: null, claimedAt: null,
+      suppression: { at: old, text: 'synthetic stop texting me' }, events: [{ type: 'opt-out', at: old, note: 'synthetic stop texting me' }], updatedAt: old,
+    });
+    // Chat states: one whose messages all aged out, one with a recent message.
+    const stale = { botId: a._id, channel: 'telegram', chatId: 'synthetic-stale' };
+    const live = { botId: a._id, channel: 'telegram', chatId: 'synthetic-live' };
+    await store().messages.insertMany([
+      { ...stale, role: 'customer', text: 'synthetic old', listingIds: [], createdAt: old },
+      { ...live, role: 'customer', text: 'synthetic new', listingIds: [], createdAt: recent },
+    ]);
+    await confirmListings(store(), a._id, stale.channel, stale.chatId, new ObjectId());
+    await confirmListings(store(), a._id, live.channel, live.chatId, new ObjectId());
+    await store().crmRefs.insertMany([
+      { kind: 'cust', key: `${a._id}:telegram:synthetic-stale`, ref: 'cust-stale', createdAt: old },
+      { kind: 'cust', key: `${a._id}:telegram:synthetic-live`, ref: 'cust-live', createdAt: old },
+      { kind: 'cust', key: `${a._id}:telegram:synthetic-new`, ref: 'cust-new', createdAt: recent },
+    ]);
+    const owner = { ownerId: new ObjectId(), propertyId: new ObjectId(), propertyName: 'Owner property', status: 'requested', createdAt: old };
+    await database().db.collection('ownerAppointments').insertMany([
+      { ...owner, customer: 'Synthetic Old Caller', startsAt: old, sourceRoom: 'synthetic-room-old' },
+      { ...owner, customer: 'Synthetic Future Caller', startsAt: new Date('2027-03-01T00:00:00Z'), sourceRoom: 'synthetic-room-new' },
+    ]);
+    await database().db.collection('appointments').insertOne({ ...owner, customer: 'Synthetic Legacy Caller', startsAt: old, sourceRoom: 'synthetic-room-legacy' });
+
+    const result = await cleanupExpiredCustomerData(store(), { retentionDays: 30, now: () => now });
+
+    const kept = await store().takeovers.findOne(optedOut);
+    expect(kept?.suppression).not.toBeNull();
+    expect(mentions(kept, 'synthetic stop texting me')).toEqual([]);
+    expect(await createTakeover({ store: store() }).isGated(optedOut)).toBe(true);
+    expect(await store().chatStates.countDocuments(stale)).toBe(0);
+    expect(await store().chatStates.countDocuments(live)).toBe(1);
+    expect((await store().crmRefs.find().toArray()).map((r) => r.ref).sort()).toEqual(['cust-live', 'cust-new']);
+    expect(mentions(await everything(store()), 'Synthetic Old Caller', 'synthetic-room-old', 'Synthetic Legacy Caller', 'synthetic-room-legacy')).toEqual([]);
+    expect(await database().db.collection('ownerAppointments').countDocuments({ sourceRoom: 'synthetic-room-new' })).toBe(1);
+    expect(result.counts).toMatchObject({
+      agentTakeovers: { deleted: 0, deidentified: 1 }, agentChatStates: { deleted: 1, deidentified: 0 }, crmRefs: { deleted: 1, deidentified: 0 },
+      appointments: { deleted: 0, deidentified: 1 }, ownerAppointments: { deleted: 0, deidentified: 1 },
+    });
+
+    // A second run finds nothing more to do.
+    const again = await cleanupExpiredCustomerData(store(), { retentionDays: 30, now: () => now });
+    expect(Object.values(again.counts).every((c) => c.deleted === 0 && c.deidentified === 0)).toBe(true);
+  });
+
+  it('audits a purge that fails part-way, keeps the opt-out, and a rerun finishes the job', async () => {
+    const a = await fixtureBot(store(), null);
+    await seedSubject(store(), a._id, SUBJECT, SUBJECT_NAME, SUBJECT_TEXT, SUBJECT_PIN);
+    await store().crmRefs.insertOne({ kind: 'cust', key: `${a._id}:${SUBJECT.channel}:${SUBJECT.chatId}`, ref: 'cust-subject', createdAt: at });
+    const broken = store();
+    vi.spyOn(broken.crmRefs, 'deleteMany').mockRejectedValueOnce(new Error('synthetic outage'));
+
+    await expect(purgeCustomer(broken, SUBJECT, { actor: operator, now: () => at })).rejects.toThrow('synthetic outage');
+    const audit = database().db.collection<AuditDoc>(AUDIT_COLLECTION);
+    const failed = await audit.find().toArray();
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toMatchObject({ action: 'customer-purge', status: 'incomplete', actor: operator });
+    expect(failed[0]!.counts.agentMessages).toEqual({ deleted: 2, deidentified: 0 });
+    expect(mentions(failed, SUBJECT.chatId, SUBJECT_TEXT, 'synthetic outage')).toEqual([]);
+    expect(await countSubjectCopies(store(), SUBJECT)).toMatchObject({ agentTakeovers: 0, crmRefs: 1 });
+    expect(await createTakeover({ store: store() }).isGated({ botId: a._id, ...SUBJECT })).toBe(true);
+
+    const rerun = await purgeCustomer(store(), SUBJECT, { actor: operator, now: () => at });
+    expect(rerun.counts.crmRefs.deleted).toBe(1);
+    expect(Object.values(await countSubjectCopies(store(), SUBJECT)).every((n) => n === 0)).toBe(true);
+    expect(await audit.findOne({ ref: rerun.auditRef })).toMatchObject({ status: 'complete' });
   });
 });
