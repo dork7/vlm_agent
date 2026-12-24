@@ -28,9 +28,24 @@ const isDuplicateKey = (error: unknown) => !!error && typeof error === "object" 
 const keys = new WeakMap<Db, Promise<string>>();
 const legacySettings = (db: Db) => db.collection<{ _id: string; value: string }>(LEGACY_SETTINGS);
 
-/** Pre-#96 behaviour, kept for local development and tests only: one random salt per database, stored in settings. */
+/** Holds HMAC(key, VERIFIER_INPUT), never the key, so startup can tell whether a key matches the existing markers. */
+export const KEY_CHECK_ID = "opt-out-marker-check";
+const VERIFIER_INPUT = "opt-out-marker-check";
+const verifierOf = (key: string) => createHmac("sha256", key).update(VERIFIER_INPUT).digest("hex");
+const anyMarker = async (db: Db) => (await markers(db).countDocuments({}, { limit: 1 })) > 0;
+const SEE_DOCS = `see docs/agents-pilot-setup.md, "Opt-out marker secret"`;
+
+/**
+ * Pre-#96 behaviour, kept for local development and tests only: one random salt per database, stored in settings.
+ * A fresh salt is never created while markers exist (#96 verify): it would silently lift every kept opt-out.
+ */
 async function legacySalt(db: Db): Promise<string> {
   const settings = legacySettings(db);
+  const existing = await settings.findOne({ _id: LEGACY_SALT_ID });
+  if (existing) return existing.value;
+  if (await anyMarker(db)) {
+    throw new OptOutSecretError(`Opt-out markers exist but no key is available to read them. Set ${OPT_OUT_SECRET_ENV} to the key they were made with (${SEE_DOCS}).`);
+  }
   await settings.updateOne({ _id: LEGACY_SALT_ID }, { $setOnInsert: { value: randomBytes(32).toString("hex") } }, { upsert: true }).catch((error) => {
     if (!isDuplicateKey(error)) throw error;
   });
@@ -54,36 +69,48 @@ export type OptOutSecretSource = "secret" | "migrated" | "legacy-salt";
 /**
  * Chooses the marker key for this database at startup (#96).
  * - With a secret: if the database still holds a pre-#96 salt, the secret must equal it while any marker exists (the
- *   documented migration), and the stored copy is then deleted. A different secret with markers present would silently
- *   lift every kept opt-out, so it fails instead.
- * - Without a secret: refused in production; elsewhere the stored salt is used as before.
+ *   documented migration), and the stored copy is then deleted.
+ * - Without a secret: refused in production; elsewhere the stored salt is used as before, and none is created while
+ *   markers exist.
+ * Either way, the stored key check (an HMAC of a fixed string, not the key) must match the chosen key while markers
+ * exist, so a mistyped, changed or dropped secret fails startup instead of silently lifting every kept opt-out.
  */
 export async function prepareOptOutSecret(db: Db, options: { secret?: string | undefined; production?: boolean }): Promise<OptOutSecretSource> {
-  const secret = options.secret?.trim() || undefined;
-  if (!secret) {
-    if (options.production) throw new OptOutSecretError(`${OPT_OUT_SECRET_ENV} is required in production (see docs/agents-pilot-setup.md, "Opt-out marker secret").`);
-    keys.delete(db);
-    await keyOf(db);
-    return "legacy-salt";
+  let secret = options.secret?.trim() || undefined;
+  if (secret === OPT_OUT_SECRET_PLACEHOLDER) {
+    if (options.production) throw new OptOutSecretError(`${OPT_OUT_SECRET_ENV} is still the .env.example placeholder; generate one with: openssl rand -hex 32`);
+    // A copied .env.example works in development, falling back to the stored salt.
+    secret = undefined;
   }
-  if (secret === OPT_OUT_SECRET_PLACEHOLDER) throw new OptOutSecretError(`${OPT_OUT_SECRET_ENV} is still the .env.example placeholder; generate one with: openssl rand -hex 32`);
-  if (secret.length < MIN_OPT_OUT_SECRET_LENGTH) {
+  if (!secret && options.production) throw new OptOutSecretError(`${OPT_OUT_SECRET_ENV} is required in production (${SEE_DOCS}).`);
+  if (secret && secret.length < MIN_OPT_OUT_SECRET_LENGTH) {
     throw new OptOutSecretError(`${OPT_OUT_SECRET_ENV} must be at least ${MIN_OPT_OUT_SECRET_LENGTH} characters; generate one with: openssl rand -hex 32`);
   }
-  const legacy = await legacySettings(db).findOne({ _id: LEGACY_SALT_ID });
-  let source: OptOutSecretSource = "secret";
-  if (legacy) {
-    if (legacy.value !== secret && await markers(db).countDocuments({}, { limit: 1 })) {
-      throw new OptOutSecretError(
-        `${OPT_OUT_SECRET_ENV} does not match the opt-out marker salt still stored in ${LEGACY_SETTINGS}, and opt-out markers exist. `
-        + `Set ${OPT_OUT_SECRET_ENV} to the stored salt so existing opt-outs stay in force (see docs/agents-pilot-setup.md, "Opt-out marker secret").`,
-      );
-    }
-    // The key now lives only in the deployment secret.
-    await legacySettings(db).deleteOne({ _id: LEGACY_SALT_ID });
-    source = legacy.value === secret ? "migrated" : "secret";
+  const settings = legacySettings(db);
+  const [legacy, check, markersExist] = await Promise.all([settings.findOne({ _id: LEGACY_SALT_ID }), settings.findOne({ _id: KEY_CHECK_ID }), anyMarker(db)]);
+  if (secret && legacy && legacy.value !== secret && markersExist) {
+    throw new OptOutSecretError(
+      `${OPT_OUT_SECRET_ENV} does not match the opt-out marker salt still stored in ${LEGACY_SETTINGS}, and opt-out markers exist. `
+      + `Set ${OPT_OUT_SECRET_ENV} to the stored salt so existing opt-outs stay in force (${SEE_DOCS}).`,
+    );
   }
-  keys.set(db, Promise.resolve(secret));
+  // Throws rather than create a salt while markers exist.
+  const key = secret ?? (legacy ? legacy.value : await legacySalt(db));
+  if (check && check.value !== verifierOf(key) && markersExist) {
+    throw new OptOutSecretError(
+      secret
+        ? `${OPT_OUT_SECRET_ENV} does not match the key the existing opt-out markers were made with. Restore the previous value so kept opt-outs stay in force (${SEE_DOCS}).`
+        : `Opt-out markers were made with ${OPT_OUT_SECRET_ENV}, which is not set. Set it to the previous value so kept opt-outs stay in force (${SEE_DOCS}).`,
+    );
+  }
+  await settings.updateOne({ _id: KEY_CHECK_ID }, { $set: { value: verifierOf(key) } }, { upsert: true });
+  let source: OptOutSecretSource = secret ? "secret" : "legacy-salt";
+  if (secret && legacy) {
+    // The key now lives only in the deployment secret.
+    await settings.deleteOne({ _id: LEGACY_SALT_ID });
+    if (legacy.value === secret) source = "migrated";
+  }
+  keys.set(db, Promise.resolve(key));
   return source;
 }
 

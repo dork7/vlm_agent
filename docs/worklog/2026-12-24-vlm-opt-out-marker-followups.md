@@ -9,3 +9,12 @@
 Tests (synthetic, no Telegram) are in `test/agents/opt-out-followups.test.ts` (11) and `test/config.test.ts` (1 new). Against `main`, 10 of the 11 new agent tests failed and the config test failed. The one passing case is a control: a chat with neither a record nor a marker still reads as automated.
 
 Verification: `npm run typecheck` exit 0. Every test file run on its own: 59 files, all exit 0, 965 tests passing. `takeover`, `purge`, `http` and `opt-out-followups` were rerun after the last source change and passed.
+
+## Verify follow-up (PR #101 at 210ecfb)
+
+The verify run found a gap: the mismatch guard only worked while the old salt document existed. After the migration, a restart with a different or mistyped secret was accepted. A restart without the secret, when `NODE_ENV` was not exactly `production`, created a fresh salt. Both silently lifted every kept opt-out.
+
+- `agentSettings` now stores a key check, `opt-out-marker-check`: an HMAC of a fixed string under the key, never the key itself. `prepareOptOutSecret` refuses to start when the check does not match the chosen key while markers exist.
+- `legacySalt` never creates a salt while markers exist. That covers the lazy path too.
+- The `.env.example` placeholder is refused only in production; in development it counts as unset. The pilot docs say to set `NODE_ENV=production`.
+- Tests: refuse a different or mistyped secret after migration; refuse a missing secret outside production without creating a salt; refuse a fresh salt with no check stored; allow a key change with no markers; placeholder accepted in development and refused in production, in both `loadConfig` and `prepareOptOutSecret`. Against 210ecfb, 5 tests fail.

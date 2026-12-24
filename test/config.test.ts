@@ -131,7 +131,9 @@ describe("startup configuration", () => {
     const secret = "synthetic-config-secret-0123456789abcdef";
     expect(loadConfig({ ...completeEnv, NODE_ENV: "production", OPT_OUT_MARKER_SECRET: secret })).toMatchObject({ production: true, optOutMarkerSecret: secret });
     expect(() => loadConfig({ ...completeEnv, OPT_OUT_MARKER_SECRET: "short" })).toThrow(/at least 32 characters/);
-    expect(() => loadConfig({ ...completeEnv, OPT_OUT_MARKER_SECRET: "replace-with-output-of-openssl-rand-hex-32" })).toThrow(/placeholder/);
+    expect(() => loadConfig({ ...completeEnv, NODE_ENV: "production", OPT_OUT_MARKER_SECRET: "replace-with-output-of-openssl-rand-hex-32" })).toThrow(/placeholder/);
+    // A copied .env.example starts in development: the placeholder counts as unset.
+    expect(loadConfig({ ...completeEnv, OPT_OUT_MARKER_SECRET: "replace-with-output-of-openssl-rand-hex-32" }).optOutMarkerSecret).toBeUndefined();
     // Outside production it stays optional, for local development and tests.
     expect(loadConfig(completeEnv)).toMatchObject({ production: false });
     expect(loadConfig(completeEnv).optOutMarkerSecret).toBeUndefined();

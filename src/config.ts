@@ -98,12 +98,14 @@ export function loadConfig(env: Record<string, string | undefined>): Config {
 
   // #96: the opt-out marker key is a deployment secret, never stored in the database it protects.
   const production = value("NODE_ENV") === "production";
-  const optOutMarkerSecret = value(OPT_OUT_SECRET_ENV);
+  const configuredSecret = value(OPT_OUT_SECRET_ENV);
+  if (configuredSecret === OPT_OUT_SECRET_PLACEHOLDER && production) {
+    throw new ConfigError(`${OPT_OUT_SECRET_ENV} is still the .env.example placeholder; generate one with: openssl rand -hex 32`);
+  }
+  // Outside production a copied .env.example works: the placeholder counts as unset and the stored salt is used.
+  const optOutMarkerSecret = configuredSecret === OPT_OUT_SECRET_PLACEHOLDER ? undefined : configuredSecret;
   if (!optOutMarkerSecret && production) {
     throw new ConfigError(`${OPT_OUT_SECRET_ENV} is required in production; generate one with: openssl rand -hex 32 (see docs/agents-pilot-setup.md, "Opt-out marker secret").`);
-  }
-  if (optOutMarkerSecret === OPT_OUT_SECRET_PLACEHOLDER) {
-    throw new ConfigError(`${OPT_OUT_SECRET_ENV} is still the .env.example placeholder; generate one with: openssl rand -hex 32`);
   }
   if (optOutMarkerSecret && optOutMarkerSecret.length < MIN_OPT_OUT_SECRET_LENGTH) {
     throw new ConfigError(`${OPT_OUT_SECRET_ENV} must be at least ${MIN_OPT_OUT_SECRET_LENGTH} characters; generate one with: openssl rand -hex 32`);

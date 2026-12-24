@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { buildServer } from '../../src/server.ts';
 import { hashPassword } from '../../src/users.ts';
@@ -36,8 +36,8 @@ describe('opt-out marker follow-ups (#96)', () => {
     await server.ready();
   });
   afterAll(async () => { await server?.close(); if (dir) await rm(dir, { recursive: true, force: true }); });
-  // Each test starts in the pre-#96 local-development mode; the secret tests switch to a secret themselves.
-  afterEach(async () => { await marker.prepareOptOutSecret?.(database().db, {}); });
+  // Each test starts, on an emptied database, in the pre-#96 local-development mode; the secret tests switch themselves.
+  beforeEach(async () => { await marker.prepareOptOutSecret?.(database().db, {}); });
   const admin = async () => { await database().users.insertOne({ username: 'alice', password: hashPassword('correct'), isAdmin: true, channelIdentities: [], createdAt: new Date() }); };
   const get = (url: string) => server.inject({ method: 'GET', url, headers: auth });
   const post = (url: string, body: Record<string, string>) => { const { payload, ...headers } = form(body); return server.inject({ method: 'POST', url, payload, headers: { ...headers, ...auth } }); };
@@ -141,9 +141,12 @@ describe('opt-out marker follow-ups (#96)', () => {
     it('with a secret, stores no salt in the database and keys markers by the secret', async () => {
       expect(await marker.prepareOptOutSecret(database().db, { secret: SECRET_A })).toBe('secret');
       await marker.rememberOptOut(database().db, key('bot-a'), at);
-      expect(await settings().countDocuments()).toBe(0);
+      expect(await settings().countDocuments({ _id: marker.LEGACY_SALT_ID as never })).toBe(0);
+      expect(JSON.stringify(await settings().find().toArray())).not.toContain(SECRET_A);
       expect(JSON.stringify(await database().db.collection(marker.OPT_OUT_MARKERS).find().toArray())).not.toContain(SUBJECT.chatId);
       const idA = await marker.markerId(database().db, key('bot-a'));
+      // A different key is only accepted once no marker needs the old one.
+      await database().db.collection(marker.OPT_OUT_MARKERS).deleteMany({});
       await marker.prepareOptOutSecret(database().db, { secret: SECRET_B });
       expect(await marker.markerId(database().db, key('bot-a'))).not.toBe(idA);
     });
@@ -154,7 +157,7 @@ describe('opt-out marker follow-ups (#96)', () => {
       const stored = (await settings().findOne({ _id: marker.LEGACY_SALT_ID as never }))!.value as string;
 
       expect(await marker.prepareOptOutSecret(database().db, { secret: stored })).toBe('migrated');
-      expect(await settings().countDocuments()).toBe(0);
+      expect(await settings().countDocuments({ _id: marker.LEGACY_SALT_ID as never })).toBe(0);
       expect(await marker.findOptOut(database().db, key('bot-a'))).toMatchObject({ at });
     });
 
@@ -167,22 +170,63 @@ describe('opt-out marker follow-ups (#96)', () => {
 
     it('drops an unused stored salt when a new secret is set and no marker exists', async () => {
       await marker.prepareOptOutSecret(database().db, {});
-      expect(await settings().countDocuments()).toBe(1);
+      expect(await settings().countDocuments({ _id: marker.LEGACY_SALT_ID as never })).toBe(1);
       expect(await marker.prepareOptOutSecret(database().db, { secret: SECRET_A })).toBe('secret');
-      expect(await settings().countDocuments()).toBe(0);
+      expect(await settings().countDocuments({ _id: marker.LEGACY_SALT_ID as never })).toBe(0);
     });
 
     it('fails clearly without a secret in production, and on a short or placeholder secret', async () => {
       await expect(marker.prepareOptOutSecret(database().db, { production: true })).rejects.toThrow(/OPT_OUT_MARKER_SECRET is required in production/);
       await expect(marker.prepareOptOutSecret(database().db, { secret: 'short' })).rejects.toThrow(/at least 32 characters/);
-      await expect(marker.prepareOptOutSecret(database().db, { secret: marker.OPT_OUT_SECRET_PLACEHOLDER })).rejects.toThrow(/placeholder/);
+      await expect(marker.prepareOptOutSecret(database().db, { secret: marker.OPT_OUT_SECRET_PLACEHOLDER, production: true })).rejects.toThrow(/placeholder/);
+      // A copied .env.example works in development: the placeholder counts as unset.
+      expect(await marker.prepareOptOutSecret(database().db, { secret: marker.OPT_OUT_SECRET_PLACEHOLDER })).toBe('legacy-salt');
+    });
+
+    it('after migration, refuses a restart with a different or mistyped secret while markers exist', async () => {
+      await marker.rememberOptOut(database().db, key('bot-a'), at);
+      const stored = (await settings().findOne({ _id: marker.LEGACY_SALT_ID as never }))!.value as string;
+      expect(await marker.prepareOptOutSecret(database().db, { secret: stored })).toBe('migrated');
+      // The key check holds no key.
+      expect(JSON.stringify(await settings().find().toArray())).not.toContain(stored);
+
+      await expect(marker.prepareOptOutSecret(database().db, { secret: SECRET_A })).rejects.toThrow(/does not match the key the existing opt-out markers were made with/);
+      await expect(marker.prepareOptOutSecret(database().db, { secret: `${stored.slice(0, -1)}x` })).rejects.toThrow(/does not match/);
+      // The right secret still starts, and the kept opt-out still matches.
+      expect(await marker.prepareOptOutSecret(database().db, { secret: stored })).toBe('secret');
+      expect(await marker.findOptOut(database().db, key('bot-a'))).toMatchObject({ at });
+    });
+
+    it('refuses a restart without the secret outside production while markers exist, and creates no fresh salt', async () => {
+      await settings().deleteMany({});
+      await marker.prepareOptOutSecret(database().db, { secret: SECRET_A });
+      await marker.rememberOptOut(database().db, key('bot-a'), at);
+
+      await expect(marker.prepareOptOutSecret(database().db, {})).rejects.toThrow(/not set|no key is available/);
+      expect(await settings().countDocuments({ _id: marker.LEGACY_SALT_ID as never })).toBe(0);
+      expect(await marker.prepareOptOutSecret(database().db, { secret: SECRET_A })).toBe('secret');
+      expect(await marker.findOptOut(database().db, key('bot-a'))).toMatchObject({ at });
+    });
+
+    it('never creates a fresh salt while markers exist, even with no key check stored', async () => {
+      await marker.rememberOptOut(database().db, key('bot-a'), at);
+      // A salt and key check lost from settings: a new salt would silently lift the opt-out.
+      await settings().deleteMany({});
+      await expect(marker.prepareOptOutSecret(database().db, {})).rejects.toThrow(/no key is available/);
+      expect(await settings().countDocuments()).toBe(0);
+    });
+
+    it('lets a secret change while no marker exists', async () => {
+      await marker.prepareOptOutSecret(database().db, { secret: SECRET_A });
+      expect(await marker.prepareOptOutSecret(database().db, { secret: SECRET_B })).toBe('secret');
+      expect(await marker.prepareOptOutSecret(database().db, {})).toBe('legacy-salt');
     });
 
     it('purges and gates end to end under a secret', async () => {
       await marker.prepareOptOutSecret(database().db, { secret: SECRET_A });
       const { key: chat } = await optedOutAndPurged();
       expect(await createTakeover({ store: store() }).isGated(chat)).toBe(true);
-      expect(await settings().countDocuments()).toBe(0);
+      expect(await settings().countDocuments({ _id: marker.LEGACY_SALT_ID as never })).toBe(0);
     });
   });
 });
