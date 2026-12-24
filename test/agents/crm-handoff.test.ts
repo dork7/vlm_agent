@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -8,7 +8,8 @@ import { buildServer } from '../../src/server.ts';
 import { hashPassword } from '../../src/users.ts';
 import { createEngine } from '../../src/agents/engine.ts';
 import { ensureAgentsIndexes, type AppointmentDoc } from '../../src/agents/types.ts';
-import { buildCrmExport, CRM_COLUMNS, toCsv, validateCrmRow, viewingRevisions, type CrmRow } from '../../src/agents/crm-handoff.ts';
+import { buildCrmExport, CRM_COLUMNS, streamCrmExport, toCsv, validateCrmRow, viewingRevisions, type CrmRow } from '../../src/agents/crm-handoff.ts';
+import type { AgentsStore } from '../../src/agents/types.ts';
 import { deliverRow, SyntheticCrm } from '../../src/agents/crm-adapter.ts';
 import { parseCsv } from '../../src/agents/csv.ts';
 import { createAgentsStore, fixtureBot } from './helpers.ts';
@@ -45,6 +46,13 @@ describe('CRM handoff status mapping', () => {
     expect(decided.map((r) => r.revision).at(-1)).toBe(7);
     expect(decided.at(-1)?.status).toBe('confirmed');
   });
+  it('falls back to the _id timestamp for an Appointment without createdAt (#99)', () => {
+    const _id = ObjectId.createFromTime(t(3).getTime() / 1000);
+    const legacy = { state: 'location-shared' as const, decidedAt: null, locationSharedAt: t(2), _id, timeHistory: [{ previousAt: t(30), requestedAt: t(40), decidedAt: t(4), accepted: true }] };
+    // The location share at t(2) sorts before the request at t(3), which only the _id timestamp can place.
+    expect(viewingRevisions(legacy).map((r) => r.status)).toEqual(['unknown', 'requested', 'unknown', 'unknown', 'unknown']);
+    expect(viewingRevisions({ ...legacy, createdAt: null } as never).map((r) => r.status)).toEqual(['unknown', 'requested', 'unknown', 'unknown', 'unknown']);
+  });
 });
 
 describe('CRM handoff row validation', () => {
@@ -53,6 +61,13 @@ describe('CRM handoff row validation', () => {
     const csv = toCsv([row({ external_listing_id: 'stock:007' })]);
     expect(csv.startsWith(`${CRM_COLUMNS.join(',')}\r\n`)).toBe(true);
     expect(parseCsv(csv)[1]).toContain('stock:007');
+    // The streamed download writes these same bytes (#99).
+    expect(toCsv([row(), row({ revision: '3', agent_ref: 'agent-syn-"x"' })])).toBe(
+      'schema_version,office_ref,viewing_ref,revision,customer_ref,external_listing_id,inquiry_source,agent_ref,consent_ref,viewing_status\r\n'
+      + '1,office-syn-a,view-syn-007,2,cust-syn-071,stock:DXB-042,portal,agent-syn-02,consent-syn-071,confirmed\r\n'
+      + '1,office-syn-a,view-syn-007,3,cust-syn-071,stock:DXB-042,portal,"agent-syn-""x""",consent-syn-071,confirmed\r\n',
+    );
+    expect(toCsv([])).toBe(`${CRM_COLUMNS.join(',')}\r\n`);
   });
   it('rejects formulas and values outside ID or enum formats', () => {
     for (const prefix of ['=', '+', '-', '@']) {
@@ -230,6 +245,81 @@ describe('CRM handoff export', () => {
     expect([...new Set(paged.rows.map((r) => r.viewing_ref))]).toEqual(all.map((a) => `view-${a._id}`));
     expect(paged.rows).toEqual((await buildCrmExport(store(), { consent })).rows);
   });
+
+  it('exports Appointments without createdAt by their _id timestamp, in order and once each, across batches (#99)', async () => {
+    const { bot, listingId, appointmentId: seeded } = await seed();
+    const base = { botId: bot._id, listingId, listingSummary: 'Synthetic', customer: { channel: 'telegram', chatId: '555000444', name: null }, scheduledFor: t(60), state: 'requested' as const, agentNotifiedAt: null, locationPromptMessageId: null, decidedAt: null, locationSharedAt: null };
+    const at = (minute: number) => ObjectId.createFromTime(t(minute).getTime() / 1000);
+    // Older documents without createdAt, before, between and after dated ones (the seeded viewing is at t(0)).
+    const before = at(-5), between = at(3), tied = at(5), after = at(20);
+    let slot = 0;
+    const scheduledFor = () => new Date(t(60).getTime() + ++slot * 60_000);
+    for (const _id of [after, before, tied, between]) await store().appointments.insertOne({ ...base, scheduledFor: scheduledFor(), _id } as never);
+    const { insertedId: dated5 } = await store().appointments.insertOne({ ...base, scheduledFor: scheduledFor(), createdAt: t(5) });
+    const { insertedId: dated10 } = await store().appointments.insertOne({ ...base, scheduledFor: scheduledFor(), createdAt: t(10) });
+    const { insertedId: nullDate } = await store().appointments.insertOne({ ...base, scheduledFor: scheduledFor(), _id: at(7), createdAt: null } as never);
+    const expected = [before, seeded, between, ...(tied.toHexString() < dated5.toHexString() ? [tied, dated5] : [dated5, tied]), nullDate, dated10, after].map((id) => `view-${id}`);
+    for (const batchSize of [1, 2, 3, 500]) {
+      const result = await buildCrmExport(store(), { consent, batchSize });
+      expect(result.blocked).toEqual([]);
+      expect([...new Set(result.rows.map((r) => r.viewing_ref))]).toEqual(expected);
+      expect(result.rows).toHaveLength(expected.length + 2);
+    }
+  });
+
+  it('hands each row over as its batch is built, before later batches are read (#99)', async () => {
+    const { bot, listingId } = await seed();
+    const base = { botId: bot._id, listingId, listingSummary: 'Synthetic', customer: { channel: 'telegram', chatId: '555000555', name: null }, scheduledFor: t(60), state: 'requested' as const, agentNotifiedAt: null, locationPromptMessageId: null, decidedAt: null, locationSharedAt: null };
+    await store().appointments.insertMany([1, 2, 3].map((minute) => ({ ...base, scheduledFor: t(60 + minute), createdAt: t(minute) })));
+    const real = store();
+    let finds = 0;
+    const appointments = new Proxy(real.appointments, {
+      get(target, key, receiver) {
+        if (key === 'find') return (...args: unknown[]) => { finds++; return (target.find as (...a: unknown[]) => unknown)(...args); };
+        const value = Reflect.get(target, key, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const counted = { ...real, appointments } as AgentsStore;
+    const seen: Array<{ viewing: string; finds: number }> = [];
+    const totals = await streamCrmExport(counted, { row: (r) => { seen.push({ viewing: r.viewing_ref, finds }); } }, { consent, batchSize: 1 });
+    expect(totals).toEqual({ exported: 6, blocked: 0, consentDefined: true });
+    expect(seen).toHaveLength(6);
+    expect(seen[0]!.finds).toBeLessThan(finds);
+    expect(seen.map((s) => s.viewing)).toEqual((await buildCrmExport(store(), { consent })).rows.map((r) => r.viewing_ref));
+  });
+
+  it('streams the CSV download byte for byte as before, with the same headers and no spool file left (#99)', async () => {
+    const { bot, listingId } = await seed();
+    const base = { botId: bot._id, listingId, listingSummary: 'Synthetic', customer: { channel: 'telegram', chatId: '555000666', name: null }, scheduledFor: t(60), state: 'requested' as const, agentNotifiedAt: null, locationPromptMessageId: null, decidedAt: null, locationSharedAt: null };
+    await store().appointments.insertMany(Array.from({ length: 1200 }, (_, i) => ({ ...base, scheduledFor: new Date(t(60).getTime() + i * 60_000), createdAt: new Date(t(10).getTime() + i * 1000) })));
+    const engine = createEngine({ store: store(), defaultTimezone: 'UTC', llm: async () => ({ text: 'unused', toolCalls: [] }) });
+    const consenting = buildServer({ logger: false, inventory: { items: [], apiKey: 'unused' }, agents: { database: database(), store: store(), engine, datasetDir: dir, defaultTimezone: 'UTC', crmConsent: consent } });
+    try {
+      await consenting.ready();
+      await database().users.insertOne({ username: 'admin', password: hashPassword('correct'), isAdmin: true, channelIdentities: [], createdAt: new Date() });
+      await database().users.insertOne({ username: 'member', password: hashPassword('correct'), isAdmin: false, channelIdentities: [], createdAt: new Date() });
+      const spools = async () => (await readdir(tmpdir())).filter((name) => name.startsWith('crm-handoff-')).length;
+      const spoolsBefore = await spools();
+      expect((await consenting.inject({ method: 'GET', url: '/agents/crm-handoff.csv' })).statusCode).toBe(401);
+      expect((await consenting.inject({ method: 'GET', url: '/agents/crm-handoff.csv', headers: auth('member', 'correct') })).statusCode).toBe(403);
+      const download = await consenting.inject({ method: 'GET', url: '/agents/crm-handoff.csv', headers: auth('admin', 'correct') });
+      const expected = toCsv((await buildCrmExport(store(), { consent })).rows);
+      expect(download.statusCode).toBe(200);
+      expect(download.body).toBe(expected);
+      expect(download.headers['content-type']).toBe('text/csv; charset=utf-8');
+      expect(download.headers['content-disposition']).toBe('attachment; filename="crm-handoff-v1.csv"');
+      expect(download.headers['content-length']).toBe(String(Buffer.byteLength(expected)));
+      expect(download.headers['x-crm-exported-rows']).toBe('1203');
+      expect(download.headers['x-crm-blocked-rows']).toBe('0');
+      expect(download.headers['x-crm-blocked-reason']).toBe('see console');
+      expect(await spools()).toBe(spoolsBefore);
+      const page = await consenting.inject({ method: 'GET', url: '/agents/crm-handoff', headers: auth('admin', 'correct') });
+      expect(page.body).toContain('1203 rows ready, 0 rows blocked.');
+    } finally {
+      await consenting.close();
+    }
+  }, 60_000);
 
   it('clears the deleted bot\'s CRM references and keeps other bots\' (#80)', async () => {
     const { bot } = await seed();

@@ -1,3 +1,4 @@
+import { createReadStream } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { extname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,7 +18,7 @@ import { canRetryNotice, deliveryStatus, reconcileDelivery } from "./delivery.ts
 import { isPilotOperator, type Pilot } from "./pilot.ts";
 import { APPOINTMENT_MODES, PURGE_COLLECTIONS, PurgeError, countSubjectCopies, parseSubject, purgeCustomer, type AppointmentMode } from "./purge.ts";
 import { createTakeover, type Takeover } from "./takeover.ts";
-import { buildCrmExport, CONSENT_UNDEFINED, deleteBotCrmRefs, toCsv, type ConsentSource } from "./crm-handoff.ts";
+import { CONSENT_UNDEFINED, deleteBotCrmRefs, spoolCrmCsv, streamCrmExport, type BlockedRow, type ConsentSource } from "./crm-handoff.ts";
 import { APPOINTMENT_STATES, DEFAULT_PERSONA, DELIVERY_KINDS, FIELD_ROLES, RESCHEDULE_DELIVERY_KINDS, type AgentBotDoc, type AgentsStore, type DeliveryKind, type FieldMapping } from "./types.ts";
 
 const VIEWS = fileURLToPath(new URL("./views/", import.meta.url));
@@ -345,24 +346,31 @@ export const agentsRoutes: FastifyPluginAsync<AgentsOptions> = async (app, optio
   });
 
   // ---- CRM handoff (#69): admin-only download, no CRM is called ----
+  const CRM_BLOCKED_SHOWN = 200;
   const crmAdminOnly = async (request: { user: UserDoc }, reply: FastifyReply) => {
     if (!request.user.isAdmin) return reply.code(403).type("text/plain").send("Only admins can export the CRM handoff.");
   };
 
   app.get("/crm-handoff", { onRequest: crmAdminOnly }, async (_request, reply) => {
-    const result = await buildCrmExport(store, options.crmConsent ? { consent: options.crmConsent } : {});
-    return page(reply, "crm-handoff", { result, consentNotice: result.consentDefined ? "" : CONSENT_UNDEFINED });
+    // Counts every row but keeps only the blocked rows the page shows (#99).
+    const blocked: BlockedRow[] = [];
+    const totals = await streamCrmExport(store, { blocked: (row) => { if (blocked.length < CRM_BLOCKED_SHOWN) blocked.push(row); } }, options.crmConsent ? { consent: options.crmConsent } : {});
+    return page(reply, "crm-handoff", { result: { ...totals, blockedShown: blocked }, consentNotice: totals.consentDefined ? "" : CONSENT_UNDEFINED });
   });
 
   app.get("/crm-handoff.csv", { onRequest: crmAdminOnly }, async (_request, reply) => {
-    const result = await buildCrmExport(store, options.crmConsent ? { consent: options.crmConsent } : {});
+    // Spooled to a private temp file and streamed from it, so memory stays bounded and the count headers stay (#99).
+    const spool = await spoolCrmCsv(store, options.crmConsent ? { consent: options.crmConsent } : {});
+    const body = createReadStream(spool.path);
+    body.once("close", () => void spool.cleanup());
     return reply
       .type("text/csv; charset=utf-8")
       .header("content-disposition", 'attachment; filename="crm-handoff-v1.csv"')
-      .header("x-crm-exported-rows", String(result.rows.length))
-      .header("x-crm-blocked-rows", String(result.blocked.length))
-      .header("x-crm-blocked-reason", result.consentDefined ? "see console" : "consent source not defined")
-      .send(toCsv(result.rows));
+      .header("content-length", String(spool.bytes))
+      .header("x-crm-exported-rows", String(spool.exported))
+      .header("x-crm-blocked-rows", String(spool.blocked))
+      .header("x-crm-blocked-reason", spool.consentDefined ? "see console" : "consent source not defined")
+      .send(body);
   });
 
   // ---- Customer data purge (#71): admin-only, every bot, audit holds counts only ----
