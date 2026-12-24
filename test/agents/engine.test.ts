@@ -306,7 +306,13 @@ describe('Agent engine', () => {
     } finally { await f.cleanup(); }
   });
   it.each([
-    ['Can I pay in four cheques for the Downtown studio?', 'Yes, you can pay in four cheques.', /four cheques is not specified for this listing\. Please confirm it with the Property Agent\./],
+    ['Can I pay in four cheques for the Downtown studio?', 'Yes, you can pay in four cheques.', /\nPayment in four cheques is not specified for this listing\. Please confirm this with the Property Agent\./],
+    ['Can I pay by credit card for the Downtown studio?', 'Yes, cards are fine.', /\nPayment by credit card is not specified for this listing\./],
+    ['Can I pay in cash for the Downtown studio?', 'Yes, cash works.', /\nPayment in cash is not specified for this listing\./],
+    ['Can I pay by bank transfer for the Downtown studio?', 'Yes, transfers work.', /\nPayment by bank transfer is not specified for this listing\./],
+    ['Can I pay quarterly for the Downtown studio?', 'Yes, quarterly works.', /\nQuarterly payment is not specified for this listing\./],
+    ['Can I pay in crypto for the Downtown studio?', 'Yes, crypto works.', /\nPayment in crypto is not specified for this listing\./],
+    ['Can I pay by card or cash for the Downtown studio?', 'Yes, both work.', /\nPayment by card or payment in cash is not specified for this listing\./],
     ['Can I pay monthly for the Downtown studio?', 'Yes, monthly works.', null],
   ])('keeps the unspecified-terms caveat for %s (eval case 10)', async (question, modelReply, caveat) => {
     const f = await fixtureDir();

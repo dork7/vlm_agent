@@ -109,12 +109,39 @@ describe('Listing quote grounding', () => {
 
 describe('unlistedPaymentTerms', () => {
   const payment = 'Monthly: AED 5,600 | Yearly: AED 63,840 (one payment, 5% off)';
+  const methods = 'Yearly: AED 60,000; bank transfer, cash or credit card accepted; 4 cheques';
   it.each([
-    ['Can I pay in four cheques?', payment, ['four cheques']],
-    ['Can I pay monthly?', payment, []],
+    // Cheque or installment counts.
+    ['Can I pay in four cheques?', payment, ['payment in four cheques']],
     ['Can I pay yearly in 4 cheques?', 'Yearly: AED 60,000 in 4 cheques', []],
-    ['Can I pay in 2 cheques?', 'Yearly: AED 60,000 in 4 cheques', ['2 cheques']],
-    ['How many cheques?', payment, ['cheques']],
+    ['Can I pay in 2 cheques?', 'Yearly: AED 60,000 in 4 cheques', ['payment in 2 cheques']],
+    ['How many cheques?', payment, ['payment by cheque']],
+    ['Can I pay by cheque?', payment, ['payment by cheque']],
+    ['Can I pay by cheque?', methods, []],
+    ['Can I pay in instalments?', payment, ['payment in installments']],
+    // Periods.
+    ['Can I pay monthly?', payment, []],
+    ['Can I pay quarterly?', payment, ['quarterly payment']],
+    ['Can I pay weekly?', payment, ['weekly payment']],
+    // Payment methods.
+    ['Can I pay by credit card?', payment, ['payment by credit card']],
+    ['Can I pay with a debit card?', payment, ['payment by debit card']],
+    ['Can I pay by card?', payment, ['payment by card']],
+    ['Can I pay in cash?', payment, ['payment in cash']],
+    ['Can I pay by bank transfer?', payment, ['payment by bank transfer']],
+    ['Can I pay by wire transfer?', payment, ['payment by bank transfer']],
+    ['Can I pay by card or cash?', payment, ['payment by card', 'payment in cash']],
+    ['Can I pay by credit card?', methods, []],
+    ['Can I pay in cash?', methods, []],
+    ['Can I pay by bank transfer?', methods, []],
+    ['Can I pay upfront?', payment, []],
+    ['Can I pay upfront?', 'Monthly: AED 5,600', ['upfront payment']],
+    // Any other named term.
+    ['Can I pay in crypto?', payment, ['payment in crypto']],
+    ['Can I pay with Apple Pay for the Downtown studio?', payment, ['payment with apple pay']],
+    ['Can I pay using PayPal?', 'Monthly: AED 5,600 via PayPal', []],
+    ['Can I pay in AED?', payment, []],
+    ['What are the payment terms?', payment, []],
   ])('%s against %s', (question, terms, expected) => {
     expect(unlistedPaymentTerms(question, terms)).toEqual(expected);
   });

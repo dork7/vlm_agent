@@ -426,7 +426,8 @@ export function createEngine(options: EngineOptions) {
         const rent = formatListingRent(selected.priceText);
         // A term the customer asked about but the listing does not state stays explicitly unconfirmed.
         const unlisted = unlistedPaymentTerms(input.text, selected.payment);
-        const caveat = unlisted.length ? `\nPayment in ${unlisted.join(" or ")} is not specified for this listing. Please confirm it with the Property Agent.` : "";
+        const unstated = unlisted.join(" or ");
+        const caveat = unstated ? `\n${unstated[0]!.toUpperCase()}${unstated.slice(1)} is not specified for this listing. Please confirm this with the Property Agent.` : "";
         text = selected.payment.trim()
           ? `For this ${label}:${rent ? `\nRent: ${rent}` : ""}\nPayment terms: ${selected.payment}${caveat}`
           : `The payment terms are not specified for this ${label}. Please confirm them with the Property Agent.`;
